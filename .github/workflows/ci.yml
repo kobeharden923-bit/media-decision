@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test:
+    name: Go Test, Vet & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/go.sum
+
+      - name: Test and vet root module
+        run: |
+          go test -count=1 -race ./...
+          go vet ./...
+
+      - name: Test and vet mobile module
+        run: |
+          cd mobile
+          go test -count=1 -race ./...
+          go vet ./...
+
+      - name: Verify Decision Hub & simulator builds
+        run: |
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/decision-hub-linux ./cmd/hub
+          go build -o /tmp/decision-sim-mobile ./cmd/sim-mobile
+
+      - name: Verify unsigned iOS CLI patch compiles
+        run: ./scripts/ci/build-ios-unsigned.sh --prepare-only
+
+  ios-simulator-check:
+    name: iOS Simulator Build Check
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/go.sum
+
+      - name: Build iOS simulator bundle (verifies Swift plugin & Go link)
+        run: |
+          cd mobile
+          go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build -platform ios/simulator -o dist

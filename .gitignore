@@ -18,3 +18,14 @@ bin/
 mobile/build/
 mobile/dist/
 mobile/.mygo/
+mobile/mygo.ts
+
+# Local worktrees & signing/release artifacts
+.cindy-worktrees/
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+*.ipa
+*.apk
+*.aab

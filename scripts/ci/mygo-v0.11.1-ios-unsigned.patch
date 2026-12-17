@@ -1,0 +1,57 @@
+--- a/cmd/mygo/ios.go
++++ b/cmd/mygo/ios.go
+@@ -610,23 +610,26 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	unsigned := !simulator && os.Getenv("MYGO_IOS_UNSIGNED") == "1"
+ 	var prof *profile
+-	if !simulator {
++	if !simulator && !unsigned {
+ 		// Before building: no point building for a profile that isn't there.
+ 		if prof, err = pickProfile(c, c.IOS.Distribution, ""); err != nil {
+ 			return nil, err
+ 		}
+ 		if _, err := prof.signingEntitlements(c); err != nil {
+ 			return nil, err
+ 		}
+ 		logf("Signing with %q (%s, team %s) as %s", prof.name, prof.kind, prof.team, prof.identityName)
+ 		if err := pickExtensionProfiles(c, exts, c.IOS.Distribution, "", prof); err != nil {
+ 			return nil, err
+ 		}
+ 		for _, e := range exts {
+ 			logf("Signing %s with %q (%s)", e.name, e.prof.name, e.prof.kind)
+ 		}
++	} else if unsigned {
++		logf("Skipping iOS code signing (MYGO_IOS_UNSIGNED=1); output .ipa must be re-signed before installation")
+ 	}
+ 	name := "ios-arm64"
+ 	if simulator {
+ 		name = "ios-simulator"
+@@ -643,20 +646,24 @@
+ 	if err == nil {
+ 		err = checkPrivateAPIs(filepath.Join(bundle, c.executableName()))
+ 	}
+-	if err == nil {
++	if err == nil && !unsigned {
+ 		tk.set("signing")
+ 		if simulator {
+ 			err = signForSimulator(bundle)
+ 		} else {
+ 			err = prof.sign(opts.work, bundle, c, exts)
+ 		}
+ 	}
+ 	artifact := bundle
+ 	if err == nil && !simulator {
+-		artifact = filepath.Join(stage, c.slug()+"-"+c.Version+".ipa")
++		suffix := ".ipa"
++		if unsigned {
++			suffix = "-ios-unsigned.ipa"
++		}
++		artifact = filepath.Join(stage, c.slug()+"-"+c.Version+suffix)
+ 		err = packIPA(opts.work, bundle, artifact)
+ 		os.RemoveAll(bundle)
+ 	}
+ 	if err := tk.end(err, "Built for iOS"); err != nil {
+ 		return nil, err
+ 	}

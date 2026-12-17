@@ -45,6 +45,40 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/media-decision-hub-linux 
 
 将产物复制到群晖后运行：`./media-decision-hub-linux --host 0.0.0.0 --port 8787 --data /volume1/docker/decision-hub`。
 
+## 云端打包与安装（GitHub Actions）
+
+无需本机安装 Xcode 或 Android Studio / NDK，推送到 GitHub 公开仓库即可免费通过 GitHub Actions 云端打包：
+
+1. **推送代码**：首次推送建议只推送 `main`（不要使用 `--all`，避免推送本地临时分支）：
+
+   ```bash
+   git push -u origin main
+   ```
+
+2. **触发打包**：
+   - 手动触发：在 GitHub 仓库 **Actions → Build & Release → Run workflow** 中点击运行（可填写版本号如 `1.0.0` 并选择是否同时创建 GitHub Release；产物也可直接在 workflow Run 页面底部的 Artifacts 下载）。
+   - 打 Tag 自动发版：
+
+     ```bash
+     git tag v1.0.0 && git push origin v1.0.0
+     ```
+
+3. **Android 安装与可选固定签名**：
+   - 直接下载产物 `decision-studio-<version>-android-arm64.apk` 在手机安装（或手动触发时选择 `android` 全架构包）。
+   - 未配置签名 Secrets 时会使用 CI 临时 Debug 密钥，后续新版本需要卸载旧版再装；若需**覆盖升级保留配对配置**，只需生成一次固定 Keystore 并配置到 GitHub Repository Secrets：
+
+     ```bash
+     keytool -genkeypair -v -keystore release.jks -alias decision-studio -keyalg RSA -keysize 2048 -validity 10000
+     base64 -i release.jks | pbcopy
+     ```
+
+     在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`（如 `decision-studio`，可选）、`ANDROID_KEY_PASSWORD`（可选，默认同 keystore 密码）。`release.jks` 已被 `.gitignore` 忽略，请勿提交到仓库。
+
+4. **iOS 侧载安装（未签名 `.ipa`）**：
+   - 云端通过 `scripts/ci/build-ios-unsigned.sh` 产出未签名 `decision-studio-<version>-ios-unsigned.ipa`。
+   - **推荐 SideStore**：首次按 SideStore 指南激活后，可在手机端仅连 Wi-Fi 每 7 天自动续签，无需再连电脑。
+   - **备选 AltStore / Sideloadly**：在 Mac/PC 上导入该 `.ipa`，使用免费个人 Apple ID 重签后安装到 iPhone（每 7 天续签一次，同账号免费自签上限为 3 个 App）。
+
 ## 目录结构
 
 ```
@@ -57,7 +91,10 @@ internal/quarantine/   安全隔离区（原子 manifest、恢复/彻底删除�
 internal/decision/     D1 / OpenAI 决策引擎、路由、Brief 生成检测项
 internal/jobs/         后台并发任务引擎与 SSE Broker
 internal/protocol/     共享 JSON 协议结构
+mobile/                MyGo 跨平台手机 App 与 iOS/Android 原生图库插件
 web/static/            离线响应式 Web 控制台（index.html、styles.css、js/*.js）
+.github/workflows/     GitHub Actions CI 测试与多端打包工作流
+scripts/ci/            云端未签名 iOS .ipa 打包补丁与构建脚本
 ```
 
 ## 测试

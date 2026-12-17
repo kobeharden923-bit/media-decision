@@ -1,0 +1,274 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version without v prefix (e.g. 1.0.0). Blank defaults to 0.1.<run_number>.'
+        required: false
+        type: string
+      android_platform:
+        description: 'Android build target'
+        required: false
+        type: choice
+        default: 'android/arm64'
+        options:
+          - 'android/arm64'
+          - 'android'
+      publish_release:
+        description: 'Create/update a GitHub Release for v<version>'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Compute Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      tag: ${{ steps.calc.outputs.tag }}
+      should_release: ${{ steps.calc.outputs.should_release }}
+      android_platform: ${{ steps.calc.outputs.android_platform }}
+    steps:
+      - name: Resolve version and targets
+        id: calc
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            SHOULD_RELEASE="true"
+            ANDROID_PLATFORM="android/arm64"
+          else
+            RAW_VER="${{ inputs.version }}"
+            VERSION="${RAW_VER#v}"
+            if [[ -z "$VERSION" ]]; then
+              VERSION="0.1.${GITHUB_RUN_NUMBER}"
+            fi
+            SHOULD_RELEASE="${{ inputs.publish_release }}"
+            ANDROID_PLATFORM="${{ inputs.android_platform }}"
+            if [[ -z "$ANDROID_PLATFORM" ]]; then
+              ANDROID_PLATFORM="android/arm64"
+            fi
+          fi
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid version '$VERSION' (expected semantic version like 1.0.0)" >&2
+            exit 1
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "tag=v$VERSION"
+            echo "should_release=$SHOULD_RELEASE"
+            echo "android_platform=$ANDROID_PLATFORM"
+          } >> "$GITHUB_OUTPUT"
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    needs: meta
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK 36 & NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "sdkmanager not found under $SDK_ROOT" >&2
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+
+          if [[ -z "${ANDROID_NDK_HOME:-}" ]] && ! ls -d "$SDK_ROOT/ndk/"* >/dev/null 2>&1; then
+            "$SDKMANAGER" "ndk;28.0.13004108"
+          fi
+
+      - name: Configure optional release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            if [[ -z "$ANDROID_KEYSTORE_PASSWORD" ]]; then
+              echo "ANDROID_KEYSTORE_PASSWORD secret is required when ANDROID_KEYSTORE_BASE64 is set" >&2
+              exit 1
+            fi
+            KS_PATH="${RUNNER_TEMP}/release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            ALIAS="${ANDROID_KEY_ALIAS:-decision-studio}"
+            jq --arg ks "$KS_PATH" --arg alias "$ALIAS" \
+              '.android.keystore = $ks | .android.keyAlias = $alias' \
+              mobile/mygo.json > mobile/mygo.json.tmp
+            mv mobile/mygo.json.tmp mobile/mygo.json
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; APK will use an ephemeral debug key (re-install needed if upgrading later)."
+          fi
+
+      - name: Build Android APK & AAB
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd mobile
+          go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build \
+            -platform "${{ needs.meta.outputs.android_platform }}" \
+            -version "${{ needs.meta.outputs.version }}" \
+            -o dist
+
+      - name: Stage APK artifact
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          PLATFORM="${{ needs.meta.outputs.android_platform }}"
+          ABI_LABEL="universal"
+          if [[ "$PLATFORM" == "android/arm64" ]]; then
+            ABI_LABEL="arm64"
+          fi
+          SRC="mobile/dist/android/decision-studio-${VERSION}.apk"
+          if [[ ! -f "$SRC" ]]; then
+            echo "expected APK not found: $SRC" >&2
+            ls -la mobile/dist/android || true
+            exit 1
+          fi
+          mkdir -p out
+          cp "$SRC" "out/decision-studio-${VERSION}-android-${ABI_LABEL}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: out/*.apk
+          if-no-files-found: error
+
+  build-ios-unsigned:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-15
+    needs: meta
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/go.sum
+
+      - name: Show Xcode toolchain
+        run: xcodebuild -version
+
+      - name: Build unsigned iOS IPA
+        run: ./scripts/ci/build-ios-unsigned.sh "${{ needs.meta.outputs.version }}"
+
+      - name: Upload iOS unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: mobile/dist/ios-arm64/decision-studio-${{ needs.meta.outputs.version }}-ios-unsigned.ipa
+          if-no-files-found: error
+
+  build-hub:
+    name: Build Decision Hub Binaries
+    runs-on: ubuntu-latest
+    needs: meta
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Cross-compile Decision Hub
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          mkdir -p out
+          for target in darwin/arm64 darwin/amd64 linux/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$STAGE/decision-hub" ./cmd/hub
+            tar -C "$STAGE" -czf "out/decision-hub-${VERSION}-${GOOS}-${GOARCH}.tar.gz" decision-hub
+            rm -rf "$STAGE"
+          done
+
+      - name: Upload Hub binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-binaries
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - meta
+      - build-android
+      - build-ios-unsigned
+      - build-hub
+    if: needs.meta.outputs.should_release == 'true'
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          ls -la
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Decision Studio ${{ needs.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-files/*
+          body: |
+            ### 产物说明
+            - **Android**：下载 `decision-studio-*-android-*.apk` 直接安装。
+            - **iOS（未签名 `.ipa`）**：下载 `decision-studio-*-ios-unsigned.ipa`，使用 **SideStore**（推荐，手机端 Wi-Fi 自动 7 天续签）、**AltStore** 或 **Sideloadly** 以个人 Apple ID 重签安装。
+            - **Decision Hub（Mac / NAS / Linux）**：下载对应平台的 `decision-hub-*.tar.gz` 解压运行，作为局域网主控端。
