@@ -79,22 +79,22 @@ jobs:
     needs: meta
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Ensure Android SDK 36 & NDK
         run: |
@@ -169,7 +169,7 @@ jobs:
           cp "$SRC" "out/decision-studio-${VERSION}-android-${ABI_LABEL}.apk"
 
       - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-apk
           path: out/*.apk
@@ -177,14 +177,14 @@ jobs:
 
   build-ios-unsigned:
     name: Build iOS Unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-latest
     needs: meta
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: |
@@ -198,7 +198,7 @@ jobs:
         run: ./scripts/ci/build-ios-unsigned.sh "${{ needs.meta.outputs.version }}"
 
       - name: Upload iOS unsigned IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ios-unsigned-ipa
           path: mobile/dist/ios-arm64/decision-studio-${{ needs.meta.outputs.version }}-ios-unsigned.ipa
@@ -210,10 +210,10 @@ jobs:
     needs: meta
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
@@ -232,7 +232,7 @@ jobs:
           done
 
       - name: Upload Hub binaries artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hub-binaries
           path: out/*.tar.gz
@@ -249,7 +249,7 @@ jobs:
     if: needs.meta.outputs.should_release == 'true'
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
@@ -261,7 +261,7 @@ jobs:
           ls -la
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: Decision Studio ${{ needs.meta.outputs.tag }}
