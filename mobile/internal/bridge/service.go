@@ -48,10 +48,15 @@ type Bridge struct {
 	previews    map[string]previewRecord
 	previewPath string
 
-	permMu       sync.Mutex
-	permAsked    bool
-	lastPerm     PermissionStatus
-	thumbCache   *localThumbCache
+	permMu     sync.Mutex
+	permAsked  bool
+	lastPerm   PermissionStatus
+	thumbCache *localThumbCache
+
+	eventMu     sync.Mutex
+	eventSink   func(HubEvent)
+	eventNotify chan struct{}
+	eventDone   chan struct{}
 }
 
 func defaultTransport() *http.Transport {
@@ -82,7 +87,13 @@ func NewBridge(cfgStore *ConfigStore, lib PhotoLibrary) *Bridge {
 		previews:    map[string]previewRecord{},
 		previewPath: filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
 		thumbCache:  newLocalThumbCache(160, 8<<20),
+		eventNotify: make(chan struct{}, 1),
 	}
+	cfgStore.setOnChange(func(old, next Config) {
+		if old.HubURL != next.HubURL || old.AuthToken != next.AuthToken {
+			b.notifyEventLoop()
+		}
+	})
 	tr := defaultTransport()
 	b.setTransport(tr)
 	b.loadPreviewState()

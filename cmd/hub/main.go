@@ -6,57 +6,24 @@ import (
 	"fmt"
 	"log"
 	"media-decision/internal/jobs"
+	"media-decision/internal/lanaddr"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"media-decision/internal/quarantine"
 	"media-decision/internal/server"
 	"media-decision/internal/store"
 	"media-decision/web"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 )
 
 func lanAddresses(port int) []string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	seen := map[string]bool{}
-	out := []string{}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addrs, _ := iface.Addrs()
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			v4 := ip.To4()
-			if v4 == nil || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			s := v4.String()
-			if seen[s] {
-				continue
-			}
-			seen[s] = true
-			out = append(out, fmt.Sprintf("http://%s:%d", s, port))
-		}
-	}
-	return out
+	return lanaddr.URLs(strconv.Itoa(port))
 }
 
 func main() {

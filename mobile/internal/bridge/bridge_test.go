@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"media-decision/mobileapi/testhub"
 
 	"github.com/egoist/mygo"
+	"github.com/skip2/go-qrcode"
 )
 
 type rtFunc func(*http.Request) (*http.Response, error)
@@ -1425,5 +1427,175 @@ func TestPairingPayloadAndQRRoundTrip(t *testing.T) {
 	h.proxy.ServeHTTP(rec, req)
 	if rec.Code != 400 {
 		t.Fatalf("expected 400 for invalid scheme, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPairingQRDecodeRealPayload280And512(t *testing.T) {
+	token := "0123456789abcdef0123456789abcdef" // 32 chars, like a real auth_token
+	hubURL := "http://192.168.1.188:8787"
+	uri := mp.BuildPairingURI(hubURL, token)
+	if len(uri) < 84 || len(token) != 32 {
+		t.Fatalf("test payload too short: len=%d uri=%q", len(uri), uri)
+	}
+	for _, size := range []int{280, 512} {
+		pngBytes, err := qrcode.Encode(uri, qrcode.Medium, size)
+		if err != nil {
+			t.Fatalf("qrcode.Encode size=%d: %v", size, err)
+		}
+		info, found, err := DecodePairingQR(pngBytes)
+		if err != nil || !found {
+			t.Fatalf("PNG size=%d decode failed: found=%v err=%v", size, found, err)
+		}
+		if info.HubURL != hubURL || info.AuthToken != token {
+			t.Fatalf("PNG size=%d parsed wrong: %+v", size, info)
+		}
+
+		img, _, err := image.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			t.Fatalf("decode generated PNG: %v", err)
+		}
+		var jpg bytes.Buffer
+		if err := jpeg.Encode(&jpg, img, &jpeg.Options{Quality: 80}); err != nil {
+			t.Fatalf("jpeg encode: %v", err)
+		}
+		info, found, err = DecodePairingQR(jpg.Bytes())
+		if err != nil || !found {
+			t.Fatalf("JPEG size=%d decode failed: found=%v err=%v", size, found, err)
+		}
+		if info.HubURL != hubURL || info.AuthToken != token {
+			t.Fatalf("JPEG size=%d parsed wrong: %+v", size, info)
+		}
+	}
+}
+
+func countEventRequests(ht *handlerTransport) int {
+	n := 0
+	for _, r := range ht.recorded() {
+		if r.Method == http.MethodGet && r.Path == "/api/v1/events" {
+			n++
+		}
+	}
+	return n
+}
+
+func waitHubEvent(t *testing.T, ch <-chan HubEvent, timeout time.Duration, pred func(HubEvent) bool, what string) HubEvent {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-ch:
+			if pred(ev) {
+				return ev
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func TestHubEventLoopSSEAndReconnect(t *testing.T) {
+	now := time.Now().Unix()
+	asset := NativeAsset{LocalID: "evt-1", Filename: "evt.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{asset}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	events := make(chan HubEvent, 64)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+	h.b.StartEventLoop(ctx)
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "connected")
+
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	srcID := h.b.Config().SourceID
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=10", nil, "secret-token")
+	var page mp.AssetPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) == 0 {
+		t.Fatalf("list assets: code=%d err=%v body=%s", rec.Code, err, rec.Body.String())
+	}
+	rec = callHub(t, h.env.Handler, http.MethodPost, "/api/v1/sources/"+srcID+"/delete-intents",
+		map[string]any{"asset_id": page.Items[0].ID, "reason": "sse-test"}, "secret-token")
+	if rec.Code != 201 {
+		t.Fatalf("create delete intent: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	ev := waitHubEvent(t, events, 2*time.Second, func(ev HubEvent) bool {
+		return ev.Event == "delete_intents.changed"
+	}, "delete_intents.changed")
+	if !strings.Contains(ev.Data, srcID) {
+		t.Fatalf("event data missing source id: %+v", ev)
+	}
+
+	before := countEventRequests(h.ht)
+	newURL := "http://hub2.test"
+	if _, err := h.b.UpdateConfig(ConfigPatch{HubURL: &newURL}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return countEventRequests(h.ht) >= before+1
+	}, "event loop reconnect after config change")
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "reconnected")
+
+	cancel()
+	h.b.eventMu.Lock()
+	done := h.b.eventDone
+	h.b.eventMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("event loop did not stop after context cancel")
+	}
+}
+
+func TestHubEventLoopWaitsForConfig(t *testing.T) {
+	env, err := testhub.New(testhub.Options{
+		AuthToken:              "secret-token",
+		RequireAuthOnLocalhost: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close()
+	ht := &handlerTransport{handler: env.Handler}
+	store, err := NewConfigStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBridge(store, NewMockPhotoLibrary())
+	b.SetHTTPTransport(ht)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan HubEvent, 16)
+	b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+	b.StartEventLoop(ctx)
+	time.Sleep(120 * time.Millisecond)
+	if n := countEventRequests(ht); n != 0 {
+		t.Fatalf("unconfigured event loop should wait silently, got %d requests", n)
+	}
+	hub := "http://hub.test"
+	token := "secret-token"
+	if _, err := b.UpdateConfig(ConfigPatch{HubURL: &hub, AuthToken: &token}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "connected after config")
+	cancel()
+	b.eventMu.Lock()
+	done := b.eventDone
+	b.eventMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("event loop did not stop after context cancel")
 	}
 }

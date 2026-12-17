@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"media-decision-mobile/internal/bridge"
 	"media-decision-mobile/ui"
 )
+
+var hubEvent = mygo.NewEvent[bridge.HubEvent]("hub:event")
 
 func main() {
 	mygo.App.SetName("Decision Studio")
@@ -42,6 +45,7 @@ func main() {
 
 	mygo.Bind(&bridge.MobileService{Bridge: br})
 
+	eventCtx, cancelEvents := context.WithCancel(context.Background())
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:  "Decision Studio",
@@ -49,6 +53,12 @@ func main() {
 			Width:  430,
 			Height: 860,
 		})
+		br.SetEventSink(func(ev bridge.HubEvent) {
+			_ = hubEvent.Emit(win, ev)
+		})
+		br.StartEventLoop(eventCtx)
+		win.OnClosed(func() { cancelEvents() })
+		mygo.App.OnWillQuit(func(e *mygo.QuitEvent) { cancelEvents() })
 		win.Page().SetPermissionHandler(func(req mygo.PermissionRequest) bool {
 			return strings.HasPrefix(req.Origin, "mygo://") || strings.HasPrefix(req.Origin, "https://mygo.localhost")
 		})

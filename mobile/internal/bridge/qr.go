@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/jpeg"
 	_ "image/png"
 	"net/url"
@@ -91,9 +93,62 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+func qrDecodeHints() map[gozxing.DecodeHintType]any {
+	return map[gozxing.DecodeHintType]any{
+		gozxing.DecodeHintType_TRY_HARDER:    true,
+		gozxing.DecodeHintType_CHARACTER_SET: "UTF-8",
+	}
+}
+
+func decodeQRImage(img image.Image, globalHistogram bool) (string, error) {
+	var bmp *gozxing.BinaryBitmap
+	var err error
+	if globalHistogram {
+		src := gozxing.NewLuminanceSourceFromImage(img)
+		// gozxing v0.1.1 spells this constructor "Histgram" (missing o).
+		binarizer := gozxing.NewGlobalHistgramBinarizer(src)
+		bmp, err = gozxing.NewBinaryBitmap(binarizer)
+	} else {
+		bmp, err = gozxing.NewBinaryBitmapFromImage(img)
+	}
+	if err != nil {
+		return "", err
+	}
+	res, err := qrcode.NewQRCodeReader().Decode(bmp, qrDecodeHints())
+	if err != nil {
+		return "", err
+	}
+	return res.GetText(), nil
+}
+
+// upscaleWithQuietZone doubles the image with nearest-neighbor sampling and
+// wraps it in a white 24px quiet zone, improving decoding of small or tightly
+// cropped QR screenshots.
+func upscaleWithQuietZone(img image.Image) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	const quiet = 24
+	dst := image.NewRGBA(image.Rect(0, 0, w*2+quiet*2, h*2+quiet*2))
+	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := color.RGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.RGBA)
+			dx := quiet + x*2
+			dy := quiet + y*2
+			dst.SetRGBA(dx, dy, c)
+			dst.SetRGBA(dx+1, dy, c)
+			dst.SetRGBA(dx, dy+1, c)
+			dst.SetRGBA(dx+1, dy+1, c)
+		}
+	}
+	return dst
+}
+
 // DecodePairingQR decodes a QR code from JPEG/PNG bytes and parses it as
-// PairingInfo. If the image contains no readable QR code yet, found is false
-// and err is nil so camera frame polling can continue seamlessly.
+// PairingInfo. It tries multiple binarizers on the original image and, when
+// needed, on a nearest-neighbor 2x upscale with a 24px white quiet zone. If
+// the image contains no readable QR code yet, found is false and err is nil so
+// camera frame polling can continue seamlessly.
 func DecodePairingQR(imgBytes []byte) (PairingInfo, bool, error) {
 	if len(imgBytes) == 0 {
 		return PairingInfo{}, false, errors.New("图片数据为空")
@@ -102,34 +157,24 @@ func DecodePairingQR(imgBytes []byte) (PairingInfo, bool, error) {
 	if err != nil {
 		return PairingInfo{}, false, fmt.Errorf("无法解析图片: %w", err)
 	}
-	bmp, err := gozxing.NewBinaryBitmapFromImage(img)
-	if err != nil {
-		if isNoQRFoundErr(err) {
-			return PairingInfo{}, false, nil
+	tryImage := func(src image.Image) (string, bool) {
+		for _, global := range []bool{false, true} {
+			text, err := decodeQRImage(src, global)
+			if err == nil && text != "" {
+				return text, true
+			}
 		}
-		return PairingInfo{}, false, err
+		return "", false
 	}
-	hints := map[gozxing.DecodeHintType]any{
-		gozxing.DecodeHintType_TRY_HARDER: true,
+	if text, ok := tryImage(img); ok {
+		info, err := ParsePairingPayload(text)
+		return info, true, err
 	}
-	res, err := qrcode.NewQRCodeReader().Decode(bmp, hints)
-	if err != nil {
-		if isNoQRFoundErr(err) {
-			return PairingInfo{}, false, nil
-		}
-		return PairingInfo{}, false, err
+	// The original image did not decode (or is small): try a 2x nearest-neighbor
+	// upscale with a white quiet zone using both binarizers.
+	if text, ok := tryImage(upscaleWithQuietZone(img)); ok {
+		info, err := ParsePairingPayload(text)
+		return info, true, err
 	}
-	info, err := ParsePairingPayload(res.GetText())
-	return info, true, err
-}
-
-func isNoQRFoundErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	switch err.(type) {
-	case gozxing.NotFoundException, gozxing.ChecksumException, gozxing.FormatException, gozxing.ReaderException:
-		return true
-	}
-	return false
+	return PairingInfo{}, false, nil
 }

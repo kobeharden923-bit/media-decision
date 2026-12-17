@@ -17,6 +17,9 @@ const state = {
   qrStream: null,
   qrTimer: null,
   qrDecoding: false,
+  barcodeDetector: null,
+  barcodeDetectorDisabled: false,
+  nativeEventBound: false,
 };
 
 function $(id) {
@@ -575,6 +578,32 @@ async function saveAndTestConnection(override = null) {
 }
 
 function connectSSE() {
+  if (typeof window.mygo?.on === 'function') {
+    // Native channel mode: Android WebView buffers proxied SSE responses, so
+    // events arrive through the Go event loop via mygo.on("hub:event").
+    if (state.sse) {
+      try { state.sse.close(); } catch { /* ignore */ }
+      state.sse = null;
+    }
+    if (state.sseTimer) {
+      clearTimeout(state.sseTimer);
+      state.sseTimer = null;
+    }
+    if (!state.nativeEventBound) {
+      state.nativeEventBound = true;
+      window.mygo.on('hub:event', (payload) => {
+        let evt = payload;
+        if (typeof evt === 'string') {
+          try { evt = JSON.parse(evt); } catch { evt = null; }
+        }
+        const name = evt?.event;
+        if (name === 'delete_intents.changed' || name === 'mobile.ack') {
+          loadPendingDeletes().catch(() => {});
+        }
+      });
+    }
+    return;
+  }
   if (state.sse) {
     state.sse.close();
     state.sse = null;
@@ -633,13 +662,17 @@ async function decodeImageBlobViaBridge(blob) {
   });
 }
 
-function canvasToJpegBlob(canvas, quality = 0.78) {
+function canvasToBlob(canvas, mime, quality) {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
       else reject(new Error('编码图片失败'));
-    }, 'image/jpeg', quality);
+    }, mime, quality);
   });
+}
+
+function canvasToJpegBlob(canvas, quality = 0.78) {
+  return canvasToBlob(canvas, 'image/jpeg', quality);
 }
 
 async function scanQrFrame() {
@@ -658,20 +691,37 @@ async function scanQrFrame() {
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, w, h);
 
-    if ('BarcodeDetector' in window) {
+    if (!state.barcodeDetectorDisabled && 'BarcodeDetector' in window) {
       try {
-        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-        const codes = await detector.detect(canvas);
-        if (codes && codes.length > 0 && codes[0].rawValue) {
-          const parsed = await api('/_mobile/pair/parse', {
-            method: 'POST',
-            body: { text: codes[0].rawValue },
-          });
-          await applyPairingInfo(parsed);
-          return;
+        if (!state.barcodeDetector) {
+          const BD = window.BarcodeDetector;
+          if (typeof BD.getSupportedFormats === 'function') {
+            const formats = await BD.getSupportedFormats();
+            if (!Array.isArray(formats) || !formats.includes('qr_code')) {
+              state.barcodeDetectorDisabled = true;
+            } else {
+              state.barcodeDetector = new BD({ formats: ['qr_code'] });
+            }
+          } else {
+            state.barcodeDetector = new BD({ formats: ['qr_code'] });
+          }
+        }
+        if (!state.barcodeDetectorDisabled && state.barcodeDetector) {
+          const codes = await state.barcodeDetector.detect(canvas);
+          if (codes && codes.length > 0 && codes[0].rawValue) {
+            const parsed = await api('/_mobile/pair/parse', {
+              method: 'POST',
+              body: { text: codes[0].rawValue },
+            });
+            await applyPairingInfo(parsed);
+            return;
+          }
         }
       } catch {
-        // Fallback to pure-Go ZXing decoder below.
+        // Mark disabled once so unsupported/not-operational detectors do not
+        // spam logs every 320ms; fall back to pure-Go ZXing below.
+        state.barcodeDetectorDisabled = true;
+        state.barcodeDetector = null;
       }
     }
 
@@ -735,33 +785,45 @@ function stopQrScanner() {
 async function handlePickedQrFile(file) {
   if (!file) return;
   $('qrStatusText').textContent = '正在识别图片中的二维码…';
+  let url = null;
+  let img = null;
   try {
-    const url = URL.createObjectURL(file);
-    try {
-      const img = await new Promise((resolve, reject) => {
+    let res;
+    const directType = file.type === 'image/png' || file.type === 'image/jpeg';
+    if (directType && file.size <= 2 * 1024 * 1024) {
+      // Send the original PNG/JPEG bytes straight to Go; canvas re-encoding
+      // can blur QR module edges and break small screenshots.
+      res = await decodeImageBlobViaBridge(file);
+    } else {
+      url = URL.createObjectURL(file);
+      img = await new Promise((resolve, reject) => {
         const i = new Image();
         i.onload = () => resolve(i);
         i.onerror = () => reject(new Error('无法读取图片'));
         i.src = url;
       });
-      const maxDim = 720;
+      const maxDim = 1200;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(120, Math.round(img.width * scale));
       canvas.height = Math.max(120, Math.round(img.height * scale));
       canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-      const blob = await canvasToJpegBlob(canvas, 0.85);
-      const res = await decodeImageBlobViaBridge(blob);
-      if (!res?.found || !res.hub_url) {
-        $('qrStatusText').textContent = '未在图片中识别到配对二维码，请换一张清晰的截图';
-        return;
-      }
-      await applyPairingInfo(res);
-    } finally {
-      URL.revokeObjectURL(url);
+      const isSmallImage = Math.max(img.width, img.height) <= maxDim;
+      const blob = isSmallImage
+        ? await canvasToBlob(canvas, 'image/png')
+        : await canvasToBlob(canvas, 'image/jpeg', 0.92);
+      res = await decodeImageBlobViaBridge(blob);
     }
+    if (!res?.found || !res.hub_url) {
+      $('qrStatusText').textContent = '未在图片中识别到配对二维码，请换一张清晰的截图';
+      return;
+    }
+    await applyPairingInfo(res);
   } catch (err) {
     $('qrStatusText').textContent = `识别失败：${err.message}`;
+  } finally {
+    if (img) img.src = '';
+    if (url) URL.revokeObjectURL(url);
   }
 }
 
@@ -872,6 +934,13 @@ function bindEvents() {
       loadPendingDeletes().catch(() => {});
     }
   }, 15000);
+
+  // Fallback refresh when the app returns to the foreground.
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.status?.configured) {
+      loadPendingDeletes().catch(() => {});
+    }
+  });
 }
 
 async function init() {

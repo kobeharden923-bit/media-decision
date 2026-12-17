@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"io"
 	"media-decision/internal/decision"
 	"media-decision/internal/jobs"
@@ -931,6 +932,13 @@ func TestPairingQRCode(t *testing.T) {
 	b := rec.Body.Bytes()
 	if len(b) < 8 || string(b[:4]) != "\x89PNG" {
 		t.Fatalf("invalid PNG header len=%d", len(b))
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("decode PNG config: %v", err)
+	}
+	if cfg.Width != 512 || cfg.Height != 512 {
+		t.Fatalf("pairing QR size=%dx%d want 512x512", cfg.Width, cfg.Height)
 	}
 	bad := e.do("GET", "/api/v1/settings/pairing-qr?url=javascript:alert(1)", nil, nil)
 	mustStatus(t, bad, 400)

@@ -6,11 +6,11 @@ import (
 	"errors"
 	"io"
 	"media-decision/internal/decision"
+	"media-decision/internal/lanaddr"
 	"media-decision/internal/protocol"
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -19,54 +19,11 @@ import (
 
 func lanURLs(r *http.Request) []string {
 	port := "8787"
-	host := r.Host
-	if h, p, err := net.SplitHostPort(host); err == nil {
-		_ = h
-		if p != "" {
-			port = p
-		}
+	if _, p, err := net.SplitHostPort(r.Host); err == nil && p != "" {
+		port = p
 	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return []string{}
-	}
-	seen := map[string]bool{}
-	out := []string{}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			var ip net.IP
-			switch v := a.(type) {
-			case *net.IPNet:
-				ip = v.IP
-			case *net.IPAddr:
-				ip = v.IP
-			}
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			v4 := ip.To4()
-			if v4 == nil || v4.IsLinkLocalUnicast() {
-				continue
-			}
-			ipStr := v4.String()
-			if seen[ipStr] {
-				continue
-			}
-			seen[ipStr] = true
-			out = append(out, "http://"+net.JoinHostPort(ipStr, port))
-		}
-	}
-	sort.Strings(out)
-	return out
+	return lanaddr.URLs(port)
 }
-
 func (s *Server) settingsResponse(r *http.Request, cfg protocol.Settings) map[string]any {
 	raw, _ := json.Marshal(cfg)
 	m := map[string]any{}
@@ -131,7 +88,7 @@ func (s *Server) handlePairingQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uri := protocol.BuildPairingURI(hubURL, cfg.AuthToken)
-	pngBytes, err := qrcode.Encode(uri, qrcode.Medium, 280)
+	pngBytes, err := qrcode.Encode(uri, qrcode.Medium, 512)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), "qr_encode_failed")
 		return

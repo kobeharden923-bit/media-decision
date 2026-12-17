@@ -135,10 +135,17 @@ func (p ConfigPatch) Apply(c *Config) {
 
 // ConfigStore persists Config atomically at dataDir/mobile_config.json.
 type ConfigStore struct {
-	mu      sync.RWMutex
-	dataDir string
-	path    string
-	cfg     Config
+	mu       sync.RWMutex
+	dataDir  string
+	path     string
+	cfg      Config
+	onChange func(old, next Config)
+}
+
+func (s *ConfigStore) setOnChange(fn func(old, next Config)) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
 }
 
 // NewConfigStore opens or creates the config file in dataDir.
@@ -188,14 +195,21 @@ func (s *ConfigStore) Get() Config {
 
 // Set replaces and persists the config.
 func (s *ConfigStore) Set(cfg Config) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	cfg = cfg.Clone()
 	cfg.Normalize()
+	s.mu.Lock()
+	old := s.cfg.Clone()
 	if err := s.writeLocked(cfg); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.cfg = cfg.Clone()
+	cb := s.onChange
+	next := s.cfg.Clone()
+	s.mu.Unlock()
+	if cb != nil {
+		cb(old, next)
+	}
 	return nil
 }
 
@@ -203,16 +217,24 @@ func (s *ConfigStore) Set(cfg Config) error {
 // in-memory value. If fn or the write fails the old config stays intact.
 func (s *ConfigStore) Update(fn func(*Config) error) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	old := s.cfg.Clone()
 	next := s.cfg.Clone()
 	if err := fn(&next); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	next.Normalize()
 	if err := s.writeLocked(next); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.cfg = next.Clone()
+	cb := s.onChange
+	out := s.cfg.Clone()
+	s.mu.Unlock()
+	if cb != nil {
+		cb(old, out)
+	}
 	return nil
 }
 
