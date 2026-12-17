@@ -206,10 +206,24 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 			writeStoreError(w, err)
 			return
 		}
-		missingPreview := in.PreviewKey == "" || in.PreviewFrameCount <= 0
+		// Preview presence is decided by what the Hub actually has on disk,
+		// not by fields the client echoes back. That way a rebuilt database
+		// or an LRU-evicted preview cache correctly asks the phone to upload
+		// frames again.
+		previewKey, previewFrameCount := "", 0
+		if stored, gerr := s.Store.GetAsset(r.Context(), id); gerr == nil && stored != nil {
+			previewKey, previewFrameCount = stored.PreviewKey, stored.PreviewFrameCount
+		}
+		hasPreview := false
+		if previewKey != "" && previewFrameCount > 0 && s.Previewer != nil {
+			if _, perr := s.Previewer.ThumbFile(previewKey); perr == nil {
+				hasPreview = true
+			}
+		}
+		missingPreview := !hasPreview
 		synced := protocol.MobileSyncedAsset{
 			ID: id, AssetKey: assetKey, Filename: filename,
-			PreviewKey: in.PreviewKey, PreviewFrameCount: in.PreviewFrameCount,
+			PreviewKey: previewKey, PreviewFrameCount: previewFrameCount,
 			MissingPreview: missingPreview,
 		}
 		resp.Assets = append(resp.Assets, synced)

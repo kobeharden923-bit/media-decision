@@ -1,0 +1,236 @@
+package bridge
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+const (
+	defaultSinceDays = 7
+	defaultMaxWidth  = 512
+	defaultFrames    = 4
+	defaultDevice    = "我的手机"
+)
+
+// Config is the persisted mobile bridge configuration.
+type Config struct {
+	HubURL           string `json:"hub_url"`
+	AuthToken        string `json:"auth_token,omitempty"`
+	DeviceName       string `json:"device_name"`
+	SourceID         string `json:"source_id,omitempty"`
+	LastSyncAt       string `json:"last_sync_at,omitempty"`
+	DefaultSinceDays int    `json:"default_since_days"`
+	MaxWidth         int    `json:"max_width"`
+	FrameCount       int    `json:"frame_count"`
+}
+
+// DefaultConfig returns the default configuration.
+func DefaultConfig() Config {
+	return Config{
+		DeviceName:       defaultDevice,
+		DefaultSinceDays: defaultSinceDays,
+		MaxWidth:         defaultMaxWidth,
+		FrameCount:       defaultFrames,
+	}
+}
+
+// Normalize fills in defaults and trims string fields.
+func (c *Config) Normalize() {
+	c.HubURL = strings.TrimSpace(c.HubURL)
+	c.AuthToken = strings.TrimSpace(c.AuthToken)
+	c.DeviceName = strings.TrimSpace(c.DeviceName)
+	c.SourceID = strings.TrimSpace(c.SourceID)
+	c.LastSyncAt = strings.TrimSpace(c.LastSyncAt)
+	if c.DeviceName == "" {
+		c.DeviceName = defaultDevice
+	}
+	if c.DefaultSinceDays <= 0 {
+		c.DefaultSinceDays = defaultSinceDays
+	}
+	if c.MaxWidth <= 0 {
+		c.MaxWidth = defaultMaxWidth
+	}
+	if c.MaxWidth > 4096 {
+		c.MaxWidth = 4096
+	}
+	if c.FrameCount <= 0 {
+		c.FrameCount = defaultFrames
+	}
+	if c.FrameCount > 6 {
+		c.FrameCount = 6
+	}
+}
+
+// ConfigPatch is a partial update to Config. Nil fields keep their old value.
+type ConfigPatch struct {
+	HubURL           *string `json:"hub_url,omitempty"`
+	AuthToken        *string `json:"auth_token,omitempty"`
+	DeviceName       *string `json:"device_name,omitempty"`
+	SourceID         *string `json:"source_id,omitempty"`
+	LastSyncAt       *string `json:"last_sync_at,omitempty"`
+	DefaultSinceDays *int    `json:"default_since_days,omitempty"`
+	MaxWidth         *int    `json:"max_width,omitempty"`
+	FrameCount       *int    `json:"frame_count,omitempty"`
+}
+
+// Apply merges non-nil fields into c.
+func (p ConfigPatch) Apply(c *Config) {
+	if p.HubURL != nil {
+		c.HubURL = strings.TrimSpace(*p.HubURL)
+	}
+	if p.AuthToken != nil {
+		c.AuthToken = strings.TrimSpace(*p.AuthToken)
+	}
+	if p.DeviceName != nil {
+		c.DeviceName = strings.TrimSpace(*p.DeviceName)
+	}
+	if p.SourceID != nil {
+		c.SourceID = strings.TrimSpace(*p.SourceID)
+	}
+	if p.LastSyncAt != nil {
+		c.LastSyncAt = strings.TrimSpace(*p.LastSyncAt)
+	}
+	if p.DefaultSinceDays != nil {
+		c.DefaultSinceDays = *p.DefaultSinceDays
+	}
+	if p.MaxWidth != nil {
+		c.MaxWidth = *p.MaxWidth
+	}
+	if p.FrameCount != nil {
+		c.FrameCount = *p.FrameCount
+	}
+}
+
+// ConfigStore persists Config atomically at dataDir/mobile_config.json.
+type ConfigStore struct {
+	mu      sync.RWMutex
+	dataDir string
+	path    string
+	cfg     Config
+}
+
+// NewConfigStore opens or creates the config file in dataDir.
+func NewConfigStore(dataDir string) (*ConfigStore, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, errors.New("data dir is required")
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	s := &ConfigStore{
+		dataDir: dataDir,
+		path:    filepath.Join(dataDir, "mobile_config.json"),
+		cfg:     DefaultConfig(),
+	}
+	b, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := s.writeLocked(s.cfg); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	cfg.Normalize()
+	s.cfg = cfg
+	return s, nil
+}
+
+// DataDir returns the directory holding the config and local state files.
+func (s *ConfigStore) DataDir() string { return s.dataDir }
+
+// Path returns the config file path.
+func (s *ConfigStore) Path() string { return s.path }
+
+// Get returns a copy of the current config.
+func (s *ConfigStore) Get() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+// Set replaces and persists the config.
+func (s *ConfigStore) Set(cfg Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg.Normalize()
+	if err := s.writeLocked(cfg); err != nil {
+		return err
+	}
+	s.cfg = cfg
+	return nil
+}
+
+// Update applies fn to a copy, persists it, and only then replaces the
+// in-memory value. If fn or the write fails the old config stays intact.
+func (s *ConfigStore) Update(fn func(*Config) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg
+	if err := fn(&next); err != nil {
+		return err
+	}
+	next.Normalize()
+	if err := s.writeLocked(next); err != nil {
+		return err
+	}
+	s.cfg = next
+	return nil
+}
+
+func (s *ConfigStore) writeLocked(cfg Config) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return atomicWriteFile(s.path, b, 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

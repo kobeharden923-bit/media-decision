@@ -6,6 +6,7 @@ import { initInspector } from './inspector.js';
 import { initTasks, loadTasks, renderTaskUI, connectSSE } from './tasks.js';
 import { initCleanup, openCleanupModal } from './cleanup.js';
 import { initSettings, loadSettings } from './settings.js';
+import { initMobileBridge } from './mobile_bridge.js';
 
 function bindModals() {
   document.querySelectorAll('[data-close]').forEach((btn) => {
@@ -63,6 +64,7 @@ async function bootstrap() {
   initSettings();
   bindModals();
   bindMobileTabs();
+  initMobileBridge().catch((err) => console.debug('mobile bridge unavailable', err));
 
   // Initial data load; individual failures are surfaced by api() 401 dialog.
   await loadSettings();
@@ -83,6 +85,16 @@ async function bootstrap() {
     await loadTasks();
     await loadAssets();
   }
+  // Re-bootstrap data after first-time mobile pairing so the app becomes
+  // usable immediately without a restart.
+  on('hub-paired', async () => {
+    try { await loadSettings(); } catch (err) { console.error('loadSettings failed', err); }
+    try { await loadRuleSets(false); } catch (err) { console.error('loadRuleSets failed', err); }
+    try { await loadSources(true); } catch (err) { console.error('loadSources failed', err); }
+    try { await loadTasks(); } catch (err) { console.error('loadTasks failed', err); }
+    connectSSE();
+    emit('refresh-assets');
+  });
   // Keep task UI in sync when switching sources/rulesets.
   on('source-changed', () => renderTaskUI());
   on('ruleset-rerouted', () => renderTaskUI());

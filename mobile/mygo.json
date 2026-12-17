@@ -1,0 +1,27 @@
+{
+  "name": "Decision Studio",
+  "slug": "decision-studio",
+  "identifier": "com.decisionstudio.mobile",
+  "version": "1.0.0",
+  "main": ".",
+  "frontendDist": "../web/static",
+  "ios": {
+    "minimumSystemVersion": "17.0",
+    "infoPlist": {
+      "NSPhotoLibraryUsageDescription": "Decision Studio 需要访问您的照片图库，以便增量同步元数据、生成预览帧并在您确认后安全删除已过滤素材。",
+      "NSLocalNetworkUsageDescription": "Decision Studio 需要访问本地网络，以连接同一局域网内的 Mac Decision Hub。",
+      "NSAppTransportSecurity": {
+        "NSAllowsLocalNetworking": true
+      }
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "permissions": [
+      "INTERNET",
+      "READ_MEDIA_IMAGES",
+      "READ_MEDIA_VIDEO",
+      "READ_EXTERNAL_STORAGE"
+    ]
+  }
+}

@@ -1,0 +1,232 @@
+// Package photolib bridges Go to the native photo-library plugin on iOS and
+// Android. It keeps the JSON request/response structs and parsing logic free
+// of platform build tags so they can be unit-tested on macOS with a mock
+// Caller.
+package photolib
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+
+	"media-decision-mobile/internal/bridge"
+)
+
+// PluginID is the native plugin id declared in mygo-plugin.json.
+const PluginID = "photolib"
+
+// ErrUnsupported is returned on non-mobile builds where the native plugin is
+// not linked into the app.
+var ErrUnsupported = errors.New("photolib: native photo library is only available on iOS and Android")
+
+// Caller abstracts mygo.Native("photolib").Call for testing.
+type Caller interface {
+	Call(ctx context.Context, method string, args any, reply any) error
+}
+
+// Library implements bridge.PhotoLibrary over the native plugin.
+type Library struct {
+	caller Caller
+}
+
+// NewWithCaller creates a Library with an injected caller.
+func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
+
+func (l *Library) c() (Caller, error) {
+	if l == nil || l.caller == nil {
+		return nil, ErrUnsupported
+	}
+	return l.caller, nil
+}
+
+// RequestArgs is the (empty) request for requestPermission.
+type RequestArgs struct{}
+
+// PermissionResponse is the native reply for requestPermission.
+type PermissionResponse struct {
+	Status string `json:"status"`
+}
+
+// ScanArgs are the JSON arguments for scanAssets.
+type ScanArgs struct {
+	SinceTimestamp int64 `json:"sinceTimestamp"`
+	Offset         int   `json:"offset"`
+	Limit          int   `json:"limit"`
+}
+
+// NativeAssetDTO mirrors the native asset metadata fields.
+type NativeAssetDTO struct {
+	LocalID   string  `json:"localId"`
+	Filename  string  `json:"filename"`
+	AlbumName string  `json:"albumName"`
+	MediaType string  `json:"mediaType"`
+	Size      int64   `json:"size"`
+	TakenAt   int64   `json:"takenAt"`
+	Width     int     `json:"width"`
+	Height    int     `json:"height"`
+	Duration  float64 `json:"duration"`
+}
+
+// ScanResponse is the native reply for scanAssets.
+type ScanResponse struct {
+	Items   []NativeAssetDTO `json:"items"`
+	HasMore bool             `json:"hasMore"`
+}
+
+// FramesArgs are the JSON arguments for getFrames.
+type FramesArgs struct {
+	LocalID   string `json:"localId"`
+	MediaType string `json:"mediaType"`
+	MaxWidth  int    `json:"maxWidth"`
+	Count     int    `json:"count"`
+}
+
+// FramesResponse is the native reply for getFrames: base64 JPEG frames.
+type FramesResponse struct {
+	Frames   []string `json:"frames"`
+	Duration float64  `json:"duration"`
+}
+
+// TrashArgs are the JSON arguments for trashAssets.
+type TrashArgs struct {
+	LocalIDs []string `json:"localIds"`
+}
+
+// TrashOutcomeDTO is one native trash result.
+type TrashOutcomeDTO struct {
+	LocalID string `json:"localId"`
+	Status  string `json:"status"`
+	Error   string `json:"error,omitempty"`
+}
+
+// TrashResponse is the native reply for trashAssets.
+type TrashResponse struct {
+	Outcomes []TrashOutcomeDTO `json:"outcomes"`
+}
+
+// RequestPermission asks the native plugin for photo library permission.
+func (l *Library) RequestPermission(ctx context.Context) (bridge.PermissionStatus, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.PermissionDenied, err
+	}
+	var resp PermissionResponse
+	if err := caller.Call(ctx, "requestPermission", RequestArgs{}, &resp); err != nil {
+		return bridge.PermissionDenied, err
+	}
+	switch strings.ToLower(strings.TrimSpace(resp.Status)) {
+	case "authorized":
+		return bridge.PermissionAuthorized, nil
+	case "limited":
+		return bridge.PermissionLimited, nil
+	case "denied":
+		return bridge.PermissionDenied, nil
+	default:
+		return bridge.PermissionDenied, fmt.Errorf("photolib: unknown permission status %q", resp.Status)
+	}
+}
+
+// ScanAssets fetches one page of photo/video metadata.
+func (l *Library) ScanAssets(ctx context.Context, req bridge.ScanRequest) (bridge.ScanPage, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.ScanPage{}, err
+	}
+	var resp ScanResponse
+	args := ScanArgs{SinceTimestamp: req.SinceTimestamp, Offset: req.Offset, Limit: req.Limit}
+	if err := caller.Call(ctx, "scanAssets", args, &resp); err != nil {
+		return bridge.ScanPage{}, err
+	}
+	items := make([]bridge.NativeAsset, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		items = append(items, bridge.NativeAsset{
+			LocalID:   it.LocalID,
+			Filename:  it.Filename,
+			AlbumName: it.AlbumName,
+			MediaType: it.MediaType,
+			Size:      it.Size,
+			TakenAt:   it.TakenAt,
+			Width:     it.Width,
+			Height:    it.Height,
+			Duration:  it.Duration,
+		})
+	}
+	return bridge.ScanPage{Items: items, HasMore: resp.HasMore}, nil
+}
+
+// GetFrames fetches preview frames as JPEG bytes.
+func (l *Library) GetFrames(ctx context.Context, req bridge.FramesRequest) ([][]byte, float64, error) {
+	caller, err := l.c()
+	if err != nil {
+		return nil, 0, err
+	}
+	var resp FramesResponse
+	args := FramesArgs{
+		LocalID:   req.LocalID,
+		MediaType: req.MediaType,
+		MaxWidth:  req.MaxWidth,
+		Count:     req.Count,
+	}
+	if err := caller.Call(ctx, "getFrames", args, &resp); err != nil {
+		return nil, 0, err
+	}
+	frames := make([][]byte, 0, len(resp.Frames))
+	for i, raw := range resp.Frames {
+		b, err := decodeFrame(raw)
+		if err != nil {
+			return nil, 0, fmt.Errorf("photolib: frame %d: %w", i, err)
+		}
+		frames = append(frames, b)
+	}
+	return frames, resp.Duration, nil
+}
+
+func decodeFrame(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "data:") {
+		if idx := strings.IndexByte(s, ','); idx >= 0 {
+			s = s[idx+1:]
+		}
+	}
+	if s == "" {
+		return nil, errors.New("empty base64 frame")
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	} else {
+		return nil, err
+	}
+}
+
+// TrashAssets asks the native plugin to move assets to the system trash.
+func (l *Library) TrashAssets(ctx context.Context, localIDs []string) ([]bridge.TrashOutcome, error) {
+	caller, err := l.c()
+	if err != nil {
+		return nil, err
+	}
+	var resp TrashResponse
+	args := TrashArgs{LocalIDs: append([]string(nil), localIDs...)}
+	if err := caller.Call(ctx, "trashAssets", args, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]bridge.TrashOutcome, 0, len(resp.Outcomes))
+	for _, it := range resp.Outcomes {
+		status := it.Status
+		errMsg := it.Error
+		switch status {
+		case bridge.TrashStatusConfirmedDeleted, bridge.TrashStatusCancelled, bridge.TrashStatusFailed:
+		default:
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("unknown trash status %q", it.Status)
+			}
+			status = bridge.TrashStatusFailed
+		}
+		out = append(out, bridge.TrashOutcome{LocalID: it.LocalID, Status: status, Error: errMsg})
+	}
+	return out, nil
+}

@@ -429,6 +429,46 @@ input[type="checkbox"] { accent-color: var(--periwinkle); width: 14px; height: 1
 .toast.warn { background: #B45309; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
+/* Mobile bridge (only rendered inside the MyGo phone shell) */
+.mobile-bridge-panel {
+  margin: 10px 8px 0 0;
+  padding: 10px;
+  border: 1px solid #D8E0FF;
+  border-radius: 11px;
+  background: linear-gradient(180deg, #F7F8FF, #FFFFFF);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.mobile-bridge-panel .mb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.mobile-bridge-panel .mb-head h2 {
+  margin: 0;
+  font-size: 12px;
+  letter-spacing: .3px;
+  color: var(--text);
+}
+.mobile-bridge-panel .mb-sync-box,
+.mobile-bridge-panel .mb-delete-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+.mobile-bridge-panel .mb-btn-row {
+  display: flex;
+  gap: 6px;
+}
+.mobile-bridge-panel .mb-btn-row .btn { flex: 1; }
+.mobile-bridge-panel .mb-progress { display: flex; flex-direction: column; gap: 3px; }
+.mobile-bridge-panel .mb-hint { font-size: 10px; line-height: 1.45; }
+.mobile-bridge-panel .test-result { font-size: 10px; padding: 6px; }
+
 /* Mobile tabs */
 .mobile-tabs { display: none; }
 

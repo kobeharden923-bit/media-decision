@@ -1,0 +1,231 @@
+package photolib
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"media-decision-mobile/internal/bridge"
+)
+
+type mockCall struct {
+	Method string
+	Args   map[string]any
+}
+
+type mockCaller struct {
+	calls   []mockCall
+	replies map[string]any
+	err     error
+}
+
+func (m *mockCaller) Call(ctx context.Context, method string, args any, reply any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	var argMap map[string]any
+	if err := json.Unmarshal(rawArgs, &argMap); err != nil {
+		return err
+	}
+	m.calls = append(m.calls, mockCall{Method: method, Args: argMap})
+	if m.err != nil {
+		return m.err
+	}
+	resolved, ok := m.replies[method]
+	if !ok {
+		return errors.New("no mock reply for " + method)
+	}
+	// Simulate the JSON round trip mygo.Native performs.
+	rawReply, err := json.Marshal(resolved)
+	if err != nil {
+		return err
+	}
+	if reply != nil {
+		return json.Unmarshal(rawReply, reply)
+	}
+	return nil
+}
+
+func TestRequestPermissionMapping(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		status string
+		want   bridge.PermissionStatus
+	}{
+		{"authorized", bridge.PermissionAuthorized},
+		{"limited", bridge.PermissionLimited},
+		{"denied", bridge.PermissionDenied},
+	}
+	for _, tc := range cases {
+		mc := &mockCaller{replies: map[string]any{
+			"requestPermission": map[string]any{"status": tc.status},
+		}}
+		lib := NewWithCaller(mc)
+		got, err := lib.RequestPermission(ctx)
+		if err != nil {
+			t.Fatalf("status %q: %v", tc.status, err)
+		}
+		if got != tc.want {
+			t.Fatalf("status %q -> %q want %q", tc.status, got, tc.want)
+		}
+		if len(mc.calls) != 1 || mc.calls[0].Method != "requestPermission" {
+			t.Fatalf("unexpected call: %+v", mc.calls)
+		}
+	}
+	mc := &mockCaller{replies: map[string]any{
+		"requestPermission": map[string]any{"status": "bogus"},
+	}}
+	if _, err := NewWithCaller(mc).RequestPermission(ctx); err == nil {
+		t.Fatal("unknown permission status should error")
+	}
+}
+
+func TestScanAssetsEncodingAndMapping(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"scanAssets": map[string]any{
+			"items": []map[string]any{
+				{
+					"localId": "image:42", "filename": "IMG_0042.JPG", "albumName": "DCIM",
+					"mediaType": "image", "size": int64(12345), "takenAt": int64(1700000000),
+					"width": 4032, "height": 3024, "duration": 0,
+				},
+				{
+					"localId": "video:7", "filename": "VID_0007.MOV", "albumName": "Travel",
+					"mediaType": "video", "size": int64(98765), "takenAt": int64(1700000100),
+					"width": 1920, "height": 1080, "duration": 12.5,
+				},
+			},
+			"hasMore": true,
+		},
+	}}
+	lib := NewWithCaller(mc)
+	page, err := lib.ScanAssets(context.Background(), bridge.ScanRequest{
+		SinceTimestamp: 1700000000, Offset: 200, Limit: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mc.calls) != 1 || mc.calls[0].Method != "scanAssets" {
+		t.Fatalf("unexpected call: %+v", mc.calls)
+	}
+	gotArgs := mc.calls[0].Args
+	if gotArgs["sinceTimestamp"] != float64(1700000000) || gotArgs["offset"] != float64(200) || gotArgs["limit"] != float64(200) {
+		t.Fatalf("args encoding mismatch: %+v", gotArgs)
+	}
+	if !page.HasMore || len(page.Items) != 2 {
+		t.Fatalf("page mismatch: %+v", page)
+	}
+	if page.Items[0].LocalID != "image:42" || page.Items[0].Filename != "IMG_0042.JPG" ||
+		page.Items[0].AlbumName != "DCIM" || page.Items[0].MediaType != "image" ||
+		page.Items[0].Size != 12345 || page.Items[0].TakenAt != 1700000000 ||
+		page.Items[0].Width != 4032 || page.Items[0].Height != 3024 {
+		t.Fatalf("image mapping mismatch: %+v", page.Items[0])
+	}
+	if page.Items[1].LocalID != "video:7" || page.Items[1].Duration != 12.5 || page.Items[1].MediaType != "video" {
+		t.Fatalf("video mapping mismatch: %+v", page.Items[1])
+	}
+}
+
+func TestGetFramesBase64Decoding(t *testing.T) {
+	f1 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9}
+	f2 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 4, 5, 6, 0xFF, 0xD9}
+	mc := &mockCaller{replies: map[string]any{
+		"getFrames": map[string]any{
+			"frames": []string{
+				base64.StdEncoding.EncodeToString(f1),
+				"data:image/jpeg;base64," + base64.RawStdEncoding.EncodeToString(f2),
+			},
+			"duration": 9.25,
+		},
+	}}
+	lib := NewWithCaller(mc)
+	frames, dur, err := lib.GetFrames(context.Background(), bridge.FramesRequest{
+		LocalID: "video:7", MediaType: "video", MaxWidth: 512, Count: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dur != 9.25 || len(frames) != 2 {
+		t.Fatalf("frames result mismatch: dur=%v n=%d", dur, len(frames))
+	}
+	if string(frames[0]) != string(f1) || string(frames[1]) != string(f2) {
+		t.Fatalf("decoded frames mismatch: %x %x", frames[0], frames[1])
+	}
+	args := mc.calls[0].Args
+	if mc.calls[0].Method != "getFrames" || args["localId"] != "video:7" ||
+		args["mediaType"] != "video" || args["maxWidth"] != float64(512) || args["count"] != float64(4) {
+		t.Fatalf("getFrames args mismatch: %+v", mc.calls[0])
+	}
+
+	// Invalid base64 must return a clear error.
+	bad := &mockCaller{replies: map[string]any{
+		"getFrames": map[string]any{"frames": []string{"!!!not-base64!!!"}, "duration": 1},
+	}}
+	if _, _, err := NewWithCaller(bad).GetFrames(context.Background(), bridge.FramesRequest{LocalID: "image:1"}); err == nil ||
+		!strings.Contains(err.Error(), "frame 0") {
+		t.Fatalf("expected base64 decode error, got %v", err)
+	}
+}
+
+func TestTrashAssetsStatusesAndErrors(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"trashAssets": map[string]any{
+			"outcomes": []map[string]any{
+				{"localId": "image:1", "status": "confirmed_deleted"},
+				{"localId": "image:2", "status": "cancelled"},
+				{"localId": "video:3", "status": "failed", "error": "permission denied"},
+				{"localId": "image:4", "status": "weird", "error": "unexpected"},
+			},
+		},
+	}}
+	lib := NewWithCaller(mc)
+	outs, err := lib.TrashAssets(context.Background(), []string{"image:1", "image:2", "video:3", "image:4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outs) != 4 {
+		t.Fatalf("outcomes=%d want 4", len(outs))
+	}
+	if outs[0].Status != bridge.TrashStatusConfirmedDeleted || outs[1].Status != bridge.TrashStatusCancelled ||
+		outs[2].Status != bridge.TrashStatusFailed || outs[2].Error != "permission denied" {
+		t.Fatalf("outcome mapping mismatch: %+v", outs)
+	}
+	if outs[3].Status != bridge.TrashStatusFailed || outs[3].Error != "unexpected" {
+		t.Fatalf("unknown status should map to failed: %+v", outs[3])
+	}
+	rawIDs, ok := mc.calls[0].Args["localIds"].([]any)
+	if !ok || len(rawIDs) != 4 || rawIDs[0] != "image:1" || rawIDs[3] != "image:4" {
+		t.Fatalf("localIds args mismatch: %+v", mc.calls[0].Args)
+	}
+}
+
+type customErr struct{ code string }
+
+func (e *customErr) Error() string { return "native error: " + e.code }
+
+func TestErrorPassThrough(t *testing.T) {
+	ctx := context.Background()
+	sentinel := &customErr{code: "NoPermission"}
+	mc := &mockCaller{err: sentinel}
+	lib := NewWithCaller(mc)
+
+	if _, err := lib.RequestPermission(ctx); err != sentinel {
+		t.Fatalf("RequestPermission error not passed through: %v", err)
+	}
+	if _, err := lib.ScanAssets(ctx, bridge.ScanRequest{}); err != sentinel {
+		t.Fatalf("ScanAssets error not passed through: %v", err)
+	}
+	if _, _, err := lib.GetFrames(ctx, bridge.FramesRequest{LocalID: "x"}); err != sentinel {
+		t.Fatalf("GetFrames error not passed through: %v", err)
+	}
+	if _, err := lib.TrashAssets(ctx, []string{"x"}); err != sentinel {
+		t.Fatalf("TrashAssets error not passed through: %v", err)
+	}
+}

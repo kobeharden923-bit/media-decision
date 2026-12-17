@@ -13,3 +13,8 @@ bin/
 
 # macOS
 .DS_Store
+
+# MyGo mobile build outputs
+mobile/build/
+mobile/dist/
+mobile/.mygo/

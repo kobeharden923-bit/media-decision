@@ -1,0 +1,23 @@
+{
+  "mobile": {
+    "id": "photolib",
+    "ios": {
+      "sources": ["ios/*.swift"],
+      "class": "PhotoLibraryPlugin",
+      "frameworks": ["Photos", "AVFoundation", "UIKit", "CoreGraphics"],
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Decision Studio 需要访问您的照片图库，以便增量同步元数据、生成预览帧并在您确认后安全删除已过滤素材。"
+      }
+    },
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "PhotoLibraryPlugin",
+      "permissions": [
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO",
+        "READ_MEDIA_VISUAL_USER_SELECTED",
+        "READ_EXTERNAL_STORAGE"
+      ]
+    }
+  }
+}
