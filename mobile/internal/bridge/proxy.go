@@ -11,11 +11,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"media-decision/web"
 )
 
-// HubProxy serves the Phase 1 frontend, the /_mobile/* local bridge API, and
+type emptyFS struct{}
+
+func (emptyFS) Open(string) (fs.File, error) { return nil, fs.ErrNotExist }
+
+// HubProxy serves the standalone mobile UI, the /_mobile/* local bridge API, and
 // transparently proxies /api/*, /health and /proxy/* to the configured Hub.
 // Everything is same-origin from the WebView's point of view.
 type HubProxy struct {
@@ -23,11 +25,10 @@ type HubProxy struct {
 	staticFS fs.FS
 }
 
-// NewHubProxy creates the unified handler. If staticFS is nil, web.StaticFS()
-// is used.
+// NewHubProxy creates the unified handler.
 func NewHubProxy(b *Bridge, staticFS fs.FS) *HubProxy {
 	if staticFS == nil {
-		staticFS = web.StaticFS()
+		staticFS = emptyFS{}
 	}
 	return &HubProxy{bridge: b, staticFS: staticFS}
 }
@@ -128,19 +129,131 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONResp(w, http.StatusOK, res)
+	case r.URL.Path == "/_mobile/permission":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		perm, err := p.bridge.RequestPermission(r.Context())
+		if err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "permission_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"status": perm})
+	case r.URL.Path == "/_mobile/local/albums":
+		if r.Method != http.MethodGet {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		resp, err := p.bridge.ListLocalAlbums(r.Context())
+		if err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "albums_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, resp)
+	case r.URL.Path == "/_mobile/local/assets":
+		if r.Method != http.MethodGet {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		q := r.URL.Query()
+		album := q.Get("album")
+		allParam := q.Get("all")
+		allAlbums := allParam == "1" || allParam == "true" || (!q.Has("album") && allParam == "")
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		resp, err := p.bridge.ListLocalAssets(r.Context(), album, allAlbums, offset, limit)
+		if err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "assets_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, resp)
+	case r.URL.Path == "/_mobile/local/thumb":
+		if r.Method != http.MethodGet {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		q := r.URL.Query()
+		id := q.Get("id")
+		if strings.TrimSpace(id) == "" {
+			writeErrResp(w, http.StatusBadRequest, "missing id parameter", "invalid_argument")
+			return
+		}
+		width, _ := strconv.Atoi(q.Get("w"))
+		data, err := p.bridge.GetLocalThumb(r.Context(), id, q.Get("type"), width)
+		if err != nil {
+			writeErrResp(w, http.StatusNotFound, err.Error(), "thumb_failed")
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	case r.URL.Path == "/_mobile/qr/decode":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		imgBytes, err := readUploadedImage(r)
+		if err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_image")
+			return
+		}
+		info, found, err := DecodePairingQR(imgBytes)
+		if err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_qr")
+			return
+		}
+		if !found {
+			writeJSONResp(w, http.StatusOK, map[string]any{"ok": false, "found": false})
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"found":      true,
+			"hub_url":    info.HubURL,
+			"auth_token": info.AuthToken,
+			"raw":        info.Raw,
+		})
+	case r.URL.Path == "/_mobile/pair/parse":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_json")
+			return
+		}
+		info, err := ParsePairingPayload(req.Text)
+		if err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_pairing_payload")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"found":      true,
+			"hub_url":    info.HubURL,
+			"auth_token": info.AuthToken,
+			"raw":        info.Raw,
+		})
 	case r.URL.Path == "/_mobile/sync/start":
 		if r.Method != http.MethodPost {
 			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
 			return
 		}
 		var req struct {
-			SinceDays *int `json:"since_days"`
+			SinceDays *int     `json:"since_days"`
+			Albums    []string `json:"albums"`
 		}
 		if err := decodeOptionalJSON(r, &req); err != nil {
 			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_json")
 			return
 		}
-		st, err := p.bridge.StartSync(SyncOptions{SinceDays: req.SinceDays})
+		st, err := p.bridge.StartSync(SyncOptions{SinceDays: req.SinceDays, Albums: req.Albums})
 		if err != nil {
 			if errors.Is(err, ErrSyncRunning) {
 				writeJSONResp(w, http.StatusConflict, map[string]any{
@@ -184,6 +297,39 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErrResp(w, http.StatusNotFound, "not found", "not_found")
 	}
+}
+
+func readUploadedImage(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, errors.New("empty request body")
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(4 << 20); err != nil {
+			return nil, err
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, 4<<20))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) == 0 {
+			return nil, errors.New("empty image file")
+		}
+		return data, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("empty image body")
+	}
+	return data, nil
 }
 
 func (p *HubProxy) proxy(w http.ResponseWriter, r *http.Request) {

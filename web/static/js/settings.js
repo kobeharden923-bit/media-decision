@@ -1,5 +1,19 @@
-import { api, escapeHtml, setToken, getToken } from './api.js';
+import { api, escapeHtml, setToken, getToken, withToken } from './api.js';
 import { state, on, emit, toast } from './state.js';
+
+function buildPairingURI(hubUrl, token) {
+  const cleanUrl = (hubUrl || '').trim().replace(/\/+$/, '');
+  const p = new URLSearchParams();
+  p.set('url', cleanUrl);
+  if (token) p.set('token', token);
+  return `decisionhub://pair?${p.toString()}`;
+}
+
+function qrUrlFor(hubUrl) {
+  const target = (hubUrl || '').trim();
+  const q = target ? `?url=${encodeURIComponent(target)}` : '';
+  return withToken(`/api/v1/settings/pairing-qr${q}`);
+}
 
 function renderSettingsBody() {
   const body = document.getElementById('settingsBody');
@@ -56,19 +70,36 @@ function renderSettingsBody() {
       <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存配置</button>
     </div>
     <div id="testConnResult" class="test-result hidden"></div>
-    <div class="settings-section-title">局域网手机配对</div>
+    <div id="pairingSection" class="settings-section-title">手机 App 配对（扫码自动连接）</div>
     <div class="pairing-box">
-      <div style="font-size:11px;font-weight:600;color:var(--text-secondary)">局域网访问地址</div>
-      ${lan.length ? lan.map((u) => `<div class="pairing-row">
+      ${lan.length ? `
+        <div class="pairing-qr-wrap">
+          <img id="pairingQrImg" src="${escapeHtml(qrUrlFor(lan[0]))}" alt="手机配对二维码" width="180" height="180">
+          <div class="pairing-qr-meta">
+            <div style="font-size:12px;font-weight:700;color:var(--text)">打开手机 App →「连接」→ 扫码配对</div>
+            <div class="muted" style="font-size:11px;line-height:1.5">将自动填入下方局域网地址与 auth_token，无需手动输入。</div>
+            ${lan.length > 1 ? `
+              <label style="font-size:11px;margin-top:2px">选择局域网地址
+                <select id="pairingLanSelect">
+                  ${lan.map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('')}
+                </select>
+              </label>
+            ` : `<code id="pairingSelectedUrl" style="font-size:11px">${escapeHtml(lan[0])}</code>`}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px">
+              <button id="copyPairingUriBtn" class="btn btn-soft btn-mini" data-copy-value="${escapeHtml(buildPairingURI(lan[0], token))}" type="button">复制配对口令</button>
+            </div>
+          </div>
+        </div>
+      ` : '<div class="muted" style="font-size:11px">本机未检测到非回环 IPv4 地址；请使用 <code>--host 0.0.0.0</code> 启动 Hub 后刷新本页生成二维码。</div>'}
+      <div style="font-size:11px;font-weight:600;color:var(--text-secondary);margin-top:4px">手动配对信息</div>
+      ${lan.map((u) => `<div class="pairing-row">
         <code>${escapeHtml(u)}</code>
-        <button class="btn btn-mini" data-copy-value="${escapeHtml(u)}" type="button">复制</button>
-      </div>`).join('') : '<div class="muted" style="font-size:11px">本机未检测到非回环 IPv4 地址；请在启动时使用 --host 0.0.0.0</div>'}
-      <div style="font-size:11px;font-weight:600;color:var(--text-secondary);margin-top:4px">访问令牌 auth_token</div>
+        <button class="btn btn-mini" data-copy-value="${escapeHtml(u)}" type="button">复制地址</button>
+      </div>`).join('')}
       <div class="pairing-row">
         <code id="pairingTokenCode">${escapeHtml(token || '（未获取）')}</code>
-        <button class="btn btn-mini" data-copy-value="${escapeHtml(token)}" ${token ? '' : 'disabled'} type="button">复制</button>
+        <button class="btn btn-mini" data-copy-value="${escapeHtml(token)}" ${token ? '' : 'disabled'} type="button">复制 Token</button>
       </div>
-      <div class="muted" style="font-size:10px">手机浏览器打开上方任一地址，首次遇到 401 时输入该令牌即可；令牌保存在浏览器本地 localStorage。</div>
     </div>`;
 }
 
@@ -107,10 +138,15 @@ export async function loadSettings() {
   }
 }
 
-async function openSettingsModal() {
+async function openSettingsModal(scrollToPairing = false) {
   document.getElementById('settingsModal')?.classList.remove('hidden');
   await loadSettings();
   renderSettingsBody();
+  if (scrollToPairing) {
+    requestAnimationFrame(() => {
+      document.getElementById('pairingSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
 }
 
 async function saveSettings() {
@@ -186,12 +222,21 @@ function openTokenModal() {
 }
 
 export function initSettings() {
-  document.getElementById('openSettingsBtn')?.addEventListener('click', openSettingsModal);
+  document.getElementById('openSettingsBtn')?.addEventListener('click', () => openSettingsModal(false));
+  document.getElementById('openPairBtn')?.addEventListener('click', () => openSettingsModal(true));
   document.getElementById('settingsBody')?.addEventListener('click', (e) => {
     if (e.target.id === 'saveSettingsBtn') return saveSettings();
     if (e.target.id === 'testDecisionBtn') return testDecision();
     const copyBtn = e.target.closest('[data-copy-value]');
     if (copyBtn) return copyText(copyBtn.dataset.copyValue);
+  });
+  document.getElementById('settingsBody')?.addEventListener('change', (e) => {
+    if (e.target.id !== 'pairingLanSelect') return;
+    const chosen = e.target.value;
+    const img = document.getElementById('pairingQrImg');
+    if (img) img.src = qrUrlFor(chosen);
+    const uriBtn = document.getElementById('copyPairingUriBtn');
+    if (uriBtn) uriBtn.dataset.copyValue = buildPairingURI(chosen, state.pairingToken || '');
   });
   document.getElementById('tokenSaveBtn')?.addEventListener('click', () => {
     const value = document.getElementById('tokenInput')?.value.trim() || '';

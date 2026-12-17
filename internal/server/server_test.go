@@ -920,3 +920,18 @@ func TestStaticAssetsServed(t *testing.T) {
 		t.Fatal("index.html missing module entrypoint")
 	}
 }
+
+func TestPairingQRCode(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	rec := e.do("GET", "/api/v1/settings/pairing-qr?url=http%3A%2F%2F192.168.1.10%3A8787", nil, nil)
+	mustStatus(t, rec, 200)
+	if got := rec.Header().Get("Content-Type"); !strings.Contains(got, "image/png") {
+		t.Fatalf("content-type=%q want image/png", got)
+	}
+	b := rec.Body.Bytes()
+	if len(b) < 8 || string(b[:4]) != "\x89PNG" {
+		t.Fatalf("invalid PNG header len=%d", len(b))
+	}
+	bad := e.do("GET", "/api/v1/settings/pairing-qr?url=javascript:alert(1)", nil, nil)
+	mustStatus(t, bad, 400)
+}

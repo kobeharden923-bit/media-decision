@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -56,4 +57,15 @@ func FolderOf(relPath string) string {
 		return ""
 	}
 	return rel[:i]
+}
+
+// BuildPairingURI builds a canonical decisionhub://pair URI for QR and clipboard pairing.
+func BuildPairingURI(hubURL, token string) string {
+	u := strings.TrimRight(strings.TrimSpace(hubURL), "/")
+	q := url.Values{}
+	q.Set("url", u)
+	if tok := strings.TrimSpace(token); tok != "" {
+		q.Set("token", tok)
+	}
+	return "decisionhub://pair?" + q.Encode()
 }

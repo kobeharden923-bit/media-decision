@@ -45,9 +45,17 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/media-decision-hub-linux 
 
 将产物复制到群晖后运行：`./media-decision-hub-linux --host 0.0.0.0 --port 8787 --data /volume1/docker/decision-hub`。
 
+## 手机 App 与工作流
+
+手机客户端（[mobile/](file:///Users/chen/Projects/media-decision/mobile)）定位为轻量三页端（**相册** / **待删** / **连接**），与电脑端 Web 控制台彻底分离：
+
+1. **相册**：默认读取手机系统相册，支持按相册浏览与「勾选同步相册」，将元数据与预览帧同步给 Hub。
+2. **扫码自动配对（连接页）**：电脑 Web 控制台顶部点击「手机配对」或「设置」会展示离线生成的配对二维码，手机扫码或粘贴口令即可自动完成地址与 `auth_token` 配对。
+3. **待删**：在电脑 Web 控制台完成 AI 筛选、复检并提交待删队列后，手机端「待删」页展示数量角标与预览图，点击**「确认移入系统回收站」**即可唤起系统回收站确认框并自动回执 Hub。
+
 ## 云端打包与安装（GitHub Actions）
 
-无需本机安装 Xcode 或 Android Studio / NDK，推送到 GitHub 公开仓库即可免费通过 GitHub Actions 云端打包：
+无需本机安装 Xcode 或 Android Studio / NDK，推送到 GitHub 即可免费通过 GitHub Actions 云端打包（默认仅构建 Android APK 与 Decision Hub；iOS 构建按需开启）：
 
 1. **推送代码**：首次推送建议只推送 `main`（不要使用 `--all`，避免推送本地临时分支）：
 
@@ -56,7 +64,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/media-decision-hub-linux 
    ```
 
 2. **触发打包**：
-   - 手动触发：在 GitHub 仓库 **Actions → Build & Release → Run workflow** 中点击运行（可填写版本号如 `1.0.0` 并选择是否同时创建 GitHub Release；产物也可直接在 workflow Run 页面底部的 Artifacts 下载）。
+   - 手动触发：在 GitHub 仓库 **Actions → Build & Release → Run workflow** 中运行，默认仅打 **Android APK** 与 **Decision Hub** 二进制；如确需构建未签名 iOS `.ipa`，可在触发弹窗中勾选 `build_ios=true`。
    - 打 Tag 自动发版：
 
      ```bash
@@ -74,8 +82,8 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/media-decision-hub-linux 
 
      在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`（如 `decision-studio`，可选）、`ANDROID_KEY_PASSWORD`（可选，默认同 keystore 密码）。`release.jks` 已被 `.gitignore` 忽略，请勿提交到仓库。
 
-4. **iOS 侧载安装（未签名 `.ipa`）**：
-   - 云端通过 `scripts/ci/build-ios-unsigned.sh` 产出未签名 `decision-studio-<version>-ios-unsigned.ipa`。
+4. **iOS 侧载安装（未签名 `.ipa`，可选开启 `build_ios=true`）**：
+   - 当手动触发勾选 `build_ios=true` 时，云端通过 `scripts/ci/build-ios-unsigned.sh` 产出未签名 `decision-studio-<version>-ios-unsigned.ipa`。
    - **推荐 SideStore**：首次按 SideStore 指南激活后，可在手机端仅连 Wi-Fi 每 7 天自动续签，无需再连电脑。
    - **备选 AltStore / Sideloadly**：在 Mac/PC 上导入该 `.ipa`，使用免费个人 Apple ID 重签后安装到 iPhone（每 7 天续签一次，同账号免费自签上限为 3 个 App）。
 
@@ -91,8 +99,8 @@ internal/quarantine/   安全隔离区（原子 manifest、恢复/彻底删除�
 internal/decision/     D1 / OpenAI 决策引擎、路由、Brief 生成检测项
 internal/jobs/         后台并发任务引擎与 SSE Broker
 internal/protocol/     共享 JSON 协议结构
-mobile/                MyGo 跨平台手机 App 与 iOS/Android 原生图库插件
-web/static/            离线响应式 Web 控制台（index.html、styles.css、js/*.js）
+mobile/                MyGo 手机伴侣 App（mobile/ui 独立三页端 + 原生图库插件）
+web/static/            离线响应式桌面 Web 控制台（index.html、styles.css、js/*.js）
 .github/workflows/     GitHub Actions CI 测试与多端打包工作流
 scripts/ci/            云端未签名 iOS .ipa 打包补丁与构建脚本
 ```

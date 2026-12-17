@@ -26,10 +26,13 @@ type Caller interface {
 	Call(ctx context.Context, method string, args any, reply any) error
 }
 
-// Library implements bridge.PhotoLibrary over the native plugin.
+// Library implements bridge.PhotoLibrary and bridge.AlbumLister over the native plugin.
 type Library struct {
 	caller Caller
 }
+
+var _ bridge.PhotoLibrary = (*Library)(nil)
+var _ bridge.AlbumLister = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -51,9 +54,24 @@ type PermissionResponse struct {
 
 // ScanArgs are the JSON arguments for scanAssets.
 type ScanArgs struct {
-	SinceTimestamp int64 `json:"sinceTimestamp"`
-	Offset         int   `json:"offset"`
-	Limit          int   `json:"limit"`
+	SinceTimestamp int64    `json:"sinceTimestamp"`
+	Offset         int      `json:"offset"`
+	Limit          int      `json:"limit"`
+	Albums         []string `json:"albums,omitempty"`
+}
+
+// AlbumDTO mirrors the native album summary fields.
+type AlbumDTO struct {
+	Name           string `json:"name"`
+	Count          int    `json:"count"`
+	CoverLocalID   string `json:"coverLocalId"`
+	CoverMediaType string `json:"coverMediaType"`
+	LatestTakenAt  int64  `json:"latestTakenAt"`
+}
+
+// ListAlbumsResponse is the native reply for listAlbums.
+type ListAlbumsResponse struct {
+	Albums []AlbumDTO `json:"albums"`
 }
 
 // NativeAssetDTO mirrors the native asset metadata fields.
@@ -128,6 +146,29 @@ func (l *Library) RequestPermission(ctx context.Context) (bridge.PermissionStatu
 	}
 }
 
+// ListAlbums fetches device photo/video albums with item counts and covers.
+func (l *Library) ListAlbums(ctx context.Context) ([]bridge.NativeAlbum, error) {
+	caller, err := l.c()
+	if err != nil {
+		return nil, err
+	}
+	var resp ListAlbumsResponse
+	if err := caller.Call(ctx, "listAlbums", RequestArgs{}, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]bridge.NativeAlbum, 0, len(resp.Albums))
+	for _, it := range resp.Albums {
+		out = append(out, bridge.NativeAlbum{
+			Name:           it.Name,
+			Count:          it.Count,
+			CoverLocalID:   it.CoverLocalID,
+			CoverMediaType: it.CoverMediaType,
+			LatestTakenAt:  it.LatestTakenAt,
+		})
+	}
+	return out, nil
+}
+
 // ScanAssets fetches one page of photo/video metadata.
 func (l *Library) ScanAssets(ctx context.Context, req bridge.ScanRequest) (bridge.ScanPage, error) {
 	caller, err := l.c()
@@ -135,7 +176,12 @@ func (l *Library) ScanAssets(ctx context.Context, req bridge.ScanRequest) (bridg
 		return bridge.ScanPage{}, err
 	}
 	var resp ScanResponse
-	args := ScanArgs{SinceTimestamp: req.SinceTimestamp, Offset: req.Offset, Limit: req.Limit}
+	args := ScanArgs{
+		SinceTimestamp: req.SinceTimestamp,
+		Offset:         req.Offset,
+		Limit:          req.Limit,
+		Albums:         append([]string(nil), req.Albums...),
+	}
 	if err := caller.Call(ctx, "scanAssets", args, &resp); err != nil {
 		return bridge.ScanPage{}, err
 	}

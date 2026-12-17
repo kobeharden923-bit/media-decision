@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -35,6 +36,21 @@ type ScanRequest struct {
 	SinceTimestamp int64
 	Offset         int
 	Limit          int
+	Albums         []string
+}
+
+// NativeAlbum summarizes one device photo/video album.
+type NativeAlbum struct {
+	Name           string `json:"name"`
+	Count          int    `json:"count"`
+	CoverLocalID   string `json:"cover_local_id,omitempty"`
+	CoverMediaType string `json:"cover_media_type,omitempty"`
+	LatestTakenAt  int64  `json:"latest_taken_at,omitempty"`
+}
+
+// AlbumLister is an optional PhotoLibrary extension that returns device albums.
+type AlbumLister interface {
+	ListAlbums(ctx context.Context) ([]NativeAlbum, error)
 }
 
 // NativeAsset is one phone photo-library asset.
@@ -96,7 +112,10 @@ type MockPhotoLibrary struct {
 	trashCalls    [][]string
 	trashed       map[string]bool
 	framesReqs    []FramesRequest
+	scanReqs      []ScanRequest
 }
+
+var _ AlbumLister = (*MockPhotoLibrary)(nil)
 
 // NewMockPhotoLibrary creates a mock library with authorized permission.
 func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
@@ -129,12 +148,28 @@ func (m *MockPhotoLibrary) ScanAssets(ctx context.Context, req ScanRequest) (Sca
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.scanCall++
+	m.scanReqs = append(m.scanReqs, ScanRequest{
+		SinceTimestamp: req.SinceTimestamp,
+		Offset:         req.Offset,
+		Limit:          req.Limit,
+		Albums:         append([]string(nil), req.Albums...),
+	})
+	var albumFilter map[string]bool
+	if len(req.Albums) > 0 {
+		albumFilter = make(map[string]bool, len(req.Albums))
+		for _, a := range req.Albums {
+			albumFilter[a] = true
+		}
+	}
 	filtered := make([]NativeAsset, 0, len(m.assets))
 	for _, a := range m.assets {
 		if m.trashed[a.LocalID] {
 			continue
 		}
 		if req.SinceTimestamp > 0 && a.TakenAt < req.SinceTimestamp {
+			continue
+		}
+		if albumFilter != nil && !albumFilter[a.AlbumName] {
 			continue
 		}
 		filtered = append(filtered, a)
@@ -156,6 +191,52 @@ func (m *MockPhotoLibrary) ScanAssets(ctx context.Context, req ScanRequest) (Sca
 	}
 	items := append([]NativeAsset(nil), filtered[offset:end]...)
 	return ScanPage{Items: items, HasMore: end < len(filtered)}, nil
+}
+
+// ListAlbums groups active mock assets by AlbumName.
+func (m *MockPhotoLibrary) ListAlbums(ctx context.Context) ([]NativeAlbum, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byName := map[string]*NativeAlbum{}
+	for _, a := range m.assets {
+		if m.trashed[a.LocalID] {
+			continue
+		}
+		alb, ok := byName[a.AlbumName]
+		if !ok {
+			byName[a.AlbumName] = &NativeAlbum{
+				Name:           a.AlbumName,
+				Count:          1,
+				CoverLocalID:   a.LocalID,
+				CoverMediaType: a.MediaType,
+				LatestTakenAt:  a.TakenAt,
+			}
+			continue
+		}
+		alb.Count++
+		if a.TakenAt > alb.LatestTakenAt {
+			alb.LatestTakenAt = a.TakenAt
+			alb.CoverLocalID = a.LocalID
+			alb.CoverMediaType = a.MediaType
+		}
+	}
+	out := make([]NativeAlbum, 0, len(byName))
+	for _, alb := range byName {
+		out = append(out, *alb)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if out[i].LatestTakenAt != out[j].LatestTakenAt {
+			return out[i].LatestTakenAt > out[j].LatestTakenAt
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
 }
 
 func (m *MockPhotoLibrary) GetFrames(ctx context.Context, req FramesRequest) ([][]byte, float64, error) {
@@ -358,6 +439,12 @@ func (m *MockPhotoLibrary) ScanCalls() int {
 	return m.scanCall
 }
 
+func (m *MockPhotoLibrary) ScanRequests() []ScanRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]ScanRequest(nil), m.scanReqs...)
+}
+
 func (m *MockPhotoLibrary) TrashCalls() [][]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -376,6 +463,7 @@ func (m *MockPhotoLibrary) ResetCounters() {
 	m.scanCall = 0
 	m.trashCalls = nil
 	m.framesReqs = nil
+	m.scanReqs = nil
 }
 
 // NowUnix is a small helper shared by callers generating timestamps.

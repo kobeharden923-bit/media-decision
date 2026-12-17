@@ -47,6 +47,11 @@ type Bridge struct {
 	previewMu   sync.RWMutex
 	previews    map[string]previewRecord
 	previewPath string
+
+	permMu       sync.Mutex
+	permAsked    bool
+	lastPerm     PermissionStatus
+	thumbCache   *localThumbCache
 }
 
 func defaultTransport() *http.Transport {
@@ -76,6 +81,7 @@ func NewBridge(cfgStore *ConfigStore, lib PhotoLibrary) *Bridge {
 		status:      SyncStatus{Phase: "idle"},
 		previews:    map[string]previewRecord{},
 		previewPath: filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
+		thumbCache:  newLocalThumbCache(160, 8<<20),
 	}
 	tr := defaultTransport()
 	b.setTransport(tr)
@@ -161,6 +167,7 @@ type StatusResponse struct {
 	DefaultSinceDays    int        `json:"default_since_days"`
 	MaxWidth            int        `json:"max_width"`
 	FrameCount          int        `json:"frame_count"`
+	SelectedAlbums      []string   `json:"selected_albums"`
 	Sync                SyncStatus `json:"sync"`
 	PendingDeletesCount int        `json:"pending_deletes_count"`
 }
@@ -181,6 +188,8 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	selectedAlbums := make([]string, len(cfg.SelectedAlbums))
+	copy(selectedAlbums, cfg.SelectedAlbums)
 	resp := StatusResponse{
 		Configured:       strings.TrimSpace(cfg.HubURL) != "",
 		HubURL:           cfg.HubURL,
@@ -192,6 +201,7 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 		DefaultSinceDays: cfg.DefaultSinceDays,
 		MaxWidth:         cfg.MaxWidth,
 		FrameCount:       cfg.FrameCount,
+		SelectedAlbums:   selectedAlbums,
 		Sync:             b.SyncStatus(),
 	}
 	if strings.TrimSpace(cfg.HubURL) != "" {

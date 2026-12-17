@@ -19,14 +19,23 @@ const (
 
 // Config is the persisted mobile bridge configuration.
 type Config struct {
-	HubURL           string `json:"hub_url"`
-	AuthToken        string `json:"auth_token,omitempty"`
-	DeviceName       string `json:"device_name"`
-	SourceID         string `json:"source_id,omitempty"`
-	LastSyncAt       string `json:"last_sync_at,omitempty"`
-	DefaultSinceDays int    `json:"default_since_days"`
-	MaxWidth         int    `json:"max_width"`
-	FrameCount       int    `json:"frame_count"`
+	HubURL           string   `json:"hub_url"`
+	AuthToken        string   `json:"auth_token,omitempty"`
+	DeviceName       string   `json:"device_name"`
+	SourceID         string   `json:"source_id,omitempty"`
+	LastSyncAt       string   `json:"last_sync_at,omitempty"`
+	DefaultSinceDays int      `json:"default_since_days"`
+	MaxWidth         int      `json:"max_width"`
+	FrameCount       int      `json:"frame_count"`
+	SelectedAlbums   []string `json:"selected_albums,omitempty"`
+}
+
+// Clone returns a shallow copy of Config with an independent SelectedAlbums slice.
+func (c Config) Clone() Config {
+	if c.SelectedAlbums != nil {
+		c.SelectedAlbums = append([]string(nil), c.SelectedAlbums...)
+	}
+	return c
 }
 
 // DefaultConfig returns the default configuration.
@@ -49,7 +58,7 @@ func (c *Config) Normalize() {
 	if c.DeviceName == "" {
 		c.DeviceName = defaultDevice
 	}
-	if c.DefaultSinceDays <= 0 {
+	if c.DefaultSinceDays < 0 {
 		c.DefaultSinceDays = defaultSinceDays
 	}
 	if c.MaxWidth <= 0 {
@@ -64,18 +73,33 @@ func (c *Config) Normalize() {
 	if c.FrameCount > 6 {
 		c.FrameCount = 6
 	}
+	if len(c.SelectedAlbums) > 0 {
+		seen := make(map[string]bool, len(c.SelectedAlbums))
+		dedup := make([]string, 0, len(c.SelectedAlbums))
+		for _, a := range c.SelectedAlbums {
+			if seen[a] {
+				continue
+			}
+			seen[a] = true
+			dedup = append(dedup, a)
+		}
+		c.SelectedAlbums = dedup
+	} else {
+		c.SelectedAlbums = nil
+	}
 }
 
 // ConfigPatch is a partial update to Config. Nil fields keep their old value.
 type ConfigPatch struct {
-	HubURL           *string `json:"hub_url,omitempty"`
-	AuthToken        *string `json:"auth_token,omitempty"`
-	DeviceName       *string `json:"device_name,omitempty"`
-	SourceID         *string `json:"source_id,omitempty"`
-	LastSyncAt       *string `json:"last_sync_at,omitempty"`
-	DefaultSinceDays *int    `json:"default_since_days,omitempty"`
-	MaxWidth         *int    `json:"max_width,omitempty"`
-	FrameCount       *int    `json:"frame_count,omitempty"`
+	HubURL           *string   `json:"hub_url,omitempty"`
+	AuthToken        *string   `json:"auth_token,omitempty"`
+	DeviceName       *string   `json:"device_name,omitempty"`
+	SourceID         *string   `json:"source_id,omitempty"`
+	LastSyncAt       *string   `json:"last_sync_at,omitempty"`
+	DefaultSinceDays *int      `json:"default_since_days,omitempty"`
+	MaxWidth         *int      `json:"max_width,omitempty"`
+	FrameCount       *int      `json:"frame_count,omitempty"`
+	SelectedAlbums   *[]string `json:"selected_albums,omitempty"`
 }
 
 // Apply merges non-nil fields into c.
@@ -103,6 +127,9 @@ func (p ConfigPatch) Apply(c *Config) {
 	}
 	if p.FrameCount != nil {
 		c.FrameCount = *p.FrameCount
+	}
+	if p.SelectedAlbums != nil {
+		c.SelectedAlbums = append([]string(nil), (*p.SelectedAlbums)...)
 	}
 }
 
@@ -137,12 +164,12 @@ func NewConfigStore(dataDir string) (*ConfigStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	var cfg Config
+	cfg := DefaultConfig()
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg.Normalize()
-	s.cfg = cfg
+	s.cfg = cfg.Clone()
 	return s, nil
 }
 
@@ -156,18 +183,19 @@ func (s *ConfigStore) Path() string { return s.path }
 func (s *ConfigStore) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return s.cfg.Clone()
 }
 
 // Set replaces and persists the config.
 func (s *ConfigStore) Set(cfg Config) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cfg = cfg.Clone()
 	cfg.Normalize()
 	if err := s.writeLocked(cfg); err != nil {
 		return err
 	}
-	s.cfg = cfg
+	s.cfg = cfg.Clone()
 	return nil
 }
 
@@ -176,7 +204,7 @@ func (s *ConfigStore) Set(cfg Config) error {
 func (s *ConfigStore) Update(fn func(*Config) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.cfg
+	next := s.cfg.Clone()
 	if err := fn(&next); err != nil {
 		return err
 	}
@@ -184,7 +212,7 @@ func (s *ConfigStore) Update(fn func(*Config) error) error {
 	if err := s.writeLocked(next); err != nil {
 		return err
 	}
-	s.cfg = next
+	s.cfg = next.Clone()
 	return nil
 }
 

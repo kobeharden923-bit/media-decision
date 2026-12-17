@@ -228,4 +228,49 @@ func TestErrorPassThrough(t *testing.T) {
 	if _, err := lib.TrashAssets(ctx, []string{"x"}); err != sentinel {
 		t.Fatalf("TrashAssets error not passed through: %v", err)
 	}
+	if _, err := lib.ListAlbums(ctx); err != sentinel {
+		t.Fatalf("ListAlbums error not passed through: %v", err)
+	}
+}
+
+func TestListAlbumsAndScanAlbumsFilter(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"listAlbums": map[string]any{
+			"albums": []map[string]any{
+				{
+					"name": "Camera", "count": 42, "coverLocalId": "image:9",
+					"coverMediaType": "image", "latestTakenAt": int64(1700000900),
+				},
+				{
+					"name": "Screenshots", "count": 5, "coverLocalId": "image:2",
+					"coverMediaType": "image", "latestTakenAt": int64(1700000200),
+				},
+			},
+		},
+		"scanAssets": map[string]any{
+			"items":   []map[string]any{},
+			"hasMore": false,
+		},
+	}}
+	lib := NewWithCaller(mc)
+	albums, err := lib.ListAlbums(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(albums) != 2 || albums[0].Name != "Camera" || albums[0].Count != 42 || albums[0].CoverLocalID != "image:9" {
+		t.Fatalf("albums mismatch: %+v", albums)
+	}
+
+	if _, err := lib.ScanAssets(context.Background(), bridge.ScanRequest{
+		Offset: 0, Limit: 50, Albums: []string{"Camera", "Screenshots"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(mc.calls) != 2 || mc.calls[1].Method != "scanAssets" {
+		t.Fatalf("unexpected calls: %+v", mc.calls)
+	}
+	gotAlbums, ok := mc.calls[1].Args["albums"].([]any)
+	if !ok || len(gotAlbums) != 2 || gotAlbums[0] != "Camera" || gotAlbums[1] != "Screenshots" {
+		t.Fatalf("albums arg mismatch: %+v", mc.calls[1].Args)
+	}
 }

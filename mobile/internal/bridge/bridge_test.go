@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"media-decision-mobile/ui"
 	mp "media-decision/mobileapi/protocol"
 	"media-decision/mobileapi/testhub"
 
@@ -348,7 +352,7 @@ func newHarness(t *testing.T, cfg Config, assets []NativeAsset, wrap func(*handl
 	lib := NewMockPhotoLibrary(assets...)
 	b := NewBridge(store, lib)
 	b.SetHTTPTransport(rt)
-	proxy := NewHubProxy(b, nil)
+	proxy := NewHubProxy(b, ui.StaticFS())
 	return &harness{b: b, lib: lib, ht: ht, env: env, store: store, proxy: proxy, handler: proxy, previewDir: previewDir}
 }
 
@@ -958,14 +962,14 @@ func TestHubProxyRoutesAuthSSEAndStatic(t *testing.T) {
 	}
 	h.store.Update(func(c *Config) error { c.AuthToken = "secret-token"; return nil })
 
-	// Static frontend fallback.
+	// Static standalone mobile UI (decoupled from desktop console).
 	for _, tc := range []struct {
 		path string
 		want string
 	}{
-		{"/", "Decision Hub"},
-		{"/styles.css", ".mobile-bridge-panel"},
-		{"/js/mobile_bridge.js", "initMobileBridge"},
+		{"/", "bottom-nav"},
+		{"/styles.css", ".media-grid"},
+		{"/app.js", "scanQrFrame"},
 	} {
 		req = httptest.NewRequest(http.MethodGet, "http://mobile.local"+tc.path, nil)
 		rec = httptest.NewRecorder()
@@ -973,6 +977,13 @@ func TestHubProxyRoutesAuthSSEAndStatic(t *testing.T) {
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Fatalf("static %s code=%d body=%q", tc.path, rec.Code, rec.Body.String())
 		}
+	}
+	// Desktop web console routes should not exist inside mobile UI.
+	req = httptest.NewRequest(http.MethodGet, "http://mobile.local/js/main.js", nil)
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("desktop main.js should not be embedded in mobile UI, got %d", rec.Code)
 	}
 
 	// Create a mobile source for SSE/delete tests via sync.
@@ -1184,5 +1195,235 @@ func TestHubURLChangeClearsSourceAndPreviewState(t *testing.T) {
 	}
 	if _, err := os.Stat(h.b.previewPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("preview state file still present: %v", err)
+	}
+}
+
+func TestAlbumSelectedSync(t *testing.T) {
+	now := time.Now().Unix()
+	assets := []NativeAsset{
+		{LocalID: "cam-1", Filename: "cam1.jpg", AlbumName: "Camera", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10},
+		{LocalID: "shot-1", Filename: "shot1.png", AlbumName: "Screenshots", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20},
+		{LocalID: "wx-1", Filename: "wx1.jpg", AlbumName: "WeChat", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 30},
+	}
+	h := newHarness(t, DefaultConfig(), assets, nil)
+	ctx := context.Background()
+
+	selected := []string{"Camera", "Screenshots"}
+	cfg, err := h.b.UpdateConfig(ConfigPatch{SelectedAlbums: &selected})
+	if err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if len(cfg.SelectedAlbums) != 2 || cfg.SelectedAlbums[0] != "Camera" || cfg.SelectedAlbums[1] != "Screenshots" {
+		t.Fatalf("selected albums mismatch: %+v", cfg.SelectedAlbums)
+	}
+
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	if err != nil {
+		t.Fatalf("album-filtered sync: %v", err)
+	}
+	if st.Phase != "done" || st.Scanned != 2 {
+		t.Fatalf("unexpected filtered sync status: %+v", st)
+	}
+	reqs := h.lib.ScanRequests()
+	if len(reqs) == 0 || len(reqs[0].Albums) != 2 {
+		t.Fatalf("ScanAssets did not receive Albums filter: %+v", reqs)
+	}
+	srcID := h.b.Config().SourceID
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&state=active&page_size=50", nil, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("assets query: %d %s", rec.Code, rec.Body.String())
+	}
+	var page mp.AssetPage
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if page.Total != 2 {
+		t.Fatalf("active synced assets=%d want 2 (WeChat excluded)", page.Total)
+	}
+	for _, it := range page.Items {
+		if it.AssetKey == "wx-1" {
+			t.Fatal("excluded album WeChat was synced unexpectedly")
+		}
+	}
+
+	// Narrow to Camera only and run full sync: Screenshots becomes missing.
+	onlyCam := []string{"Camera"}
+	if _, err := h.b.UpdateConfig(ConfigPatch{SelectedAlbums: &onlyCam}); err != nil {
+		t.Fatalf("UpdateConfig Camera only: %v", err)
+	}
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("narrowed full sync: %v", err)
+	}
+	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&state=active&page_size=50", nil, "secret-token")
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if page.Total != 1 || page.Items[0].AssetKey != "cam-1" {
+		t.Fatalf("expected only cam-1 active after full sync, got %+v", page.Items)
+	}
+	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&state=missing&page_size=50", nil, "secret-token")
+	_ = json.Unmarshal(rec.Body.Bytes(), &page)
+	if page.Total != 1 || page.Items[0].AssetKey != "shot-1" {
+		t.Fatalf("expected shot-1 marked missing, got %+v", page.Items)
+	}
+}
+
+func TestLocalGalleryAlbumsAssetsAndThumbCache(t *testing.T) {
+	now := time.Now().Unix()
+	assets := []NativeAsset{
+		{LocalID: "cam-1", Filename: "c1.jpg", AlbumName: "Camera", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10},
+		{LocalID: "cam-2", Filename: "c2.jpg", AlbumName: "Camera", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20},
+		{LocalID: "shot-1", Filename: "s1.png", AlbumName: "Screenshots", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 30},
+	}
+	h := newHarness(t, DefaultConfig(), assets, nil)
+
+	// Albums HTTP endpoint.
+	req := httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/albums", nil)
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("albums status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var albResp LocalAlbumsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &albResp); err != nil {
+		t.Fatal(err)
+	}
+	if albResp.Permission != PermissionAuthorized || albResp.TotalCount != 3 ||
+		len(albResp.Albums) != 2 || albResp.Albums[0].Name != "Camera" || albResp.Albums[0].Count != 2 {
+		t.Fatalf("unexpected albums response: %+v", albResp)
+	}
+
+	// Sync only Camera so cam-1 and cam-2 report Synced=true locally.
+	camOnly := []string{"Camera"}
+	_, _ = h.b.UpdateConfig(ConfigPatch{SelectedAlbums: &camOnly})
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	h.lib.ResetCounters()
+
+	req = httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/assets?all=0&album=Camera&limit=10", nil)
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("assets status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var itemsResp LocalAssetsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &itemsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(itemsResp.Items) != 2 || !itemsResp.Items[0].Synced || !itemsResp.Items[1].Synced {
+		t.Fatalf("expected 2 synced Camera items, got %+v", itemsResp.Items)
+	}
+
+	// Local thumb fetches once and hits LRU cache on second request.
+	for i := 0; i < 2; i++ {
+		req = httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/thumb?id=cam-1&type=image&w=256", nil)
+		rec = httptest.NewRecorder()
+		h.proxy.ServeHTTP(rec, req)
+		if rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "image/jpeg") || rec.Body.Len() == 0 {
+			t.Fatalf("thumb #%d code=%d ct=%s len=%d", i, rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+		}
+	}
+	if calls := h.lib.GetFramesCallsFor("cam-1"); calls != 1 {
+		t.Fatalf("expected cached thumb (1 native call), got %d", calls)
+	}
+
+	// Executing a delete intent for cam-1 invalidates its cached thumb.
+	var listPage mp.AssetPage
+	assetRec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+h.b.Config().SourceID+"&state=active&page_size=10", nil, "secret-token")
+	_ = json.Unmarshal(assetRec.Body.Bytes(), &listPage)
+	var cam1HubID int64
+	for _, it := range listPage.Items {
+		if it.AssetKey == "cam-1" {
+			cam1HubID = it.ID
+		}
+	}
+	if cam1HubID == 0 {
+		t.Fatal("cam-1 not found on hub")
+	}
+	intentRec := callHub(t, h.env.Handler, http.MethodPost, "/api/v1/sources/"+h.b.Config().SourceID+"/delete-intents",
+		map[string]any{"asset_id": cam1HubID, "reason": "test"}, "secret-token")
+	if intentRec.Code != 201 {
+		t.Fatalf("create intent: %d %s", intentRec.Code, intentRec.Body.String())
+	}
+	if _, err := h.b.ExecutePendingDeletes(context.Background()); err != nil {
+		t.Fatalf("ExecutePendingDeletes: %v", err)
+	}
+	if _, cached := h.b.thumbCache.get("cam-1|256"); cached {
+		t.Fatal("expected cam-1 local thumb cache to be invalidated after deletion")
+	}
+}
+
+func TestPairingPayloadAndQRRoundTrip(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+
+	// Fetch real pairing QR PNG generated by Phase 1 server.
+	qrRec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/settings/pairing-qr?url=http%3A%2F%2F192.168.1.55%3A8787", nil, "secret-token")
+	if qrRec.Code != 200 {
+		t.Fatalf("pairing-qr code=%d body=%s", qrRec.Code, qrRec.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/qr/decode", bytes.NewReader(qrRec.Body.Bytes()))
+	req.Header.Set("Content-Type", "image/png")
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("qr decode code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var decoded struct {
+		OK        bool   `json:"ok"`
+		Found     bool   `json:"found"`
+		HubURL    string `json:"hub_url"`
+		AuthToken string `json:"auth_token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.OK || !decoded.Found || decoded.HubURL != "http://192.168.1.55:8787" || decoded.AuthToken != "secret-token" {
+		t.Fatalf("QR round-trip mismatch: %+v", decoded)
+	}
+
+	// Blank PNG frame with no QR returns ok=false, found=false, HTTP 200.
+	blank := image.NewRGBA(image.Rect(0, 0, 120, 120))
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 120; x++ {
+			blank.Set(x, y, color.White)
+		}
+	}
+	var blankBuf bytes.Buffer
+	_ = png.Encode(&blankBuf, blank)
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/qr/decode", bytes.NewReader(blankBuf.Bytes()))
+	req.Header.Set("Content-Type", "image/png")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("blank QR frame status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	decoded = struct {
+		OK        bool   `json:"ok"`
+		Found     bool   `json:"found"`
+		HubURL    string `json:"hub_url"`
+		AuthToken string `json:"auth_token"`
+	}{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
+	if decoded.Found {
+		t.Fatalf("expected found=false for blank image, got %+v", decoded)
+	}
+
+	// Direct /_mobile/pair/parse for decisionhub://pair URI and invalid payload rejection.
+	uri := mp.BuildPairingURI("http://192.168.1.88:8787/", "tok-xyz")
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/pair/parse", strings.NewReader(fmt.Sprintf(`{"text":%q}`, uri)))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("pair/parse code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
+	if !decoded.Found || decoded.HubURL != "http://192.168.1.88:8787" || decoded.AuthToken != "tok-xyz" {
+		t.Fatalf("pair/parse mismatch: %+v", decoded)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/pair/parse", strings.NewReader(`{"text":"ftp://bad"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for invalid scheme, got %d %s", rec.Code, rec.Body.String())
 	}
 }

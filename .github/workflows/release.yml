@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      build_ios:
+        description: 'Also build unsigned iOS IPA on macOS runner (disabled by default)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -40,6 +45,7 @@ jobs:
       tag: ${{ steps.calc.outputs.tag }}
       should_release: ${{ steps.calc.outputs.should_release }}
       android_platform: ${{ steps.calc.outputs.android_platform }}
+      build_ios: ${{ steps.calc.outputs.build_ios }}
     steps:
       - name: Resolve version and targets
         id: calc
@@ -48,6 +54,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
             SHOULD_RELEASE="true"
             ANDROID_PLATFORM="android/arm64"
+            BUILD_IOS="false"
           else
             RAW_VER="${{ inputs.version }}"
             VERSION="${RAW_VER#v}"
@@ -58,6 +65,10 @@ jobs:
             ANDROID_PLATFORM="${{ inputs.android_platform }}"
             if [[ -z "$ANDROID_PLATFORM" ]]; then
               ANDROID_PLATFORM="android/arm64"
+            fi
+            BUILD_IOS="${{ inputs.build_ios }}"
+            if [[ -z "$BUILD_IOS" ]]; then
+              BUILD_IOS="false"
             fi
           fi
 
@@ -71,6 +82,7 @@ jobs:
             echo "tag=v$VERSION"
             echo "should_release=$SHOULD_RELEASE"
             echo "android_platform=$ANDROID_PLATFORM"
+            echo "build_ios=$BUILD_IOS"
           } >> "$GITHUB_OUTPUT"
 
   build-android:
@@ -179,6 +191,7 @@ jobs:
     name: Build iOS Unsigned IPA
     runs-on: macos-latest
     needs: meta
+    if: needs.meta.outputs.build_ios == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -246,7 +259,7 @@ jobs:
       - build-android
       - build-ios-unsigned
       - build-hub
-    if: needs.meta.outputs.should_release == 'true'
+    if: ${{ always() && needs.meta.outputs.should_release == 'true' && needs.build-android.result == 'success' && needs.build-hub.result == 'success' && (needs.build-ios-unsigned.result == 'success' || needs.build-ios-unsigned.result == 'skipped') }}
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -269,6 +282,6 @@ jobs:
           files: release-files/*
           body: |
             ### 产物说明
-            - **Android**：下载 `decision-studio-*-android-*.apk` 直接安装。
-            - **iOS（未签名 `.ipa`）**：下载 `decision-studio-*-ios-unsigned.ipa`，使用 **SideStore**（推荐，手机端 Wi-Fi 自动 7 天续签）、**AltStore** 或 **Sideloadly** 以个人 Apple ID 重签安装。
-            - **Decision Hub（Mac / NAS / Linux）**：下载对应平台的 `decision-hub-*.tar.gz` 解压运行，作为局域网主控端。
+            - **Android**：下载 `decision-studio-*-android-*.apk` 直接安装（`相册` / `待删` / `连接` 独立轻端，支持勾选相册同步与扫码自动配对）。
+            - **Decision Hub（Mac / NAS / Linux）**：下载对应平台的 `decision-hub-*.tar.gz` 解压运行，在电脑端完成 AI 筛选、复检和生成配对二维码。
+            - **iOS（可选）**：默认关闭以加快发版；如需未签名 `.ipa`，在手动触发时勾选 `build_ios=true` 即可。

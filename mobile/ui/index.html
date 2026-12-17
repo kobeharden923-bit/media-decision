@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#5B73E8">
+  <title>Decision Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="mobile-app">
+    <header class="app-header">
+      <div class="header-left">
+        <h1 id="headerTitle">相册</h1>
+        <span id="headerSub" class="header-sub">本机照片与视频</span>
+      </div>
+      <button id="connPill" class="conn-pill disconnected" type="button">
+        <span class="dot"></span>
+        <span id="connPillText">未配对</span>
+      </button>
+    </header>
+
+    <main class="tab-host">
+      <!-- Tab 1: 本机相册 + 勾选同步 -->
+      <section id="tabGallery" class="tab-view active">
+        <div id="permBanner" class="banner banner-warn hidden">
+          <div class="banner-text">
+            <strong>需要相册访问权限</strong>
+            <span>允许读取照片与视频后，即可浏览本机相册并同步到 Web 控制台。</span>
+          </div>
+          <button id="grantPermBtn" class="btn btn-primary btn-sm" type="button">立即授权</button>
+        </div>
+
+        <div id="limitedBanner" class="banner banner-info hidden">
+          <div class="banner-text">
+            <strong>部分相册访问权限</strong>
+            <span>目前仅可读取已授权的照片与视频。</span>
+          </div>
+          <button id="recheckPermBtn" class="btn btn-ghost btn-sm" type="button">刷新</button>
+        </div>
+
+        <div class="sync-card">
+          <div class="sync-card-top">
+            <div class="sync-meta">
+              <strong id="syncAlbumsLabel">全部相册</strong>
+              <span id="syncRangeLabel" class="muted">默认最近 7 天</span>
+            </div>
+            <button id="openAlbumsModalBtn" class="btn btn-soft btn-sm" type="button">勾选相册</button>
+          </div>
+          <div class="sync-progress-wrap">
+            <div class="progress-track"><div id="syncFill" class="progress-fill"></div></div>
+            <div id="syncStatusText" class="sync-status-text">尚未同步</div>
+          </div>
+          <div class="sync-actions">
+            <button id="syncStartBtn" class="btn btn-primary" type="button">同步到 Hub</button>
+            <button id="syncCancelBtn" class="btn btn-ghost hidden" type="button">取消</button>
+          </div>
+        </div>
+
+        <div id="albumPills" class="album-pills" aria-label="本机相册筛选"></div>
+
+        <div id="galleryGrid" class="media-grid"></div>
+
+        <div id="galleryEmpty" class="empty-state hidden">
+          <div class="empty-icon">🖼</div>
+          <div id="galleryEmptyText">当前相册暂无照片或视频</div>
+        </div>
+
+        <div id="galleryMoreWrap" class="more-wrap hidden">
+          <button id="galleryLoadMoreBtn" class="btn btn-soft btn-block" type="button">加载更多</button>
+        </div>
+      </section>
+
+      <!-- Tab 2: Web 复检后的待删确认队列 -->
+      <section id="tabDeletes" class="tab-view">
+        <div class="delete-head-card">
+          <div class="delete-head-info">
+            <strong id="deleteHeadline">待删除队列</strong>
+            <span class="muted">由电脑 Web 控制台筛选并人工复检确认后下发</span>
+          </div>
+          <button id="refreshDeletesBtn" class="btn btn-soft btn-sm" type="button">刷新</button>
+        </div>
+
+        <div id="deleteResultBanner" class="status-box hidden"></div>
+
+        <div id="deleteGrid" class="media-grid"></div>
+
+        <div id="deleteEmpty" class="empty-state hidden">
+          <div class="empty-icon">✓</div>
+          <div id="deleteEmptyText">暂无待删除照片；在电脑 Web 控制台筛选提交后会同步到这里</div>
+        </div>
+
+        <div class="delete-footer">
+          <button id="execDeleteBtn" class="btn btn-danger btn-block" type="button" disabled>
+            确认移入系统回收站（0 项）
+          </button>
+        </div>
+      </section>
+
+      <!-- Tab 3: 连接 Hub（扫码或手动配置） -->
+      <section id="tabConnect" class="tab-view">
+        <div class="connect-card">
+          <h2>扫码自动配对</h2>
+          <p class="muted card-desc">打开电脑浏览器 Web 控制台顶部的「手机配对」，用手机扫描二维码即可自动填入 Hub 地址和令牌。</p>
+          <div class="btn-pair-row">
+            <button id="scanQrBtn" class="btn btn-primary" type="button">扫描二维码自动配对</button>
+            <button id="pastePairBtn" class="btn btn-soft" type="button">粘贴配对口令</button>
+          </div>
+        </div>
+
+        <div class="connect-card">
+          <h2>Hub 服务器配置</h2>
+          <div class="form-stack">
+            <label>Mac / NAS Hub 地址
+              <input id="cfgHubUrl" type="url" placeholder="http://192.168.1.x:8787" autocomplete="off" autocapitalize="off">
+            </label>
+            <label>配对令牌（auth_token）
+              <input id="cfgAuthToken" type="password" placeholder="auth_token" autocomplete="off">
+            </label>
+            <label>本机设备名称
+              <input id="cfgDeviceName" type="text" placeholder="我的手机" autocomplete="off">
+            </label>
+            <label>默认同步范围
+              <select id="cfgSinceDays">
+                <option value="7">最近 7 天（推荐增量）</option>
+                <option value="30">最近 30 天（增量）</option>
+                <option value="0">全部照片（全量校准）</option>
+              </select>
+            </label>
+            <div class="album-summary-row">
+              <div>
+                <div class="field-label">同步相册范围</div>
+                <div id="cfgAlbumsSummary" class="muted summary-sub">全部相册</div>
+              </div>
+              <button id="cfgChooseAlbumsBtn" class="btn btn-soft btn-sm" type="button">去勾选</button>
+            </div>
+            <button id="saveConnectBtn" class="btn btn-primary btn-block" type="button">保存并测试连接</button>
+            <div id="connectTestResult" class="status-box hidden"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="主导航">
+      <button class="nav-btn active" data-tab="gallery" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-6 6-2.5-2.5L3 19"/></svg>
+        <span>相册</span>
+      </button>
+      <button class="nav-btn" data-tab="deletes" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg>
+        <span>待删</span>
+        <span id="deleteNavBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button class="nav-btn" data-tab="connect" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 1 0-5.6l2.4-2.4a4 4 0 1 1 5.6 5.6l-1.3 1.3"/><path d="M14 10a4 4 0 0 1 0 5.6L11.6 18a4 4 0 1 1-5.6-5.6l1.3-1.3"/></svg>
+        <span>连接</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 勾选同步相册弹窗 -->
+  <div id="albumsModal" class="sheet-modal hidden" role="dialog" aria-modal="true" aria-label="勾选同步相册">
+    <div class="sheet-card">
+      <div class="sheet-head">
+        <h2>勾选要同步到 Hub 的相册</h2>
+        <button id="albumsCloseBtn" class="icon-btn" type="button">✕</button>
+      </div>
+      <div class="sheet-toolbar">
+        <button id="albumsSelectAllBtn" class="btn btn-soft btn-sm" type="button">全选</button>
+        <button id="albumsClearBtn" class="btn btn-ghost btn-sm" type="button">同步全部（不限制）</button>
+        <span id="albumsSelectedHint" class="muted">不勾选即默认全部相册</span>
+      </div>
+      <div id="albumsCheckList" class="albums-checklist"></div>
+      <div class="sheet-foot">
+        <button id="albumsCancelBtn" class="btn btn-ghost" type="button">取消</button>
+        <button id="albumsSaveBtn" class="btn btn-primary" type="button">保存选择</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 扫码配对全屏层 -->
+  <div id="qrModal" class="qr-modal hidden" role="dialog" aria-modal="true" aria-label="扫描二维码配对">
+    <div class="qr-head">
+      <strong>扫描 Web 控制台配对二维码</strong>
+      <button id="qrCloseBtn" class="btn btn-ghost-light btn-sm" type="button">关闭</button>
+    </div>
+    <div class="qr-stage">
+      <video id="qrVideo" playsinline autoplay muted></video>
+      <div class="qr-reticle" aria-hidden="true"></div>
+      <div id="qrStatusText" class="qr-status">正在启动相机…</div>
+    </div>
+    <div class="qr-foot">
+      <label class="btn btn-soft btn-block qr-pick-label">
+        拍照 / 从相册选择二维码图片
+        <input id="qrFileInput" type="file" accept="image/*" capture="environment" hidden>
+      </label>
+    </div>
+  </div>
+
+  <!-- 粘贴配对口令弹窗 -->
+  <div id="pastePairModal" class="sheet-modal hidden" role="dialog" aria-modal="true" aria-label="粘贴配对口令">
+    <div class="sheet-card sheet-compact">
+      <div class="sheet-head">
+        <h2>粘贴配对口令</h2>
+        <button id="pasteCloseBtn" class="icon-btn" type="button">✕</button>
+      </div>
+      <div class="sheet-body">
+        <p class="muted">将 Web 控制台「复制配对口令」得到的内容粘贴到下方：</p>
+        <textarea id="pastePairInput" rows="3" placeholder="decisionhub://pair?url=http://192.168.1.x:8787&token=..."></textarea>
+      </div>
+      <div class="sheet-foot">
+        <button id="pasteCancelBtn" class="btn btn-ghost" type="button">取消</button>
+        <button id="pasteApplyBtn" class="btn btn-primary" type="button">识别并配对</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 大图预览 -->
+  <div id="lightboxModal" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-top">
+      <span id="lightboxTitle">预览</span>
+      <button id="lightboxCloseBtn" class="btn btn-ghost-light btn-sm" type="button">关闭</button>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightboxImg" src="" alt="预览图">
+    </div>
+    <div id="lightboxMeta" class="lightbox-meta"></div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

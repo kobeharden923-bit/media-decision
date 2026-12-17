@@ -69,3 +69,4 @@ func Fingerprint(size int64, mtime float64) string { return protocol.Fingerprint
 func NowISO() string                               { return protocol.NowISO() }
 func NormalizeRelPath(p string) string             { return protocol.NormalizeRelPath(p) }
 func FolderOf(relPath string) string               { return protocol.FolderOf(relPath) }
+func BuildPairingURI(hubURL, token string) string  { return protocol.BuildPairingURI(hubURL, token) }

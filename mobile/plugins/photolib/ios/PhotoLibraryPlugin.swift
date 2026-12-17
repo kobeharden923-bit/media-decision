@@ -26,6 +26,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         switch method {
         case "requestPermission":
             requestPermission(reply)
+        case "listAlbums":
+            listAlbums(reply)
         case "scanAssets":
             scanAssets(args, reply)
         case "getFrames":
@@ -51,12 +53,67 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         }
     }
 
-    // MARK: - Scan metadata
+    // MARK: - Albums & metadata
+
+    private func listAlbums(_ reply: @escaping PluginReply) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let mediaPredicate = NSPredicate(
+                format: "mediaType == %d || mediaType == %d",
+                PHAssetMediaType.image.rawValue,
+                PHAssetMediaType.video.rawValue
+            )
+            let countOpts = PHFetchOptions()
+            countOpts.predicate = mediaPredicate
+
+            let latestOpts = PHFetchOptions()
+            latestOpts.predicate = mediaPredicate
+            latestOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            latestOpts.fetchLimit = 1
+
+            var byName: [String: (count: Int, coverId: String, coverType: String, latest: Int64)] = [:]
+            let types: [PHAssetCollectionType] = [.album, .smartAlbum]
+            for cType in types {
+                let collections = PHAssetCollection.fetchAssetCollections(with: cType, subtype: .any, options: nil)
+                collections.enumerateObjects { col, _, _ in
+                    if col.assetCollectionSubtype == .smartAlbumAllHidden { return }
+                    guard let title = col.localizedTitle, !title.isEmpty else { return }
+                    let assets = PHAsset.fetchAssets(in: col, options: countOpts)
+                    if assets.count == 0 { return }
+                    let latestFetch = PHAsset.fetchAssets(in: col, options: latestOpts)
+                    guard let cover = latestFetch.firstObject else { return }
+                    let latestAt = cover.creationDate.map { Int64($0.timeIntervalSince1970) } ?? 0
+                    let coverType = cover.mediaType == .video ? "video" : "image"
+                    if let prev = byName[title], prev.count >= assets.count {
+                        return
+                    }
+                    byName[title] = (assets.count, cover.localIdentifier, coverType, latestAt)
+                }
+            }
+            let sorted = byName.sorted { a, b in
+                if a.value.count != b.value.count { return a.value.count > b.value.count }
+                if a.value.latest != b.value.latest { return a.value.latest > b.value.latest }
+                return a.key < b.key
+            }
+            var list: [[String: Any]] = []
+            for (name, v) in sorted {
+                list.append([
+                    "name": name,
+                    "count": v.count,
+                    "coverLocalId": v.coverId,
+                    "coverMediaType": v.coverType,
+                    "latestTakenAt": v.latest,
+                ])
+            }
+            reply(.success(["albums": list]))
+        }
+    }
 
     private func scanAssets(_ args: [String: Any], _ reply: @escaping PluginReply) {
         let since = int64Value(args, "sinceTimestamp")
         let offset = max(0, intValue(args, "offset"))
         let requestedLimit = intValue(args, "limit")
+        let albumList = args["albums"] as? [String]
+        let albumFilter = (albumList != nil && !albumList!.isEmpty) ? Set(albumList!) : nil
 
         DispatchQueue.global(qos: .userInitiated).async {
             let options = PHFetchOptions()
@@ -71,11 +128,10 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             let videos = PHAsset.fetchAssets(with: .video, options: options)
             let total = images.count + videos.count
 
-            // Each media type is already sorted newest first. Keeping the top
-            // (offset + limit + 1) from each is enough to produce the global
-            // sorted page without loading huge libraries into memory.
+            // Each media type is already sorted newest first. Without an album
+            // filter, keeping the top (offset + limit + 1) from each is enough.
             let perFetch: Int
-            if requestedLimit > 0 {
+            if requestedLimit > 0 && albumFilter == nil {
                 let needed = offset + requestedLimit
                 perFetch = needed < Int.max - 1 ? needed + 1 : needed
             } else {
@@ -95,6 +151,29 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 let db = b.creationDate ?? Date.distantPast
                 if da != db { return da > db }
                 return a.localIdentifier < b.localIdentifier
+            }
+
+            if let filter = albumFilter {
+                var items: [[String: Any]] = []
+                var matched = 0
+                var hasMore = false
+                for asset in merged {
+                    let alb = self.albumName(for: asset)
+                    if !filter.contains(alb) {
+                        continue
+                    }
+                    if matched >= offset && (requestedLimit <= 0 || items.count < requestedLimit) {
+                        items.append(self.assetDictionary(asset))
+                        matched += 1
+                    } else if matched >= offset && requestedLimit > 0 {
+                        hasMore = true
+                        break
+                    } else {
+                        matched += 1
+                    }
+                }
+                reply(.success(["items": items, "hasMore": hasMore]))
+                return
             }
 
             let start = min(offset, merged.count)

@@ -116,6 +116,7 @@ func (s *Server) Handler() http.Handler {
 	// Settings & proxy
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/v1/settings", s.handlePutSettings)
+	mux.HandleFunc("GET /api/v1/settings/pairing-qr", s.handlePairingQR)
 	mux.HandleFunc("POST /api/v1/settings/test-decision", s.handleTestDecision)
 	mux.HandleFunc("/proxy/", s.handleProxy)
 	mux.HandleFunc("/proxy", s.handleProxy)

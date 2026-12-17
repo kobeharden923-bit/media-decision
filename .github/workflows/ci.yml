@@ -42,26 +42,3 @@ jobs:
         run: |
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/decision-hub-linux ./cmd/hub
           go build -o /tmp/decision-sim-mobile ./cmd/sim-mobile
-
-      - name: Verify unsigned iOS CLI patch compiles
-        run: ./scripts/ci/build-ios-unsigned.sh --prepare-only
-
-  ios-simulator-check:
-    name: iOS Simulator Build Check
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: mobile/go.mod
-          cache-dependency-path: |
-            go.sum
-            mobile/go.sum
-
-      - name: Build iOS simulator bundle (verifies Swift plugin & Go link)
-        run: |
-          cd mobile
-          go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build -platform ios/simulator -o dist

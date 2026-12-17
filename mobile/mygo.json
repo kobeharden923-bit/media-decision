@@ -4,11 +4,12 @@
   "identifier": "com.decisionstudio.mobile",
   "version": "1.0.0",
   "main": ".",
-  "frontendDist": "../web/static",
+  "frontendDist": "ui",
   "ios": {
     "minimumSystemVersion": "17.0",
     "infoPlist": {
       "NSPhotoLibraryUsageDescription": "Decision Studio 需要访问您的照片图库，以便增量同步元数据、生成预览帧并在您确认后安全删除已过滤素材。",
+      "NSCameraUsageDescription": "Decision Studio 需要使用相机扫描 Web 控制台的配对二维码，以自动连接局域网 Hub。",
       "NSLocalNetworkUsageDescription": "Decision Studio 需要访问本地网络，以连接同一局域网内的 Mac Decision Hub。",
       "NSAppTransportSecurity": {
         "NSAllowsLocalNetworking": true
@@ -19,6 +20,7 @@
     "minSdk": 26,
     "permissions": [
       "INTERNET",
+      "CAMERA",
       "READ_MEDIA_IMAGES",
       "READ_MEDIA_VIDEO",
       "READ_EXTERNAL_STORAGE"

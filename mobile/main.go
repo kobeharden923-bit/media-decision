@@ -4,10 +4,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"media-decision-mobile/internal/bridge"
-	"media-decision/web"
+	"media-decision-mobile/ui"
 )
 
 func main() {
@@ -28,13 +29,13 @@ func main() {
 	}
 	lib := newPlatformPhotoLibrary()
 	br := bridge.NewBridge(cfgStore, lib)
-	handler := bridge.NewHubProxy(br, web.StaticFS())
+	handler := bridge.NewHubProxy(br, ui.StaticFS())
 
 	// SetFrontend keeps the standard mygo://localhost frontend serving path
 	// wired; handling the "mygo" scheme with HubProxy lets every same-origin
-	// request (static files, /_mobile/*, /api/*, /health, /proxy/*, SSE) pass
+	// request (standalone mobile UI, /_mobile/*, /api/*, SSE) pass
 	// through one handler without WebView CORS or mixed-content issues.
-	mygo.SetFrontend(web.StaticFS())
+	mygo.SetFrontend(ui.StaticFS())
 	if err := mygo.Protocol.Handle("mygo", handler); err != nil {
 		log.Fatalf("register mygo protocol handler: %v", err)
 	}
@@ -42,11 +43,14 @@ func main() {
 	mygo.Bind(&bridge.MobileService{Bridge: br})
 
 	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
+		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:  "Decision Studio",
 			URL:    "/",
 			Width:  430,
 			Height: 860,
+		})
+		win.Page().SetPermissionHandler(func(req mygo.PermissionRequest) bool {
+			return strings.HasPrefix(req.Origin, "mygo://") || strings.HasPrefix(req.Origin, "https://mygo.localhost")
 		})
 	})
 	if err := mygo.App.Run(); err != nil {

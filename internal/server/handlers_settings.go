@@ -9,9 +9,12 @@ import (
 	"media-decision/internal/protocol"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/skip2/go-qrcode"
 )
 
 func lanURLs(r *http.Request) []string {
@@ -102,6 +105,41 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		cfg = fresh
 	}
 	writeJSON(w, http.StatusOK, s.settingsResponse(r, cfg))
+}
+
+func (s *Server) handlePairingQR(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.Store.GetSettings(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	hubURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if hubURL == "" {
+		urls := lanURLs(r)
+		if len(urls) > 0 {
+			hubURL = urls[0]
+		} else if host := strings.TrimSpace(r.Host); host != "" {
+			hubURL = "http://" + host
+		} else {
+			writeError(w, http.StatusBadRequest, "missing hub url", "invalid_argument")
+			return
+		}
+	}
+	parsed, err := url.Parse(hubURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || strings.TrimSpace(parsed.Host) == "" {
+		writeError(w, http.StatusBadRequest, "invalid hub url scheme or host", "invalid_argument")
+		return
+	}
+	uri := protocol.BuildPairingURI(hubURL, cfg.AuthToken)
+	pngBytes, err := qrcode.Encode(uri, qrcode.Medium, 280)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), "qr_encode_failed")
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pngBytes)
 }
 
 func (s *Server) handleTestDecision(w http.ResponseWriter, r *http.Request) {

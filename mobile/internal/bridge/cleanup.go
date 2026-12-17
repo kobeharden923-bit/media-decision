@@ -109,6 +109,7 @@ func (b *Bridge) ExecutePendingDeletes(ctx context.Context) (DeleteExecutionResu
 	}
 
 	acks := make([]mp.DeleteIntentAck, 0, len(intents))
+	confirmedIDs := make([]string, 0, len(intents))
 	for _, it := range intents {
 		out, ok := outcomes[it.AssetKey]
 		if !ok {
@@ -133,6 +134,7 @@ func (b *Bridge) ExecutePendingDeletes(ctx context.Context) (DeleteExecutionResu
 		switch out.Status {
 		case TrashStatusConfirmedDeleted:
 			res.Confirmed++
+			confirmedIDs = append(confirmedIDs, it.AssetKey)
 			acks = append(acks, mp.DeleteIntentAck{
 				IntentID: it.ID, AssetKey: it.AssetKey,
 				Status: mp.IntentStateConfirmedDeleted,
@@ -160,6 +162,9 @@ func (b *Bridge) ExecutePendingDeletes(ctx context.Context) (DeleteExecutionResu
 		if err := b.hubJSONWithConfig(ctx, cfg, http.MethodPost, endpoint, body, nil); err != nil {
 			return res, err
 		}
+	}
+	if b.thumbCache != nil && len(confirmedIDs) > 0 {
+		b.thumbCache.invalidateLocalIDs(confirmedIDs)
 	}
 	return res, nil
 }

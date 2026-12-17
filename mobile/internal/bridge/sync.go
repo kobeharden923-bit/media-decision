@@ -26,6 +26,8 @@ type SyncOptions struct {
 	// SinceDays limits scanning to assets taken within N days. nil uses the
 	// configured default; explicitly 0 means a full scan.
 	SinceDays *int
+	// Albums overrides cfg.SelectedAlbums when non-empty.
+	Albums []string
 }
 
 // SyncStatus is the live status of the sync engine.
@@ -195,9 +197,65 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 	}
 	gen := time.Now().UnixNano()
 
+	effectiveAlbums := opts.Albums
+	if len(effectiveAlbums) == 0 && len(cfg.SelectedAlbums) > 0 {
+		effectiveAlbums = cfg.SelectedAlbums
+	}
+	var albumSet map[string]bool
+	if len(effectiveAlbums) > 0 {
+		albumSet = make(map[string]bool, len(effectiveAlbums))
+		for _, alb := range effectiveAlbums {
+			albumSet[alb] = true
+		}
+	}
+
 	missingByKey := map[string]pendingFrame{}
+	var pendingBatch []NativeAsset
+	sentAnyBatch := false
+	sentComplete := false
+
+	flushChunk := func(chunk []NativeAsset, complete bool) error {
+		resp, err := b.syncBatch(ctx, cfg, sourceID, gen, chunk, complete)
+		if err != nil {
+			return err
+		}
+		sentAnyBatch = true
+		if complete {
+			sentComplete = true
+		}
+		b.updateStatus(func(s *SyncStatus) { s.Scanned += len(chunk) })
+
+		localByKey := make(map[string]NativeAsset, len(chunk))
+		for _, a := range chunk {
+			localByKey[assetKeyOf(a)] = a
+		}
+		idToKey := map[int64]string{}
+		for key, sa := range resp.AssetMap {
+			idToKey[sa.ID] = key
+		}
+		for _, sa := range resp.Assets {
+			if _, ok := idToKey[sa.ID]; !ok {
+				idToKey[sa.ID] = sa.AssetKey
+			}
+		}
+		for _, id := range resp.MissingPreviewAssetIDs {
+			key := idToKey[id]
+			if key == "" {
+				continue
+			}
+			a, ok := localByKey[key]
+			if !ok {
+				continue
+			}
+			// Always trust the Hub's missing_preview_asset_ids list. If the
+			// Hub rebuilt its database or evicted preview cache files it
+			// explicitly asks for frames, so never skip based on local state.
+			missingByKey[key] = pendingFrame{AssetID: id, Asset: a}
+		}
+		return nil
+	}
+
 	offset := 0
-	firstPage := true
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -206,68 +264,30 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 			SinceTimestamp: cutoff,
 			Offset:         offset,
 			Limit:          syncBatchSize,
+			Albums:         effectiveAlbums,
 		})
 		if err != nil {
 			return fmt.Errorf("扫描相册失败: %w", err)
 		}
 		items := page.Items
 		if len(items) == 0 {
-			if firstPage {
-				complete := fullScan && !page.HasMore
-				resp, err := b.syncBatch(ctx, cfg, sourceID, gen, nil, complete)
-				if err != nil {
-					return err
-				}
-				_ = resp
+			if page.HasMore {
+				return errors.New("扫描相册返回空页但 has_more=true")
 			}
-			if !page.HasMore {
-				break
-			}
-			return errors.New("扫描相册返回空页但 has_more=true")
+			break
 		}
-		for i := 0; i < len(items); i += syncBatchSize {
-			end := i + syncBatchSize
-			if end > len(items) {
-				end = len(items)
+		for _, a := range items {
+			if albumSet != nil && !albumSet[a.AlbumName] {
+				continue
 			}
-			chunk := items[i:end]
-			isLastChunk := end == len(items)
-			complete := fullScan && !page.HasMore && isLastChunk
-			resp, err := b.syncBatch(ctx, cfg, sourceID, gen, chunk, complete)
-			if err != nil {
+			pendingBatch = append(pendingBatch, a)
+		}
+		for len(pendingBatch) > syncBatchSize || (len(pendingBatch) == syncBatchSize && page.HasMore) {
+			if err := flushChunk(pendingBatch[:syncBatchSize], false); err != nil {
 				return err
 			}
-			b.updateStatus(func(s *SyncStatus) { s.Scanned += len(chunk) })
-
-			localByKey := make(map[string]NativeAsset, len(chunk))
-			for _, a := range chunk {
-				localByKey[assetKeyOf(a)] = a
-			}
-			idToKey := map[int64]string{}
-			for key, sa := range resp.AssetMap {
-				idToKey[sa.ID] = key
-			}
-			for _, sa := range resp.Assets {
-				if _, ok := idToKey[sa.ID]; !ok {
-					idToKey[sa.ID] = sa.AssetKey
-				}
-			}
-			for _, id := range resp.MissingPreviewAssetIDs {
-				key := idToKey[id]
-				if key == "" {
-					continue
-				}
-				a, ok := localByKey[key]
-				if !ok {
-					continue
-				}
-				// Always trust the Hub's missing_preview_asset_ids list. If the
-				// Hub rebuilt its database or evicted preview cache files it
-				// explicitly asks for frames, so never skip based on local state.
-				missingByKey[key] = pendingFrame{AssetID: id, Asset: a}
-			}
+			pendingBatch = pendingBatch[syncBatchSize:]
 		}
-		firstPage = false
 		if !page.HasMore {
 			break
 		}
@@ -276,6 +296,18 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 			return errors.New("扫描相册 offset 未前进")
 		}
 		offset = next
+	}
+
+	for len(pendingBatch) > syncBatchSize {
+		if err := flushChunk(pendingBatch[:syncBatchSize], false); err != nil {
+			return err
+		}
+		pendingBatch = pendingBatch[syncBatchSize:]
+	}
+	if !sentAnyBatch || len(pendingBatch) > 0 || (fullScan && !sentComplete) {
+		if err := flushChunk(pendingBatch, fullScan); err != nil {
+			return err
+		}
 	}
 
 	if err := ctx.Err(); err != nil {

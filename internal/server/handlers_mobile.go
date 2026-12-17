@@ -69,6 +69,8 @@ func (s *Server) handleCreateDeleteIntents(w http.ResponseWriter, r *http.Reques
 	if list == nil {
 		list = []protocol.DeleteIntent{}
 	}
+	data, _ := json.Marshal(map[string]any{"source_id": sourceID, "pending_count": len(list)})
+	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: data})
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "created": created, "intents": list})
 }
 
@@ -122,6 +124,9 @@ func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	list, _ := s.Store.ListDeleteIntents(r.Context(), sourceID, protocol.IntentStatePending)
+	data, _ := json.Marshal(map[string]any{"source_id": sourceID, "pending_count": len(list)})
+	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -414,5 +419,8 @@ func (s *Server) handleMobileAck(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := json.Marshal(map[string]any{"source_id": sourceID, "acks": acks})
 	s.publish(protocol.SSEEvent{Type: "mobile.ack", SourceID: sourceID, Data: data})
+	list, _ := s.Store.ListDeleteIntents(r.Context(), sourceID, protocol.IntentStatePending)
+	changedData, _ := json.Marshal(map[string]any{"source_id": sourceID, "pending_count": len(list)})
+	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: changedData})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": len(acks)})
 }

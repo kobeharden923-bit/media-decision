@@ -65,9 +65,25 @@ class PhotoLibraryPlugin : MyGoPlugin {
             .put("duration", duration)
     }
 
+    private data class AlbumBucket(
+        val name: String,
+        var count: Int,
+        var coverLocalId: String,
+        var coverMediaType: String,
+        var latestTakenAt: Long,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("name", name)
+            .put("count", count)
+            .put("coverLocalId", coverLocalId)
+            .put("coverMediaType", coverMediaType)
+            .put("latestTakenAt", latestTakenAt)
+    }
+
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
             "requestPermission" -> requestPermission(reply)
+            "listAlbums" -> listAlbums(reply)
             "scanAssets" -> scanAssets(args, reply)
             "getFrames" -> getFrames(args, reply)
             "trashAssets" -> trashAssets(args, reply)
@@ -117,12 +133,79 @@ class PhotoLibraryPlugin : MyGoPlugin {
         }
     }
 
-    // MARK: - Scan metadata
+    // MARK: - Albums & metadata
+
+    private fun listAlbums(reply: PluginReply) {
+        Thread {
+            try {
+                val ctx = PluginHost.context
+                val buckets = HashMap<String, AlbumBucket>()
+                queryAlbums(ctx, true, buckets)
+                queryAlbums(ctx, false, buckets)
+                val sorted = buckets.values.sortedWith(
+                    compareByDescending<AlbumBucket> { it.count }
+                        .thenByDescending { it.latestTakenAt }
+                        .thenBy { it.name },
+                )
+                val arr = JSONArray()
+                for (b in sorted) arr.put(b.toJson())
+                reply.success(JSONObject().put("albums", arr))
+            } catch (e: Exception) {
+                reply.failure(PluginFailure("ListAlbumsFailed", e.message ?: e.toString()))
+            }
+        }.start()
+    }
+
+    private fun queryAlbums(ctx: Context, images: Boolean, buckets: MutableMap<String, AlbumBucket>) {
+        val projection = arrayOf(COL_ID, COL_BUCKET, COL_DATE_TAKEN, COL_DATE_ADDED)
+        val sort = "$COL_DATE_TAKEN DESC, $COL_DATE_ADDED DESC"
+        val uri = if (images) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        val prefix = if (images) "image:" else "video:"
+        val mediaType = if (images) "image" else "video"
+        ctx.contentResolver.query(uri, projection, null, null, sort)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.longOf(COL_ID, -1L)
+                if (id < 0) continue
+                val name = c.stringOf(COL_BUCKET)
+                val dateTaken = c.longOf(COL_DATE_TAKEN, 0L)
+                val dateAdded = c.longOf(COL_DATE_ADDED, 0L)
+                val takenAt = if (dateTaken > 0) dateTaken / 1000L else dateAdded
+                val localId = prefix + id
+                val existing = buckets[name]
+                if (existing == null) {
+                    buckets[name] = AlbumBucket(
+                        name = name,
+                        count = 1,
+                        coverLocalId = localId,
+                        coverMediaType = mediaType,
+                        latestTakenAt = takenAt,
+                    )
+                } else {
+                    existing.count++
+                    if (takenAt > existing.latestTakenAt) {
+                        existing.latestTakenAt = takenAt
+                        existing.coverLocalId = localId
+                        existing.coverMediaType = mediaType
+                    }
+                }
+            }
+        }
+    }
 
     private fun scanAssets(args: JSONObject, reply: PluginReply) {
         val since = args.optLong("sinceTimestamp", 0L)
         val offset = maxOf(0, args.optInt("offset", 0))
         val requestedLimit = args.optInt("limit", 0)
+        val albumsArr = args.optJSONArray("albums")
+        val albums: List<String>? = if (albumsArr != null && albumsArr.length() > 0) {
+            val list = ArrayList<String>(albumsArr.length())
+            for (i in 0 until albumsArr.length()) {
+                list.add(albumsArr.optString(i, ""))
+            }
+            list
+        } else {
+            null
+        }
         Thread {
             try {
                 val ctx = PluginHost.context
@@ -130,8 +213,8 @@ class PhotoLibraryPlugin : MyGoPlugin {
                 // is sufficient to produce a globally sorted page.
                 val perFetch = if (requestedLimit > 0) offset.toLong() + requestedLimit.toLong() + 1L else Long.MAX_VALUE
                 val merged = ArrayList<AssetMeta>()
-                queryMedia(ctx, true, since, perFetch, merged)
-                queryMedia(ctx, false, since, perFetch, merged)
+                queryMedia(ctx, true, since, albums, perFetch, merged)
+                queryMedia(ctx, false, since, albums, perFetch, merged)
                 merged.sortWith(compareByDescending<AssetMeta> { it.takenAt }.thenBy { it.localId })
 
                 val start = minOf(offset, merged.size)
@@ -146,7 +229,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
         }.start()
     }
 
-    private fun queryMedia(ctx: Context, images: Boolean, since: Long, limit: Long, out: MutableList<AssetMeta>) {
+    private fun queryMedia(ctx: Context, images: Boolean, since: Long, albums: List<String>?, limit: Long, out: MutableList<AssetMeta>) {
         // Images have no duration column on API 26-28 / some OEM ROMs;
         // only include it when querying the video table.
         val projection = if (images) {
@@ -160,16 +243,32 @@ class PhotoLibraryPlugin : MyGoPlugin {
                 COL_WIDTH, COL_HEIGHT, COL_BUCKET, COL_DURATION,
             )
         }
-        val selection: String?
-        val selectionArgs: Array<String>?
+        val clauses = ArrayList<String>()
+        val selArgs = ArrayList<String>()
         if (since > 0) {
             val ms = since * 1000L
-            selection = "($COL_DATE_TAKEN >= ? OR (($COL_DATE_TAKEN IS NULL OR $COL_DATE_TAKEN = 0) AND $COL_DATE_ADDED >= ?))"
-            selectionArgs = arrayOf(ms.toString(), since.toString())
-        } else {
-            selection = null
-            selectionArgs = null
+            clauses.add("($COL_DATE_TAKEN >= ? OR (($COL_DATE_TAKEN IS NULL OR $COL_DATE_TAKEN = 0) AND $COL_DATE_ADDED >= ?))")
+            selArgs.add(ms.toString())
+            selArgs.add(since.toString())
         }
+        if (albums != null && albums.isNotEmpty()) {
+            val includeEmpty = albums.any { it.isEmpty() }
+            val nonEmpty = albums.filter { it.isNotEmpty() }.distinct()
+            val albumParts = ArrayList<String>()
+            if (nonEmpty.isNotEmpty()) {
+                val placeholders = nonEmpty.joinToString(",") { "?" }
+                albumParts.add("$COL_BUCKET IN ($placeholders)")
+                selArgs.addAll(nonEmpty)
+            }
+            if (includeEmpty) {
+                albumParts.add("($COL_BUCKET IS NULL OR $COL_BUCKET = '')")
+            }
+            if (albumParts.isNotEmpty()) {
+                clauses.add("(" + albumParts.joinToString(" OR ") + ")")
+            }
+        }
+        val selection = if (clauses.isEmpty()) null else clauses.joinToString(" AND ")
+        val selectionArgs = if (selArgs.isEmpty()) null else selArgs.toTypedArray()
         val sort = "$COL_DATE_TAKEN DESC, $COL_DATE_ADDED DESC"
         val uri = if (images) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         val resolver = ctx.contentResolver
