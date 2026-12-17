@@ -6,6 +6,10 @@
 # python
 __pycache__/
 *.pyc
+bin/
+*.db
+*.db-wal
+*.db-shm
 
 # macOS
 .DS_Store

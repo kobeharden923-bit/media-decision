@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#5B73E8">
+  <title>Decision Hub · 本地素材决策工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="mobile-tab-browse">
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◆</span>
+        <div class="brand-text">
+          <strong>Decision Hub</strong>
+          <span id="sourceBadgeLine" class="brand-sub">本地素材决策工作台</span>
+        </div>
+      </div>
+
+      <div class="task-bar" id="taskBar">
+        <div class="task-actions">
+          <button id="startTaskBtn" class="btn btn-primary" type="button">开始筛选</button>
+          <button id="pauseTaskBtn" class="btn btn-ghost" type="button" disabled>暂停</button>
+          <button id="resumeTaskBtn" class="btn btn-ghost" type="button" disabled>继续</button>
+          <button id="cancelTaskBtn" class="btn btn-ghost danger-text" type="button" disabled>取消</button>
+        </div>
+        <div class="task-progress-wrap">
+          <div class="progress-track"><div id="taskProgressFill" class="progress-fill"></div></div>
+          <div id="taskStatusText" class="task-status-text">尚未启动筛选任务</div>
+        </div>
+        <div class="metric-pills">
+          <span class="pill"><b id="metricTotal">0</b><small>素材总数</small></span>
+          <span class="pill"><b id="metricDone">0</b><small>已完成</small></span>
+          <span class="pill"><b id="metricTokens">0</b><small>Output Tokens</small></span>
+          <span class="pill"><b id="metricLatency">0ms</b><small>均值耗时</small></span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="menu-wrap">
+          <button id="exportMenuBtn" class="btn btn-ghost" type="button">导出 ▾</button>
+          <div id="exportMenu" class="dropdown hidden">
+            <button id="exportJsonBtn" type="button">导出 JSON</button>
+            <button id="exportCsvBtn" type="button">导出 CSV</button>
+          </div>
+        </div>
+        <button id="openCleanupBtn" class="btn btn-ghost" type="button">清理</button>
+        <button id="openSettingsBtn" class="btn btn-ghost" type="button">设置</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside id="leftPanel" class="panel left-panel">
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>媒体源</h2>
+            <button id="refreshSourcesBtn" class="icon-btn" title="刷新源" type="button">↻</button>
+          </div>
+          <div id="sourceList" class="source-list"></div>
+          <details class="add-source-box" id="addSourceBox">
+            <summary>＋ 新增本地目录</summary>
+            <div class="form-grid">
+              <label>目录路径
+                <input id="newSourcePath" type="text" placeholder="/Users/me/Pictures" autocomplete="off">
+              </label>
+              <label>来源名称
+                <input id="newSourceName" type="text" placeholder="我的照片库" autocomplete="off">
+              </label>
+              <label>排除目录（逗号分隔）
+                <input id="newSourceExclude" type="text" placeholder=".thumbnails, target" autocomplete="off">
+              </label>
+              <button id="createSourceBtn" class="btn btn-primary btn-block" type="button">创建并扫描</button>
+            </div>
+          </details>
+          <div id="sourceManageActions" class="row-actions"></div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head"><h2>筛选范围</h2></div>
+          <div class="form-grid compact">
+            <label>时间窗
+              <select id="scopeSinceDays">
+                <option value="0">全部时间</option>
+                <option value="7">最近 7 天</option>
+                <option value="30">最近 30 天</option>
+                <option value="90">最近 90 天</option>
+                <option value="custom">自定义天数…</option>
+              </select>
+            </label>
+            <input id="scopeCustomDays" class="hidden" type="number" min="1" placeholder="自定义天数">
+            <label>文件夹
+              <select id="scopeFolder"><option value="">全部文件夹</option></select>
+            </label>
+            <label>媒体类型
+              <select id="scopeMediaType">
+                <option value="">全部类型</option>
+                <option value="image">图片</option>
+                <option value="video">视频</option>
+              </select>
+            </label>
+            <label class="check-row">
+              <input id="scopeUnprocessed" type="checkbox" checked>
+              <span>仅未评估 / 指纹变更的素材</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel-section ruleset-panel" id="rulesetPanel">
+          <div class="section-head">
+            <h2>规则与检测项</h2>
+            <button id="newRuleSetBtn" class="icon-btn" title="新建规则模板" type="button">＋</button>
+          </div>
+          <div class="form-grid compact">
+            <label>规则模板
+              <select id="ruleSetSelect"></select>
+            </label>
+            <div class="inline-fields">
+              <label>模板名称
+                <input id="ruleSetName" type="text" autocomplete="off">
+              </label>
+              <span id="ruleSetDirtyBadge" class="badge badge-muted hidden">未保存</span>
+            </div>
+            <label>Brief（筛选需求）
+              <textarea id="ruleSetBrief" rows="3" placeholder="例如：保留有纪念意义、画面清晰的照片，排除截屏、模糊和误拍"></textarea>
+            </label>
+          </div>
+
+          <div class="checks-head">
+            <span>并行检测项</span>
+            <div class="inline-btn-group">
+              <button id="undoChecksBtn" class="btn btn-mini" type="button" title="撤销上次检测项变更">撤销</button>
+              <button id="addCheckBtn" class="btn btn-mini" type="button">＋ 添加</button>
+            </div>
+          </div>
+          <div id="checksList" class="checks-list"></div>
+
+          <div class="generate-box">
+            <button id="generateChecksBtn" class="btn btn-soft btn-block" type="button">根据 Brief 自动生成检测项</button>
+            <div id="generatedPreview" class="generated-preview hidden"></div>
+          </div>
+
+          <div class="threshold-box">
+            <div class="threshold-row"><span>自动保留 Keep</span><b id="keepThresholdVal">75</b></div>
+            <input id="keepThreshold" class="range range-keep" type="range" min="1" max="100" value="75">
+            <div class="threshold-row"><span>待复核区间</span><small id="reviewRangeText">35 – 75</small></div>
+            <div class="threshold-row"><span>自动过滤 Reject</span><b id="rejectThresholdVal">35</b></div>
+            <input id="rejectThreshold" class="range range-reject" type="range" min="0" max="100" value="35">
+            <div class="threshold-row"><span>排除项 Exclude</span><b id="excludeThresholdVal">65</b></div>
+            <input id="excludeThreshold" class="range range-exclude" type="range" min="1" max="100" value="65">
+            <div class="ratio-bar" aria-label="三色比例条">
+              <div id="ratioFiltered" class="ratio-seg ratio-filtered"></div>
+              <div id="ratioReview" class="ratio-seg ratio-review"></div>
+              <div id="ratioKept" class="ratio-seg ratio-kept"></div>
+            </div>
+            <div class="ratio-legend">
+              <span><i class="dot dot-filtered"></i>过滤</span>
+              <span><i class="dot dot-review"></i>复核</span>
+              <span><i class="dot dot-kept"></i>保留</span>
+            </div>
+          </div>
+
+          <div class="ruleset-actions">
+            <button id="saveRuleSetBtn" class="btn btn-primary" type="button">保存模板</button>
+            <button id="deleteRuleSetBtn" class="btn btn-ghost danger-text" type="button">删除</button>
+          </div>
+        </section>
+      </aside>
+
+      <section id="centerPanel" class="panel center-panel">
+        <div class="gallery-toolbar">
+          <div id="statusTabs" class="status-tabs">
+            <button data-status="all" type="button">全部</button>
+            <button data-status="kept" type="button">已保留</button>
+            <button data-status="review" type="button">待复核</button>
+            <button data-status="filtered" type="button">已过滤</button>
+            <button data-status="pending" type="button">待处理</button>
+            <button data-status="error" type="button">错误</button>
+          </div>
+          <div class="toolbar-row">
+            <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / 原因标签…" autocomplete="off">
+            <select id="gallerySort" title="排序">
+              <option value="score_desc">匹配分从高到低</option>
+              <option value="score_asc">匹配分从低到高</option>
+              <option value="taken_desc">拍摄时间最新</option>
+              <option value="taken_asc">拍摄时间最早</option>
+              <option value="size_desc">文件大小从大到小</option>
+              <option value="name_asc">文件名 A-Z</option>
+              <option value="status">分流状态</option>
+            </select>
+            <button id="densityBtn" class="btn btn-mini" type="button" title="切换网格密度">密度：标准</button>
+          </div>
+          <div class="toolbar-row check-filter-row">
+            <select id="checkFilterName" title="按检测项筛查">
+              <option value="">按检测项筛查…</option>
+            </select>
+            <input id="checkFilterMin" type="number" step="1" min="0" max="100" placeholder="最低分">
+            <button id="applyCheckFilterBtn" class="btn btn-mini" type="button">应用</button>
+            <button id="clearCheckFilterBtn" class="btn btn-mini" type="button">清除</button>
+            <span class="spacer"></span>
+            <span id="selectionSummary" class="selection-summary">已选 0 项</span>
+          </div>
+          <div class="toolbar-row batch-row">
+            <button id="selectPageBtn" class="btn btn-mini" type="button">全选本页</button>
+            <button id="clearSelectionBtn" class="btn btn-mini" type="button">取消全选</button>
+            <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">批量移入隔离区</button>
+            <button id="batchIntentBtn" class="btn btn-mini" type="button">加入手机待删队列</button>
+          </div>
+        </div>
+
+        <div id="galleryArea" class="gallery-area">
+          <div id="galleryGrid" class="gallery-grid"></div>
+          <div id="galleryEmpty" class="empty-state hidden">当前筛选条件下没有素材</div>
+        </div>
+
+        <footer class="pagination-bar">
+          <button id="prevPageBtn" class="btn btn-mini" type="button">← 上一页</button>
+          <span id="pageInfo" class="page-info">第 1 / 1 页 · 共 0 项</span>
+          <button id="nextPageBtn" class="btn btn-mini" type="button">下一页 →</button>
+          <select id="pageSizeSelect" title="每页条数">
+            <option value="24">24 / 页</option>
+            <option value="48" selected>48 / 页</option>
+            <option value="96">96 / 页</option>
+          </select>
+        </footer>
+      </section>
+
+      <aside id="rightPanel" class="panel right-panel inspector-panel">
+        <div class="section-head inspector-head">
+          <h2>详情检查器</h2>
+          <span id="inspectorStatusBadge" class="badge badge-muted">未选择</span>
+        </div>
+        <div id="inspectorBody" class="inspector-body">
+          <div class="empty-state">点击中间网格中的素材查看详情<br><small>快捷键：方向键切图 · 1 保留 · 2 复核 · 3 过滤</small></div>
+        </div>
+      </aside>
+    </main>
+
+    <nav id="mobileTabs" class="mobile-tabs" aria-label="移动端导航">
+      <button data-tab="sources" type="button"><span>⚙</span><small>源与规则</small></button>
+      <button data-tab="browse" type="button" class="active"><span>▦</span><small>浏览</small></button>
+      <button data-tab="inspector" type="button"><span>◉</span><small>详情</small></button>
+      <button data-tab="cleanup" type="button"><span>🧹</span><small>清理</small></button>
+    </nav>
+  </div>
+
+  <div id="cleanupModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="安全清理">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2>安全清理中心</h2>
+        <button class="icon-btn modal-close" data-close="cleanupModal" type="button">✕</button>
+      </div>
+      <div class="modal-tabs" id="cleanupTabs">
+        <button data-tab="pending" type="button" class="active">待清理清单</button>
+        <button data-tab="queue" type="button">隔离区 / 手机待删队列</button>
+        <button data-tab="duplicates" type="button">重复文件</button>
+      </div>
+      <div id="cleanupBody" class="modal-body cleanup-body"></div>
+    </div>
+  </div>
+
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="模型配置">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>模型配置与局域网配对</h2>
+        <button class="icon-btn modal-close" data-close="settingsModal" type="button">✕</button>
+      </div>
+      <div id="settingsBody" class="modal-body settings-body"></div>
+    </div>
+  </div>
+
+  <div id="tokenModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="输入访问令牌">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h2>需要访问令牌</h2>
+      </div>
+      <div class="modal-body">
+        <p class="muted">当前为局域网访问，请输入 Hub 启动日志中显示的 auth_token。</p>
+        <label>访问令牌
+          <input id="tokenInput" type="password" placeholder="auth_token" autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button id="tokenSaveBtn" class="btn btn-primary btn-block" type="button">保存并继续</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h2 id="confirmTitle">请确认</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage" class="muted"></p>
+        <div class="modal-actions">
+          <button id="confirmCancelBtn" class="btn btn-ghost" type="button">取消</button>
+          <button id="confirmOkBtn" class="btn btn-danger" type="button">确认</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

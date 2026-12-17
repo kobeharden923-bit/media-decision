@@ -1,0 +1,481 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"media-decision/internal/decision"
+	"media-decision/internal/protocol"
+	"media-decision/internal/store"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Previewer is the subset of media.Previewer used by the screening runner.
+type Previewer interface {
+	Frames(ctx context.Context, path string, w, n int) (string, []string, float64, error)
+	ReadFrames(key string) ([]string, error)
+}
+
+// EngineFactory builds a decision engine from hub settings. Tests may inject a
+// factory returning a mock engine.
+type EngineFactory func(protocol.Settings) decision.Engine
+
+// DefaultEngineFactory selects D1 or OpenAI protocol based on settings.
+func DefaultEngineFactory(cfg protocol.Settings) decision.Engine {
+	if cfg.Protocol == protocol.ProtocolOpenAIVision {
+		return decision.OpenAI{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey}
+	}
+	return decision.D1{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey}
+}
+
+type runHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	mu     sync.Mutex
+	stop   string // "paused" or "cancelled"
+}
+
+func (h *runHandle) requestStop(reason string) bool {
+	h.mu.Lock()
+	if h.stop != "" {
+		h.mu.Unlock()
+		return false
+	}
+	h.stop = reason
+	h.mu.Unlock()
+	h.cancel()
+	return true
+}
+func (h *runHandle) stopReason() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stop
+}
+
+type Runner struct {
+	Store         *store.Store
+	Broker        *Broker
+	Previewer     Previewer
+	EngineFactory EngineFactory
+
+	mu   sync.Mutex
+	runs map[string]*runHandle
+}
+
+func NewRunner(s *store.Store, b *Broker, previewers ...Previewer) *Runner {
+	r := &Runner{Store: s, Broker: b, runs: map[string]*runHandle{}}
+	if len(previewers) > 0 {
+		r.Previewer = previewers[0]
+	}
+	return r
+}
+
+func (r *Runner) publish(e protocol.SSEEvent) {
+	if r.Broker == nil {
+		return
+	}
+	if e.TS == "" {
+		e.TS = protocol.NowISO()
+	}
+	r.Broker.Publish(e)
+}
+
+func (r *Runner) Recover(ctx context.Context) error {
+	return r.Store.RecoverRunningTasks(ctx)
+}
+
+func (r *Runner) factory() EngineFactory {
+	if r.EngineFactory != nil {
+		return r.EngineFactory
+	}
+	return DefaultEngineFactory
+}
+
+// Start launches a screening task in the background. Starting an already
+// running task returns an error.
+func (r *Runner) Start(ctx context.Context, taskID string) error {
+	task, err := r.Store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task.Status == protocol.TaskStatusRunning {
+		return fmt.Errorf("task %s already running", taskID)
+	}
+	source, err := r.Store.GetSource(ctx, task.SourceID)
+	if err != nil {
+		return err
+	}
+	rs, err := r.Store.GetRuleSetBySignature(ctx, task.RuleSignature)
+	if err != nil {
+		rs, err = r.Store.GetRuleSet(ctx, task.RuleSetID)
+		if err != nil {
+			return err
+		}
+	}
+	cfg, err := r.Store.GetSettings(ctx)
+	if err != nil {
+		return err
+	}
+
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	h := &runHandle{cancel: cancel, done: make(chan struct{})}
+	r.mu.Lock()
+	if r.runs == nil {
+		r.runs = map[string]*runHandle{}
+	}
+	if _, ok := r.runs[taskID]; ok {
+		r.mu.Unlock()
+		cancel()
+		return fmt.Errorf("task %s already running", taskID)
+	}
+	r.runs[taskID] = h
+	r.mu.Unlock()
+
+	now := protocol.NowISO()
+	task.Status = protocol.TaskStatusRunning
+	if task.StartedAt == nil {
+		task.StartedAt = &now
+	}
+	task.FinishedAt = nil
+	if err := r.Store.UpdateTask(ctx, task); err != nil {
+		r.release(taskID, h)
+		cancel()
+		close(h.done)
+		return err
+	}
+	cp := *task
+	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: task.ID, SourceID: task.SourceID, Task: &cp})
+
+	go r.run(runCtx, h, task, source, rs, cfg)
+	return nil
+}
+
+func (r *Runner) release(taskID string, h *runHandle) {
+	r.mu.Lock()
+	if r.runs[taskID] == h {
+		delete(r.runs, taskID)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) Pause(ctx context.Context, taskID string) error {
+	r.mu.Lock()
+	h := r.runs[taskID]
+	r.mu.Unlock()
+	if h != nil {
+		h.requestStop(protocol.TaskStatusPaused)
+		select {
+		case <-h.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	// Not currently running (e.g. queued): persist paused directly.
+	t, err := r.Store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	t.Status = protocol.TaskStatusPaused
+	if err := r.Store.UpdateTask(ctx, t); err != nil {
+		return err
+	}
+	cp := *t
+	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: t.ID, SourceID: t.SourceID, Task: &cp})
+	return nil
+}
+
+func (r *Runner) Resume(ctx context.Context, taskID string) error {
+	r.mu.Lock()
+	_, active := r.runs[taskID]
+	r.mu.Unlock()
+	if active {
+		return fmt.Errorf("task %s already running", taskID)
+	}
+	t, err := r.Store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	t.Status = protocol.TaskStatusQueued
+	if err := r.Store.UpdateTask(ctx, t); err != nil {
+		return err
+	}
+	cp := *t
+	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: t.ID, SourceID: t.SourceID, Task: &cp})
+	return r.Start(ctx, taskID)
+}
+
+func (r *Runner) Cancel(ctx context.Context, taskID string) error {
+	r.mu.Lock()
+	h := r.runs[taskID]
+	r.mu.Unlock()
+	if h != nil {
+		h.requestStop(protocol.TaskStatusCancelled)
+		select {
+		case <-h.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	t, err := r.Store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	now := protocol.NowISO()
+	t.Status = protocol.TaskStatusCancelled
+	t.FinishedAt = &now
+	if err := r.Store.UpdateTask(ctx, t); err != nil {
+		return err
+	}
+	cp := *t
+	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: t.ID, SourceID: t.SourceID, Task: &cp})
+	return nil
+}
+
+type evalOutcome struct {
+	decision *protocol.Decision
+	latency  int
+	tokens   int
+	isError  bool
+	errMsg   string
+	canceled bool
+}
+
+func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, rs *protocol.RuleSet, cfg protocol.Settings) {
+	var stateMu sync.Mutex
+	engine := r.factory()(cfg)
+	scope := task.Scope
+	// Resuming a partially completed task must not recompute completed assets,
+	// even if the original scope requested a forced re-evaluation.
+	if task.DoneCount > 0 {
+		scope.Force = false
+	}
+	concurrency := scope.Concurrency
+	if concurrency <= 0 {
+		concurrency = cfg.Concurrency
+	}
+	if concurrency <= 0 {
+		concurrency = 3
+	}
+	if concurrency > 16 {
+		concurrency = 16
+	}
+	width := scope.MaxWidth
+	if width <= 0 {
+		width = cfg.MaxWidth
+	}
+	if width <= 0 {
+		width = 512
+	}
+	frameCount := scope.FrameCount
+	if frameCount <= 0 {
+		frameCount = cfg.FrameCount
+	}
+	if frameCount <= 0 {
+		frameCount = 4
+	}
+
+	if n, err := r.Store.CountPendingAssetsForTask(context.Background(), task.SourceID, task.RuleSignature, scope); err == nil {
+		stateMu.Lock()
+		task.TotalCount = task.DoneCount + n
+		stateMu.Unlock()
+	}
+
+	record := func(o evalOutcome, a protocol.Asset) {
+		if o.canceled {
+			return
+		}
+		stateMu.Lock()
+		task.DoneCount++
+		if o.isError {
+			task.ErrorCount++
+			if o.errMsg != "" {
+				task.LastError = o.errMsg
+			}
+		}
+		task.TotalOutputTokens += o.tokens
+		// Incremental average over all processed items.
+		totalLat := task.AvgLatencyMs*float64(task.DoneCount-1) + float64(o.latency)
+		if task.DoneCount > 0 {
+			task.AvgLatencyMs = totalLat / float64(task.DoneCount)
+		}
+		if task.TotalCount < task.DoneCount {
+			task.TotalCount = task.DoneCount
+		}
+		_ = r.Store.UpdateTaskProgress(context.Background(), task.ID, protocol.TaskStatusRunning, task.DoneCount, task.ErrorCount, task.TotalOutputTokens, task.AvgLatencyMs, task.LastError)
+		cp := *task
+		stateMu.Unlock()
+		r.publish(protocol.SSEEvent{Type: "task.progress", TaskID: task.ID, SourceID: task.SourceID, AssetID: a.ID, Task: &cp})
+		if o.decision != nil {
+			r.publish(protocol.SSEEvent{Type: "decision.updated", TaskID: task.ID, SourceID: task.SourceID, AssetID: o.decision.AssetID, Decision: o.decision})
+		}
+	}
+
+	after := int64(0)
+	var runErr error
+loop:
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		batch, err := r.Store.ListPendingAssetsForTask(ctx, task.SourceID, task.RuleSignature, scope, 100, after)
+		if err != nil {
+			if ctx.Err() == nil {
+				runErr = err
+			}
+			break
+		}
+		if len(batch) == 0 {
+			break
+		}
+		after = batch[len(batch)-1].ID
+		wc := concurrency
+		if wc > len(batch) {
+			wc = len(batch)
+		}
+		ch := make(chan protocol.Asset)
+		var wg sync.WaitGroup
+		for i := 0; i < wc; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for a := range ch {
+					if ctx.Err() != nil {
+						continue
+					}
+					o := r.evalOne(ctx, task, source, rs, engine, cfg, a, width, frameCount)
+					record(o, a)
+				}
+			}()
+		}
+	feed:
+		for _, a := range batch {
+			select {
+			case <-ctx.Done():
+				break feed
+			case ch <- a:
+			}
+		}
+		close(ch)
+		wg.Wait()
+		if ctx.Err() != nil {
+			break loop
+		}
+	}
+
+	stateMu.Lock()
+	stop := h.stopReason()
+	now := protocol.NowISO()
+	var status string
+	switch {
+	case stop == protocol.TaskStatusCancelled:
+		status = protocol.TaskStatusCancelled
+		task.FinishedAt = &now
+	case stop == protocol.TaskStatusPaused || ctx.Err() != nil:
+		status = protocol.TaskStatusPaused
+		task.FinishedAt = nil
+	case runErr != nil:
+		status = protocol.TaskStatusFailed
+		task.LastError = runErr.Error()
+		task.FinishedAt = &now
+	default:
+		if task.TotalCount < task.DoneCount {
+			task.TotalCount = task.DoneCount
+		}
+		status = protocol.TaskStatusDone
+		task.FinishedAt = &now
+	}
+	task.Status = status
+	_ = r.Store.UpdateTask(context.Background(), task)
+	cp := *task
+	stateMu.Unlock()
+
+	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: task.ID, SourceID: task.SourceID, Task: &cp})
+	r.release(task.ID, h)
+	h.cancel()
+	close(h.done)
+}
+
+func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, source *protocol.Source, rs *protocol.RuleSet, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
+	start := time.Now()
+	dbCtx := context.WithoutCancel(ctx)
+	var frames []string
+	var frameErr error
+	if source.Kind == protocol.SourceKindLocal {
+		if r.Previewer == nil {
+			frameErr = errors.New("previewer unavailable")
+		} else {
+			key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, width, frameCount)
+			if err != nil {
+				frameErr = err
+			} else if len(fs) == 0 {
+				frameErr = errors.New("no preview frames")
+			} else {
+				frames = fs
+				_ = r.Store.UpdatePreview(dbCtx, asset.ID, key, len(fs))
+				if dur > 0 {
+					_ = r.Store.UpdateAssetDuration(dbCtx, asset.ID, dur)
+				}
+			}
+		}
+	} else {
+		if r.Previewer == nil {
+			frameErr = errors.New("previewer unavailable")
+		} else if strings.TrimSpace(asset.PreviewKey) == "" {
+			frameErr = errors.New("preview key missing")
+		} else {
+			fs, err := r.Previewer.ReadFrames(asset.PreviewKey)
+			if err != nil {
+				frameErr = err
+			} else if len(fs) == 0 {
+				frameErr = errors.New("no preview frames")
+			} else {
+				frames = fs
+			}
+		}
+	}
+	if frameErr != nil {
+		if ctx.Err() != nil {
+			return evalOutcome{canceled: true}
+		}
+		lat := int(time.Since(start) / time.Millisecond)
+		d := &protocol.Decision{
+			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
+			RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+			Status: protocol.StatusError, ErrorMsg: frameErr.Error(), Scores: map[string]float64{}, LatencyMs: lat,
+		}
+		_ = r.Store.UpsertDecision(dbCtx, d)
+		return evalOutcome{decision: d, latency: lat, isError: true, errMsg: frameErr.Error()}
+	}
+
+	scores, raw, tok, lat, err := engine.Evaluate(ctx, asset, *rs, frames)
+	if err != nil {
+		if ctx.Err() != nil {
+			return evalOutcome{canceled: true}
+		}
+		if lat == 0 {
+			lat = int(time.Since(start) / time.Millisecond)
+		}
+		d := &protocol.Decision{
+			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
+			RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+			Status: protocol.StatusError, ErrorMsg: err.Error(), Scores: map[string]float64{}, RawResponse: raw, LatencyMs: lat, OutputTokens: tok,
+		}
+		_ = r.Store.UpsertDecision(dbCtx, d)
+		return evalOutcome{decision: d, latency: lat, tokens: tok, isError: true, errMsg: err.Error()}
+	}
+	status, score, reason := decision.ApplyRoutingRule(*rs, scores)
+	d := &protocol.Decision{
+		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
+		RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+		Status: status, MatchScore: &score, ReasonTag: reason, Scores: scores,
+		RawResponse: raw, LatencyMs: lat, OutputTokens: tok,
+	}
+	if e := r.Store.UpsertDecision(dbCtx, d); e != nil {
+		return evalOutcome{latency: lat, tokens: tok, isError: true, errMsg: e.Error()}
+	}
+	return evalOutcome{decision: d, latency: lat, tokens: tok}
+}

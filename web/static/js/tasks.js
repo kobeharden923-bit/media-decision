@@ -1,0 +1,229 @@
+import { api, withToken, qs, escapeHtml, formatDuration } from './api.js';
+import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast } from './state.js';
+
+let refreshTimer = null;
+let sse = null;
+
+function scheduleRefresh(delay = 650) {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    emit('refresh-assets');
+  }, delay);
+}
+
+function statusLabel(status) {
+  switch (status) {
+    case 'running': return '运行中';
+    case 'queued': return '排队中';
+    case 'paused': return '已暂停';
+    case 'done': return '已完成';
+    case 'failed': return '失败';
+    case 'cancelled': return '已取消';
+    default: return '尚未启动';
+  }
+}
+
+export function renderTaskUI() {
+  const task = state.task;
+  const fill = document.getElementById('taskProgressFill');
+  const statusText = document.getElementById('taskStatusText');
+  const btnStart = document.getElementById('startTaskBtn');
+  const btnPause = document.getElementById('pauseTaskBtn');
+  const btnResume = document.getElementById('resumeTaskBtn');
+  const btnCancel = document.getElementById('cancelTaskBtn');
+  const mTotal = document.getElementById('metricTotal');
+  const mDone = document.getElementById('metricDone');
+  const mTokens = document.getElementById('metricTokens');
+  const mLatency = document.getElementById('metricLatency');
+
+  const status = task?.status || '';
+  const total = task?.total_count || 0;
+  const done = task?.done_count || 0;
+  const errCount = task?.error_count || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (status === 'done' ? 100 : 0);
+  if (fill) {
+    fill.style.width = `${pct}%`;
+    fill.className = `progress-fill${status === 'paused' ? ' paused' : status === 'done' ? ' done' : status === 'failed' ? ' failed' : ''}`;
+  }
+  if (statusText) {
+    if (!task) {
+      statusText.textContent = '尚未启动筛选任务';
+    } else {
+      const parts = [`${statusLabel(status)}`, `${done}/${total}`];
+      if (errCount > 0) parts.push(`错误 ${errCount}`);
+      if (task.last_error) parts.push(task.last_error.slice(0, 80));
+      if (task.id) parts.push(`任务 ${task.id.slice(0, 8)}`);
+      statusText.textContent = parts.join(' · ');
+    }
+  }
+  if (btnStart) btnStart.disabled = !state.currentSourceId || !currentRuleSet()?.id || ['running', 'queued', 'paused'].includes(status);
+  if (btnPause) btnPause.disabled = status !== 'running';
+  if (btnResume) btnResume.disabled = status !== 'paused';
+  if (btnCancel) btnCancel.disabled = !['running', 'queued', 'paused'].includes(status);
+  if (mTotal) mTotal.textContent = String(total);
+  if (mDone) mDone.textContent = String(done);
+  if (mTokens) mTokens.textContent = String(task?.total_output_tokens || 0);
+  if (mLatency) mLatency.textContent = `${Math.round(task?.avg_latency_ms || 0)}ms`;
+  if (!task) {
+    if (mTotal) mTotal.textContent = '0';
+    if (mDone) mDone.textContent = '0';
+    if (mTokens) mTokens.textContent = '0';
+    if (mLatency) mLatency.textContent = '0ms';
+  }
+}
+
+export async function loadTasks() {
+  if (!state.currentSourceId) {
+    state.task = null;
+    renderTaskUI();
+    return;
+  }
+  try {
+    const list = await api(`/api/v1/tasks${qs({ source_id: state.currentSourceId })}`);
+    state.taskList = Array.isArray(list) ? list : [];
+    const active = state.taskList.find((t) => ['running', 'queued', 'paused'].includes(t.status));
+    const current = state.task && state.task.source_id === state.currentSourceId
+      ? state.taskList.find((t) => t.id === state.task.id)
+      : null;
+    state.task = current || active || state.taskList[0] || null;
+    renderTaskUI();
+  } catch (err) {
+    console.error('loadTasks failed', err);
+  }
+}
+
+async function startTask() {
+  const src = currentSource();
+  if (!src) return toast('请先选择或创建一个媒体源', 'warn');
+  const rs = currentRuleSet();
+  if (!rs || !rs.id) return toast('请先保存规则模板后再开始筛选', 'warn');
+  const cfg = state.settings || {};
+  const scope = {
+    since_days: scopeDays() || undefined,
+    folder: state.scope.folder || undefined,
+    media_type: state.scope.mediaType || undefined,
+    force: !state.scope.unprocessedOnly,
+    concurrency: cfg.concurrency || undefined,
+    frame_count: cfg.frame_count || undefined,
+    max_width: cfg.max_width || undefined,
+  };
+  try {
+    const task = await api('/api/v1/tasks', {
+      method: 'POST',
+      body: { source_id: src.id, rule_set_id: rs.id, scope },
+    });
+    state.task = task;
+    renderTaskUI();
+    toast('筛选任务已启动', 'success');
+  } catch (err) {
+    toast(`启动筛选失败: ${err.message}`, 'error');
+  }
+}
+
+async function taskAction(action) {
+  if (!state.task?.id) return;
+  const labels = { pause: '暂停', resume: '继续', cancel: '取消' };
+  try {
+    const task = await api(`/api/v1/tasks/${encodeURIComponent(state.task.id)}/${action}`, { method: 'POST' });
+    state.task = task;
+    renderTaskUI();
+    toast(`已${labels[action]}任务`, 'success');
+    if (action === 'cancel' || action === 'resume') scheduleRefresh(300);
+    if (action === 'resume') loadTasks();
+  } catch (err) {
+    toast(`${labels[action]}任务失败: ${err.message}`, 'error');
+  }
+}
+
+function onTaskEvent(evt) {
+  const task = evt?.task;
+  if (!task) return;
+  if (state.task && state.task.id === task.id) {
+    state.task = task;
+    renderTaskUI();
+  } else if (task.source_id === state.currentSourceId && ['running', 'queued', 'paused'].includes(task.status)) {
+    state.task = task;
+    renderTaskUI();
+  } else if (!state.task && task.source_id === state.currentSourceId) {
+    state.task = task;
+    renderTaskUI();
+  }
+  if (evt.type === 'task.status') {
+    if (task.status === 'done' || task.status === 'cancelled' || task.status === 'failed' || task.status === 'paused') {
+      scheduleRefresh(150);
+      emit('task-status-changed', task);
+    }
+  }
+}
+
+export function connectSSE() {
+  if (sse) {
+    try { sse.close(); } catch { /* ignore */ }
+    sse = null;
+  }
+  const url = withToken('/api/v1/events');
+  try {
+    sse = new EventSource(url);
+  } catch (err) {
+    state.sseStatus = 'error';
+    return;
+  }
+  state.sseStatus = 'connecting';
+  sse.addEventListener('connected', () => {
+    state.sseStatus = 'connected';
+    document.body.dataset.sse = 'connected';
+  });
+  sse.addEventListener('heartbeat', () => { state.sseStatus = 'connected'; });
+  sse.addEventListener('task.status', (e) => {
+    try { onTaskEvent(JSON.parse(e.data)); } catch { /* ignore */ }
+  });
+  sse.addEventListener('task.progress', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      onTaskEvent(evt);
+    } catch { /* ignore */ }
+  });
+  sse.addEventListener('decision.updated', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      if (evt.source_id && evt.source_id !== state.currentSourceId) return;
+      emit('sse-decision', evt);
+      scheduleRefresh(800);
+    } catch { /* ignore */ }
+  });
+  sse.addEventListener('source.scanned', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      if (!evt.source_id || evt.source_id === state.currentSourceId) {
+        emit('folders-changed');
+        scheduleRefresh(300);
+      }
+    } catch { /* ignore */ }
+  });
+  sse.addEventListener('ruleset.rerouted', () => {
+    scheduleRefresh(200);
+  });
+  sse.addEventListener('mobile.ack', () => {
+    scheduleRefresh(200);
+    emit('cleanup-refresh');
+  });
+  sse.onerror = () => {
+    state.sseStatus = 'reconnecting';
+    document.body.dataset.sse = 'reconnecting';
+  };
+}
+
+export function initTasks() {
+  document.getElementById('startTaskBtn')?.addEventListener('click', startTask);
+  document.getElementById('pauseTaskBtn')?.addEventListener('click', () => taskAction('pause'));
+  document.getElementById('resumeTaskBtn')?.addEventListener('click', () => taskAction('resume'));
+  document.getElementById('cancelTaskBtn')?.addEventListener('click', () => taskAction('cancel'));
+  on('render-task', renderTaskUI);
+  on('source-changed', () => {
+    state.task = null;
+    renderTaskUI();
+    loadTasks();
+  });
+  on('ruleset-changed', renderTaskUI);
+  connectSSE();
+}

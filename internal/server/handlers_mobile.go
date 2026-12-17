@@ -1,0 +1,404 @@
+package server
+
+import (
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"media-decision/internal/media"
+	"media-decision/internal/protocol"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (s *Server) handleCreateDeleteIntents(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("id")
+	if _, err := s.Store.GetSource(r.Context(), sourceID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	var req struct {
+		AssetID    int64                       `json:"asset_id"`
+		Reason     string                      `json:"reason"`
+		MatchScore *int                        `json:"match_score"`
+		Items      []protocol.DeleteIntentItem `json:"items"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	items := req.Items
+	if len(items) == 0 && req.AssetID > 0 {
+		items = append(items, protocol.DeleteIntentItem{AssetID: req.AssetID, Reason: req.Reason, MatchScore: req.MatchScore})
+	}
+	if len(items) == 0 {
+		writeError(w, http.StatusBadRequest, "asset_id or items is required", "invalid_argument")
+		return
+	}
+	created := 0
+	for _, it := range items {
+		asset, err := s.Store.GetAsset(r.Context(), it.AssetID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if asset.SourceID != sourceID {
+			writeError(w, http.StatusBadRequest, "asset does not belong to source", "invalid_argument")
+			return
+		}
+		reason := it.Reason
+		if reason == "" {
+			reason = req.Reason
+		}
+		ms := it.MatchScore
+		if ms == nil {
+			ms = req.MatchScore
+		}
+		d := &protocol.DeleteIntent{SourceID: sourceID, AssetID: asset.ID, AssetKey: asset.AssetKey, Reason: reason, MatchScore: ms, State: protocol.IntentStatePending}
+		if err := s.Store.CreateDeleteIntent(r.Context(), d); err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		created++
+	}
+	list, _ := s.Store.ListDeleteIntents(r.Context(), sourceID, protocol.IntentStatePending)
+	if list == nil {
+		list = []protocol.DeleteIntent{}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "created": created, "intents": list})
+}
+
+func (s *Server) handleListDeleteIntents(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	if sourceID == "" {
+		sourceID = r.PathValue("id")
+	}
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/mobile/") && src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	if state == "" {
+		state = protocol.IntentStatePending
+	}
+	list, err := s.Store.ListDeleteIntents(r.Context(), sourceID, state)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if list == nil {
+		list = []protocol.DeleteIntent{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("id")
+	intentID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("intent_id")), 10, 64)
+	if err != nil || intentID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid intent id", "invalid_argument")
+		return
+	}
+	var owner string
+	err = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT source_id FROM delete_intents WHERE id=?`, intentID).Scan(&owner)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "delete intent not found", "not_found")
+		return
+	}
+	if owner != sourceID {
+		writeError(w, http.StatusNotFound, "delete intent not found", "not_found")
+		return
+	}
+	if err := s.Store.DeleteIntent(r.Context(), intentID); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type mobileSyncedAsset = protocol.MobileSyncedAsset
+
+type mobileSyncResponse struct {
+	SourceID               string                                `json:"source_id"`
+	Generation             int64                                 `json:"generation"`
+	Upserted               int                                   `json:"upserted"`
+	Missing                int                                   `json:"missing"`
+	MissingMarked          int64                                 `json:"missing_marked"`
+	Total                  int                                   `json:"total"`
+	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
+	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
+	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
+}
+
+func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	var req protocol.MobileSyncRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	gen := req.SeenGeneration
+	if gen <= 0 {
+		gen = time.Now().UnixNano()
+	}
+	resp := mobileSyncResponse{
+		SourceID: sourceID, Generation: gen,
+		MissingPreviewAssetIDs: []int64{},
+		Assets:                 []protocol.MobileSyncedAsset{},
+		AssetMap:               map[string]protocol.MobileSyncedAsset{},
+	}
+	for _, in := range req.Assets {
+		assetKey := strings.TrimSpace(in.AssetKey)
+		if assetKey == "" {
+			assetKey = protocol.NormalizeRelPath(in.RelPath)
+		}
+		rel := protocol.NormalizeRelPath(in.RelPath)
+		if rel == "" {
+			rel = assetKey
+		}
+		filename := in.Filename
+		if filename == "" {
+			parts := strings.Split(rel, "/")
+			filename = parts[len(parts)-1]
+		}
+		folder := in.Folder
+		if folder == "" {
+			folder = protocol.FolderOf(rel)
+		}
+		mediaType := in.MediaType
+		if mediaType == "" {
+			mediaType = media.MediaType(filename)
+		}
+		if mediaType == "" {
+			mediaType = protocol.MediaTypeImage
+		}
+		fp := in.Fingerprint
+		if fp == "" {
+			fp = protocol.Fingerprint(in.Size, in.Mtime)
+		}
+		ai := protocol.AssetInput{
+			AssetKey: assetKey, AbsPath: in.AbsPath, RelPath: rel, Filename: filename,
+			Folder: folder, MediaType: mediaType, Size: in.Size, Mtime: in.Mtime,
+			TakenAt: in.TakenAt, Width: in.Width, Height: in.Height, Duration: in.Duration,
+			Fingerprint: fp, QuickHash: in.QuickHash, SHA1Hash: in.SHA1Hash,
+			PreviewKey: in.PreviewKey, PreviewFrameCount: in.PreviewFrameCount, SeenGeneration: gen,
+		}
+		id, err := s.Store.UpsertAsset(r.Context(), sourceID, ai)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		missingPreview := in.PreviewKey == "" || in.PreviewFrameCount <= 0
+		synced := protocol.MobileSyncedAsset{
+			ID: id, AssetKey: assetKey, Filename: filename,
+			PreviewKey: in.PreviewKey, PreviewFrameCount: in.PreviewFrameCount,
+			MissingPreview: missingPreview,
+		}
+		resp.Assets = append(resp.Assets, synced)
+		resp.AssetMap[assetKey] = synced
+		if missingPreview {
+			resp.MissingPreviewAssetIDs = append(resp.MissingPreviewAssetIDs, id)
+		}
+		resp.Upserted++
+	}
+	if req.Complete {
+		n, err := s.Store.MarkMissing(r.Context(), sourceID, gen)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		resp.MissingMarked = n
+		resp.Missing = int(n)
+	}
+	if req.DeviceInfo != nil || len(req.ExcludeDirs) > 0 {
+		if req.ExcludeDirs != nil {
+			src.ExcludeDirs = req.ExcludeDirs
+		}
+		if req.DeviceInfo != nil {
+			src.DeviceInfo = req.DeviceInfo
+		}
+		_ = s.Store.UpdateSource(r.Context(), src)
+	}
+	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleMobileFrames(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	assetID, ok := parseID(w, r.PathValue("asset_id"))
+	if !ok {
+		return
+	}
+	asset, err := s.Store.GetAsset(r.Context(), assetID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if asset.SourceID != sourceID {
+		writeError(w, http.StatusBadRequest, "asset does not belong to source", "invalid_argument")
+		return
+	}
+	if s.Previewer == nil {
+		writeError(w, http.StatusInternalServerError, "previewer unavailable", "internal_error")
+		return
+	}
+	var frames [][]byte
+	var duration float64
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error(), "invalid_multipart")
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		for _, field := range []string{"frame", "frames"} {
+			if r.MultipartForm == nil {
+				break
+			}
+			for _, fh := range r.MultipartForm.File[field] {
+				f, err := fh.Open()
+				if err != nil {
+					writeError(w, http.StatusBadRequest, err.Error(), "invalid_multipart")
+					return
+				}
+				b, err := io.ReadAll(f)
+				f.Close()
+				if err != nil {
+					writeError(w, http.StatusBadRequest, err.Error(), "invalid_multipart")
+					return
+				}
+				frames = append(frames, b)
+			}
+		}
+		if r.MultipartForm != nil {
+			if v := r.MultipartForm.Value["duration"]; len(v) > 0 {
+				duration, _ = strconv.ParseFloat(v[0], 64)
+			}
+		}
+	} else {
+		var req struct {
+			Frames   []string `json:"frames"`
+			Duration float64  `json:"duration"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+			return
+		}
+		duration = req.Duration
+		for _, raw := range req.Frames {
+			sraw := strings.TrimSpace(raw)
+			if strings.HasPrefix(sraw, "data:") {
+				if i := strings.IndexByte(sraw, ','); i >= 0 {
+					sraw = sraw[i+1:]
+				}
+			}
+			b, err := base64.StdEncoding.DecodeString(sraw)
+			if err != nil {
+				b, err = base64.RawStdEncoding.DecodeString(sraw)
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid base64 frame", "invalid_argument")
+				return
+			}
+			frames = append(frames, b)
+		}
+	}
+	if len(frames) == 0 {
+		writeError(w, http.StatusBadRequest, "no frames provided", "invalid_argument")
+		return
+	}
+	if len(frames) > 6 {
+		frames = frames[:6]
+	}
+	key := asset.PreviewKey
+	if key == "" {
+		sum := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%s", sourceID, asset.AssetKey, asset.Fingerprint)))
+		key = hex.EncodeToString(sum[:])[:24]
+	}
+	if err := s.Previewer.SaveUploadedFrames(key, frames); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), "preview_failed")
+		return
+	}
+	if err := s.Store.UpdatePreview(r.Context(), asset.ID, key, len(frames)); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if duration > 0 {
+		_ = s.Store.UpdateAssetDuration(r.Context(), asset.ID, duration)
+		asset.Duration = duration
+	}
+	asset.PreviewKey = key
+	asset.PreviewFrameCount = len(frames)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "asset_id": asset.ID, "preview_key": key,
+		"preview_frame_count": len(frames), "duration": asset.Duration,
+	})
+}
+
+func (s *Server) handleMobileAck(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	var acks []protocol.DeleteIntentAck
+	var wrapper struct {
+		Acks []protocol.DeleteIntentAck `json:"acks"`
+	}
+	if err := json.Unmarshal(raw, &wrapper); err == nil && len(wrapper.Acks) > 0 {
+		acks = wrapper.Acks
+	} else if err := json.Unmarshal(raw, &acks); err != nil || len(acks) == 0 {
+		var single protocol.DeleteIntentAck
+		if err2 := json.Unmarshal(raw, &single); err2 != nil {
+			writeError(w, http.StatusBadRequest, err2.Error(), "invalid_json")
+			return
+		}
+		acks = []protocol.DeleteIntentAck{single}
+	}
+	if err := s.Store.AckDeleteIntents(r.Context(), sourceID, acks); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	data, _ := json.Marshal(map[string]any{"source_id": sourceID, "acks": acks})
+	s.publish(protocol.SSEEvent{Type: "mobile.ack", SourceID: sourceID, Data: data})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": len(acks)})
+}

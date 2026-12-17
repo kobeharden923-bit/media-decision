@@ -1,0 +1,226 @@
+import { api, escapeHtml } from './api.js';
+import { state, emit, on, persistenceSet, currentSource, toast, confirmAction } from './state.js';
+
+async function loadFolders() {
+  const src = currentSource();
+  if (!src) {
+    state.folders = [];
+    renderFolders();
+    return;
+  }
+  try {
+    const folders = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/folders`);
+    state.folders = Array.isArray(folders) ? folders : [];
+  } catch (err) {
+    state.folders = [];
+  }
+  renderFolders();
+}
+
+function renderFolders() {
+  const sel = document.getElementById('scopeFolder');
+  if (!sel) return;
+  const cur = state.scope.folder;
+  const opts = ['<option value="">全部文件夹</option>'];
+  for (const f of state.folders) {
+    const label = f === '' ? '（根目录）' : f;
+    opts.push(`<option value="${escapeHtml(f)}"${f === cur ? ' selected' : ''}>${escapeHtml(label)}</option>`);
+  }
+  if (cur && !state.folders.includes(cur)) {
+    opts.push(`<option value="${escapeHtml(cur)}" selected>${escapeHtml(cur)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+}
+
+export function renderSources() {
+  const list = document.getElementById('sourceList');
+  if (!list) return;
+  if (!state.sources.length) {
+    list.innerHTML = '<div class="empty-state">还没有媒体源<br><small>请先新增一个本地目录或连接手机</small></div>';
+  } else {
+    list.innerHTML = state.sources.map((s) => {
+      const active = s.id === state.currentSourceId ? ' active' : '';
+      const kind = String(s.kind || 'local');
+      const badgeCls = kind === 'mobile' ? 'badge-mobile' : kind === 'nas_agent' ? 'badge-nas' : 'badge-local';
+      const kindLabel = kind === 'mobile' ? 'MOBILE' : kind === 'nas_agent' ? 'NAS' : 'LOCAL';
+      const sub = s.root_path || s.device_info?.name || s.id;
+      return `<button class="source-item${active}" data-source-id="${escapeHtml(s.id)}" type="button">
+        <span class="source-name">${escapeHtml(s.name)}<small>${escapeHtml(sub)}</small></span>
+        <span class="badge ${badgeCls}">${kindLabel}</span>
+      </button>`;
+    }).join('');
+  }
+  const src = currentSource();
+  const line = document.getElementById('sourceBadgeLine');
+  if (line) {
+    line.textContent = src ? `${src.name} · ${src.kind === 'mobile' ? '手机同步源' : src.kind === 'nas_agent' ? 'NAS 代理' : '本地目录'}` : '本地素材决策工作台';
+  }
+  const actions = document.getElementById('sourceManageActions');
+  if (actions) {
+    if (!src) {
+      actions.innerHTML = '';
+    } else if (src.kind === 'local') {
+      actions.innerHTML = `
+        <button class="btn btn-mini" data-source-action="rescan" type="button">重新扫描</button>
+        <button class="btn btn-mini danger-text" data-source-action="delete" type="button">删除源</button>`;
+    } else {
+      actions.innerHTML = `<button class="btn btn-mini danger-text" data-source-action="delete" type="button">删除源</button>`;
+    }
+  }
+  renderScopeControls();
+}
+
+function renderScopeControls() {
+  const since = document.getElementById('scopeSinceDays');
+  const custom = document.getElementById('scopeCustomDays');
+  if (since) since.value = state.scope.sinceDays;
+  if (custom) {
+    custom.classList.toggle('hidden', state.scope.sinceDays !== 'custom');
+    custom.value = state.scope.customDays;
+  }
+  const folder = document.getElementById('scopeFolder');
+  if (folder) folder.value = state.scope.folder;
+  const media = document.getElementById('scopeMediaType');
+  if (media) media.value = state.scope.mediaType;
+  const unprocessed = document.getElementById('scopeUnprocessed');
+  if (unprocessed) unprocessed.checked = state.scope.unprocessedOnly;
+  renderFolders();
+}
+
+export async function selectSource(id, notify = true) {
+  if (!id) return;
+  persistenceSet('source', id);
+  state.selected.clear();
+  state.currentAssetId = null;
+  state.currentAsset = null;
+  state.gallery.page = 1;
+  state.cleanup.pendingLoaded = false;
+  state.cleanup.queueLoaded = false;
+  state.cleanup.duplicates = null;
+  await loadFolders();
+  renderSources();
+  if (notify) emit('source-changed');
+}
+
+export async function loadSources(notify = true) {
+  const list = await api('/api/v1/sources');
+  state.sources = Array.isArray(list) ? list : [];
+  if (!state.sources.some((s) => s.id === state.currentSourceId)) {
+    state.currentSourceId = state.sources[0]?.id || '';
+    persistenceSet('source', state.currentSourceId);
+  }
+  renderSources();
+  if (state.currentSourceId) await loadFolders();
+  if (notify) emit('source-changed');
+}
+
+async function createSource() {
+  const path = document.getElementById('newSourcePath').value.trim();
+  const name = document.getElementById('newSourceName').value.trim() || path.split(/[\\/]/).filter(Boolean).pop() || '本地媒体源';
+  const excludeRaw = document.getElementById('newSourceExclude').value.trim();
+  if (!path) return toast('请填写本地目录路径', 'warn');
+  const excludeDirs = excludeRaw ? excludeRaw.split(/[,，\n]+/).map((x) => x.trim().replace(/^\/+|\/+$/g, '')).filter(Boolean) : [];
+  try {
+    const src = await api('/api/v1/sources', {
+      method: 'POST',
+      body: { name, kind: 'local', root_path: path, exclude_dirs: excludeDirs },
+    });
+    toast(`已创建媒体源「${src.name}」，正在扫描…`, 'success');
+    try {
+      const res = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/scan`, { method: 'POST' });
+      toast(`扫描完成：${res.scanned ?? 0} 个媒体文件`, 'success');
+    } catch (err) {
+      toast(`扫描失败: ${err.message}`, 'error');
+    }
+    document.getElementById('newSourcePath').value = '';
+    document.getElementById('newSourceName').value = '';
+    document.getElementById('newSourceExclude').value = '';
+    document.getElementById('addSourceBox').open = false;
+    await loadSources(false);
+    await selectSource(src.id);
+  } catch (err) {
+    toast(`创建失败: ${err.message}`, 'error');
+  }
+}
+
+async function rescanCurrent() {
+  const src = currentSource();
+  if (!src) return;
+  try {
+    toast('正在扫描目录…');
+    const res = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/scan`, { method: 'POST' });
+    toast(`扫描完成：${res.scanned ?? 0} 个媒体文件`, 'success');
+    await loadFolders();
+    emit('source-changed');
+  } catch (err) {
+    toast(`扫描失败: ${err.message}`, 'error');
+  }
+}
+
+async function deleteCurrent() {
+  const src = currentSource();
+  if (!src) return;
+  const ok = await confirmAction('删除媒体源', `确定删除「${src.name}」及其资产/决策/任务记录吗？不会删除磁盘原文件。`, '删除源');
+  if (!ok) return;
+  try {
+    await api(`/api/v1/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' });
+    toast('媒体源已删除', 'success');
+    await loadSources(true);
+  } catch (err) {
+    toast(`删除失败: ${err.message}`, 'error');
+  }
+}
+
+function bindScopeInput(id, handler, eventName = 'change') {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener(eventName, handler);
+}
+
+export function initSources() {
+  document.getElementById('refreshSourcesBtn')?.addEventListener('click', () => loadSources(true).catch((e) => toast(e.message, 'error')));
+  document.getElementById('createSourceBtn')?.addEventListener('click', createSource);
+
+  document.getElementById('sourceList')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-source-id]');
+    if (btn) selectSource(btn.dataset.sourceId).catch((err) => toast(err.message, 'error'));
+  });
+  document.getElementById('sourceManageActions')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-source-action]');
+    if (!btn) return;
+    if (btn.dataset.sourceAction === 'rescan') rescanCurrent();
+    if (btn.dataset.sourceAction === 'delete') deleteCurrent();
+  });
+
+  bindScopeInput('scopeSinceDays', (e) => {
+    state.scope.sinceDays = e.target.value;
+    renderScopeControls();
+    state.gallery.page = 1;
+    emit('scope-changed');
+  });
+  bindScopeInput('scopeCustomDays', (e) => {
+    state.scope.customDays = e.target.value;
+    state.gallery.page = 1;
+    emit('scope-changed');
+  }, 'input');
+  bindScopeInput('scopeFolder', (e) => {
+    state.scope.folder = e.target.value;
+    state.gallery.page = 1;
+    emit('scope-changed');
+  });
+  bindScopeInput('scopeMediaType', (e) => {
+    state.scope.mediaType = e.target.value;
+    state.gallery.page = 1;
+    emit('scope-changed');
+  });
+  bindScopeInput('scopeUnprocessed', (e) => {
+    state.scope.unprocessedOnly = e.target.checked;
+    emit('scope-changed');
+  });
+
+  on('render-sources', renderSources);
+  on('folders-changed', loadFolders);
+  on('scope-changed', () => {
+    renderScopeControls();
+  });
+}

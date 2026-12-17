@@ -1,0 +1,922 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"media-decision/internal/decision"
+	"media-decision/internal/jobs"
+	"media-decision/internal/media"
+	"media-decision/internal/protocol"
+	"media-decision/internal/quarantine"
+	"media-decision/internal/store"
+	"media-decision/web"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func httpResp(code int, body []byte, headers map[string]string) *http.Response {
+	h := make(http.Header)
+	for k, v := range headers {
+		h.Set(k, v)
+	}
+	if h.Get("Content-Type") == "" {
+		h.Set("Content-Type", "application/json")
+	}
+	return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(bytes.NewReader(body))}
+}
+
+func defaultRT(t *testing.T) rtFunc {
+	return func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/decisions"):
+			var req struct {
+				Questions map[string]struct {
+					Type string `json:"type"`
+				} `json:"questions"`
+			}
+			_ = json.Unmarshal(body, &req)
+			answers := map[string]any{}
+			for name, q := range req.Questions {
+				switch {
+				case name == "connection_ok":
+					answers[name] = map[string]any{"noul": 0.9}
+				case name == "matches_brief":
+					answers[name] = map[string]any{"noul": 0.85}
+				case strings.HasPrefix(name, "is_"):
+					answers[name] = map[string]any{"noul": 0.05}
+				case q.Type == "score":
+					answers[name] = map[string]any{"score": 2}
+				default:
+					answers[name] = map[string]any{"noul": 0.85}
+				}
+			}
+			resp, _ := json.Marshal(map[string]any{"answers": answers, "usage": map[string]any{"output_tokens": 7}})
+			return httpResp(200, resp, nil), nil
+		case strings.HasPrefix(r.URL.Path, "/v1/chat/completions"):
+			if strings.Contains(r.URL.Host, "generator") {
+				content := `{"checks":[{"name":"matches_brief","label":"核心匹配","type":"yesno"},{"name":"has_lamp","label":"有灯","type":"yesno"}]}`
+				resp, _ := json.Marshal(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]any{"content": content}}},
+				})
+				return httpResp(200, resp, nil), nil
+			}
+			return httpResp(200, []byte(`{"choices":[{"message":{"content":"proxied"}}]}`), nil), nil
+		default:
+			return httpResp(200, []byte(`{"ok":true}`), nil), nil
+		}
+	}
+}
+
+type testPV struct {
+	real *media.Previewer
+	mu   sync.Mutex
+	n    int
+}
+
+func (p *testPV) Frames(ctx context.Context, path string, w, n int) (string, []string, float64, error) {
+	p.mu.Lock()
+	p.n++
+	idx := p.n
+	p.mu.Unlock()
+	key := fmt.Sprintf("mock-%d-%s", idx, filepath.Base(path))
+	return key, []string{"data:image/jpeg;base64,AA=="}, 3.2, nil
+}
+func (p *testPV) ReadFrames(key string) ([]string, error) { return p.real.ReadFrames(key) }
+
+type testEnv struct {
+	t       *testing.T
+	srv     *Server
+	st      *store.Store
+	broker  *jobs.Broker
+	handler http.Handler
+	client  *http.Client
+	rt      rtFunc
+}
+
+func newEnv(t *testing.T, rt rtFunc) *testEnv {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	if _, err := st.EnsureAuthToken(ctx, "secret-token"); err != nil {
+		t.Fatal(err)
+	}
+	broker := jobs.NewBroker()
+	previewer := media.NewPreviewer(t.TempDir(), 8)
+	client := &http.Client{Transport: rt}
+	runner := jobs.NewRunner(st, broker, previewer)
+	runner.Previewer = &testPV{real: previewer}
+	runner.EngineFactory = func(cfg protocol.Settings) decision.Engine {
+		return decision.D1{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey, Client: client}
+	}
+	srv := &Server{
+		Store: st, Previewer: previewer, Quarantine: quarantine.New(), Broker: broker, Runner: runner,
+		MagpieBase: "http://magpie.test", MagpieToken: "magpie-token", StaticFS: web.StaticFS(), HTTPClient: client,
+	}
+	e := &testEnv{t: t, srv: srv, st: st, broker: broker, client: client, rt: rt}
+	e.handler = srv.Handler()
+	return e
+}
+
+func (e *testEnv) do(method, path string, body any, headers map[string]string) *httptest.ResponseRecorder {
+	return e.doRemote(method, path, body, headers, "127.0.0.1:12345")
+}
+
+func (e *testEnv) doRemote(method, path string, body any, headers map[string]string, remote string) *httptest.ResponseRecorder {
+	var rdr io.Reader
+	switch v := body.(type) {
+	case nil:
+	case string:
+		rdr = strings.NewReader(v)
+	case []byte:
+		rdr = bytes.NewReader(v)
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req := httptest.NewRequest(method, "http://example.test"+path, rdr)
+	req.RemoteAddr = remote
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if body != nil && req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+type eventCollector struct {
+	mu     sync.Mutex
+	events []protocol.SSEEvent
+}
+
+func collectEvents(ch <-chan protocol.SSEEvent) *eventCollector {
+	c := &eventCollector{}
+	go func() {
+		for e := range ch {
+			c.mu.Lock()
+			c.events = append(c.events, e)
+			c.mu.Unlock()
+		}
+	}()
+	return c
+}
+func (c *eventCollector) snapshot() []protocol.SSEEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]protocol.SSEEvent, len(c.events))
+	copy(out, c.events)
+	return out
+}
+func (c *eventCollector) wait(t *testing.T, timeout time.Duration, pred func([]protocol.SSEEvent) bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred(c.snapshot()) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for SSE events, got %d: %+v", len(c.snapshot()), c.snapshot())
+}
+
+func mustStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("status=%d want=%d body=%s", rec.Code, want, rec.Body.String())
+	}
+}
+
+func decodeJSONBody(t *testing.T, rec *httptest.ResponseRecorder, v any) {
+	t.Helper()
+	if err := json.Unmarshal(rec.Body.Bytes(), v); err != nil {
+		t.Fatalf("decode %q: %v", rec.Body.String(), err)
+	}
+}
+
+func waitTask(t *testing.T, e *testEnv, id string, want string) protocol.ScreeningTask {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rec := e.do("GET", "/api/v1/tasks/"+id, nil, nil)
+		if rec.Code == 200 {
+			var tk protocol.ScreeningTask
+			if json.Unmarshal(rec.Body.Bytes(), &tk) == nil && tk.Status == want {
+				return tk
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rec := e.do("GET", "/api/v1/tasks/"+id, nil, nil)
+	t.Fatalf("task %s did not reach %s: %s", id, want, rec.Body.String())
+	return protocol.ScreeningTask{}
+}
+
+func findAssetByFilename(t *testing.T, e *testEnv, sourceID, ruleSetID, name string) protocol.Asset {
+	t.Helper()
+	rec := e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&page_size=100", sourceID, ruleSetID), nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	for _, a := range page.Items {
+		if a.Filename == name {
+			return a
+		}
+	}
+	t.Fatalf("asset %s not found in %+v", name, page.Items)
+	return protocol.Asset{}
+}
+
+func TestLocalSourceFullFlow(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	write := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.jpg", "hello-media-stream")
+	write("sub/b.jpg", "b-image-content")
+	write("d1.jpg", "DUPLICATE-SAME")
+	write("d2.jpg", "DUPLICATE-SAME")
+	write("extra.jpg", "extra-to-trash-purge")
+
+	// Create local source.
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "local-test", "kind": "local", "root_path": root}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	if src.ID == "" || src.RootPath != root {
+		t.Fatalf("bad source: %+v", src)
+	}
+
+	// Scan.
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/scan", nil, nil)
+	mustStatus(t, rec, 200)
+	var scanRes map[string]any
+	decodeJSONBody(t, rec, &scanRes)
+	if int(scanRes["scanned"].(float64)) != 5 {
+		t.Fatalf("scan result: %+v", scanRes)
+	}
+	col.wait(t, 2*time.Second, func(ev []protocol.SSEEvent) bool {
+		for _, x := range ev {
+			if x.Type == "source.scanned" && x.SourceID == src.ID {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Folders.
+	rec = e.do("GET", "/api/v1/sources/"+src.ID+"/folders", nil, nil)
+	mustStatus(t, rec, 200)
+	var folders []string
+	decodeJSONBody(t, rec, &folders)
+	hasSub := false
+	for _, f := range folders {
+		if f == "sub" {
+			hasSub = true
+		}
+	}
+	if !hasSub {
+		t.Fatalf("folders missing sub: %v", folders)
+	}
+
+	// Rule sets + settings.
+	rec = e.do("GET", "/api/v1/rulesets", nil, nil)
+	mustStatus(t, rec, 200)
+	var rulesets []protocol.RuleSet
+	decodeJSONBody(t, rec, &rulesets)
+	var defaultRS protocol.RuleSet
+	for _, rs := range rulesets {
+		if rs.ID == "builtin-general-cleanup" {
+			defaultRS = rs
+		}
+	}
+	if defaultRS.Signature == "" {
+		t.Fatalf("default ruleset missing: %+v", rulesets)
+	}
+	rec = e.do("PUT", "/api/v1/settings", map[string]any{
+		"endpoint": "http://d1.test/v1/decisions", "model": "d1-model",
+		"generator_endpoint": "http://generator.test/v1/chat/completions", "generator_model": "gen-model",
+		"concurrency": 3, "frame_count": 2, "max_width": 256, "preview_cache_max_mb": 16,
+	}, nil)
+	mustStatus(t, rec, 200)
+	if e.srv.Previewer.MaxMB != 16 {
+		t.Fatalf("previewer MaxMB not updated: %d", e.srv.Previewer.MaxMB)
+	}
+	var settingsMap map[string]any
+	decodeJSONBody(t, rec, &settingsMap)
+	if _, ok := settingsMap["lan_urls"]; !ok {
+		t.Fatal("settings response missing lan_urls")
+	}
+
+	// Assets pagination/counts.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&page=1&page_size=2", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 5 || len(page.Items) != 2 || page.Counts.All != 5 || page.Counts.Pending != 5 {
+		t.Fatalf("unexpected page: %+v", page)
+	}
+
+	// Generate checks from brief.
+	rec = e.do("POST", "/api/v1/rulesets/generate", map[string]any{"brief": "保留清晰的旅行照片"}, nil)
+	mustStatus(t, rec, 200)
+	var gen struct {
+		Checks []protocol.Check `json:"checks"`
+	}
+	decodeJSONBody(t, rec, &gen)
+	if len(gen.Checks) < 2 || gen.Checks[0].Name != "matches_brief" {
+		t.Fatalf("generated checks: %+v", gen.Checks)
+	}
+
+	// Ruleset CRUD.
+	rec = e.do("POST", "/api/v1/rulesets", map[string]any{
+		"name": "tmp rule", "brief": "b",
+		"checks": []map[string]any{{"name": "matches_brief", "label": "核心", "type": "yesno"}},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tmpRS protocol.RuleSet
+	decodeJSONBody(t, rec, &tmpRS)
+	if tmpRS.Signature == "" {
+		t.Fatal("created ruleset missing signature")
+	}
+	rec = e.do("PUT", "/api/v1/rulesets/"+tmpRS.ID, map[string]any{"keep_threshold": 80}, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &tmpRS)
+	if tmpRS.KeepThreshold != 80 {
+		t.Fatalf("ruleset update failed: %+v", tmpRS)
+	}
+	rec = e.do("DELETE", "/api/v1/rulesets/"+tmpRS.ID, nil, nil)
+	mustStatus(t, rec, 200)
+
+	// Create & run task.
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": defaultRS.ID,
+		"scope": map[string]any{"concurrency": 2, "frame_count": 1, "max_width": 128},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task)
+	if task.ID == "" {
+		t.Fatalf("bad task: %+v", task)
+	}
+	done := waitTask(t, e, task.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 5 || done.TotalCount != 5 || done.ErrorCount != 0 || done.TotalOutputTokens != 35 {
+		t.Fatalf("task stats: %+v", done)
+	}
+	if done.StartedAt == nil || done.FinishedAt == nil {
+		t.Fatalf("task timestamps missing: %+v", done)
+	}
+
+	// Filters + invalid check name.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&status=kept&page_size=10", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 5 {
+		t.Fatalf("expected 5 kept, got %+v", page)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&check_name=matches_brief&check_min=80", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 5 {
+		t.Fatalf("check filter expected 5, got %d", page.Total)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&check_name=visual_quality&check_max=1", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 0 {
+		t.Fatalf("check_max filter expected 0, got %d", page.Total)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&check_name=bad-name", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 400)
+
+	// Manual override + protection.
+	protected := findAssetByFilename(t, e, src.ID, defaultRS.ID, "b.jpg")
+	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/override", protected.ID), map[string]any{"status": "kept", "reason": "PROTECT", "rule_set_id": defaultRS.ID}, nil)
+	mustStatus(t, rec, 200)
+	filteredAsset := findAssetByFilename(t, e, src.ID, defaultRS.ID, "d1.jpg")
+	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/override", filteredAsset.ID), map[string]any{"status": "filtered", "reason": "MANUAL", "rule_set_id": defaultRS.ID}, nil)
+	mustStatus(t, rec, 200)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", filteredAsset.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	var gotAsset protocol.Asset
+	decodeJSONBody(t, rec, &gotAsset)
+	if gotAsset.Status != protocol.StatusFiltered || !gotAsset.ManualOverride || gotAsset.Decision == nil || len(gotAsset.Decision.RawResponse) == 0 {
+		t.Fatalf("override detail wrong: %+v", gotAsset)
+	}
+
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/trash", map[string]any{"asset_id": protected.ID}, nil)
+	mustStatus(t, rec, 403)
+	if _, err := os.Stat(filepath.Join(root, "sub", "b.jpg")); err != nil {
+		t.Fatalf("protected file must not be moved: %v", err)
+	}
+
+	// Trash → list → restore → trash → purge.
+	extra := findAssetByFilename(t, e, src.ID, defaultRS.ID, "extra.jpg")
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/trash", map[string]any{"asset_id": extra.ID}, nil)
+	mustStatus(t, rec, 200)
+	var tr protocol.TrashBatchResult
+	decodeJSONBody(t, rec, &tr)
+	if !tr.OK || len(tr.Results) != 1 || !tr.Results[0].OK || tr.Results[0].TrashPath == "" {
+		t.Fatalf("trash result: %+v", tr)
+	}
+	batch1, trash1 := tr.BatchID, tr.Results[0].TrashPath
+	if _, err := os.Stat(filepath.Join(root, "extra.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("original should be moved: %v", err)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", extra.ID, defaultRS.ID), nil, nil)
+	decodeJSONBody(t, rec, &gotAsset)
+	if gotAsset.State != protocol.AssetStateTrashed {
+		t.Fatalf("asset state should be trashed: %q", gotAsset.State)
+	}
+	rec = e.do("GET", "/api/v1/sources/"+src.ID+"/trash", nil, nil)
+	mustStatus(t, rec, 200)
+	var trashList struct {
+		Entries   []protocol.TrashListItem `json:"entries"`
+		TotalSize int64                    `json:"total_size"`
+	}
+	decodeJSONBody(t, rec, &trashList)
+	if len(trashList.Entries) != 1 || trashList.TotalSize != int64(len("extra-to-trash-purge")) {
+		t.Fatalf("trash list: %+v", trashList)
+	}
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/restore", map[string]any{"batch_id": batch1, "trash_path": trash1}, nil)
+	mustStatus(t, rec, 200)
+	var restoreRes struct {
+		OK         bool   `json:"ok"`
+		RestoredTo string `json:"restored_to"`
+		Renamed    bool   `json:"renamed"`
+	}
+	decodeJSONBody(t, rec, &restoreRes)
+	if !restoreRes.OK || restoreRes.Renamed || restoreRes.RestoredTo != filepath.Join(root, "extra.jpg") {
+		t.Fatalf("restore result: %+v", restoreRes)
+	}
+	if _, err := os.Stat(filepath.Join(root, "extra.jpg")); err != nil {
+		t.Fatalf("restored file missing: %v", err)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", extra.ID, defaultRS.ID), nil, nil)
+	decodeJSONBody(t, rec, &gotAsset)
+	if gotAsset.State != protocol.AssetStateActive {
+		t.Fatalf("asset state should be active after restore: %q", gotAsset.State)
+	}
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/trash", map[string]any{"asset_id": extra.ID}, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &tr)
+	batch2, trash2 := tr.BatchID, tr.Results[0].TrashPath
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/purge", map[string]any{"batch_id": batch2, "trash_path": trash2}, nil)
+	mustStatus(t, rec, 200)
+	var purgeRes struct {
+		OK         bool  `json:"ok"`
+		FreedBytes int64 `json:"freed_bytes"`
+	}
+	decodeJSONBody(t, rec, &purgeRes)
+	if !purgeRes.OK || purgeRes.FreedBytes != int64(len("extra-to-trash-purge")) {
+		t.Fatalf("purge result: %+v", purgeRes)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", extra.ID, defaultRS.ID), nil, nil)
+	decodeJSONBody(t, rec, &gotAsset)
+	if gotAsset.State != protocol.AssetStatePurged {
+		t.Fatalf("asset state should be purged: %q", gotAsset.State)
+	}
+
+	// Reroute with threshold update preserves manual overrides.
+	rec = e.do("POST", "/api/v1/rulesets/"+defaultRS.ID+"/reroute", map[string]any{"keep_threshold": 95}, nil)
+	mustStatus(t, rec, 200)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", protected.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &gotAsset)
+	if gotAsset.Status != protocol.StatusKept || !gotAsset.ManualOverride {
+		t.Fatalf("manual kept override should survive reroute: %+v", gotAsset)
+	}
+	d2 := findAssetByFilename(t, e, src.ID, defaultRS.ID, "d2.jpg")
+	if d2.Status != protocol.StatusReview {
+		t.Fatalf("d2 should become review after reroute, got %q", d2.Status)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&status=kept&page_size=10", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 1 {
+		t.Fatalf("expected only protected kept after reroute, got %d", page.Total)
+	}
+
+	// Duplicates.
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/duplicates", nil, nil)
+	mustStatus(t, rec, 200)
+	var dupRes struct {
+		SourceID         string                    `json:"source_id"`
+		Groups           []protocol.DuplicateGroup `json:"groups"`
+		TotalGroups      int                       `json:"total_groups"`
+		DuplicateFiles   int                       `json:"duplicate_files"`
+		ReclaimableBytes int64                     `json:"reclaimable_bytes"`
+	}
+	decodeJSONBody(t, rec, &dupRes)
+	if dupRes.TotalGroups != 1 || len(dupRes.Groups) != 1 || dupRes.DuplicateFiles != 2 || dupRes.ReclaimableBytes != int64(len("DUPLICATE-SAME")) {
+		t.Fatalf("duplicates: %+v", dupRes)
+	}
+
+	// Media stream with Range.
+	aAsset := findAssetByFilename(t, e, src.ID, defaultRS.ID, "a.jpg")
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", aAsset.ID), nil, map[string]string{"Range": "bytes=0-3"})
+	mustStatus(t, rec, 206)
+	if rec.Body.String() != "hell" {
+		t.Fatalf("range body=%q", rec.Body.String())
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 0-3/") {
+		t.Fatalf("content-range=%q", rec.Header().Get("Content-Range"))
+	}
+
+	// Settings test-decision.
+	rec = e.do("POST", "/api/v1/settings/test-decision", map[string]any{
+		"protocol": "native_decision", "endpoint": "http://d1.test/v1/decisions", "model": "m",
+	}, nil)
+	mustStatus(t, rec, 200)
+	var testRes map[string]any
+	decodeJSONBody(t, rec, &testRes)
+	if testRes["ok"] != true {
+		t.Fatalf("test-decision: %+v", testRes)
+	}
+
+	col.wait(t, 2*time.Second, func(ev []protocol.SSEEvent) bool {
+		seenDecision, seenReroute := false, false
+		for _, x := range ev {
+			if x.Type == "decision.updated" {
+				seenDecision = true
+			}
+			if x.Type == "ruleset.rerouted" {
+				seenReroute = true
+			}
+		}
+		return seenDecision && seenReroute
+	})
+}
+
+func TestMobileSourceFullFlow(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "iphone-sim", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	// Sync two assets.
+	syncReq := protocol.MobileSyncRequest{
+		SeenGeneration: 100,
+		Assets: []protocol.MobileAsset{
+			{AssetKey: "IMG_0001.JPG", RelPath: "DCIM/IMG_0001.JPG", Filename: "IMG_0001.JPG", MediaType: "image", Size: 1234, Mtime: 1700000000},
+			{AssetKey: "IMG_0002.JPG", RelPath: "DCIM/IMG_0002.JPG", Filename: "IMG_0002.JPG", MediaType: "image", Size: 2345, Mtime: 1700000001},
+		},
+	}
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", syncReq, nil)
+	mustStatus(t, rec, 200)
+	var syncRes mobileSyncResponse
+	decodeJSONBody(t, rec, &syncRes)
+	if syncRes.Upserted != 2 || len(syncRes.MissingPreviewAssetIDs) != 2 || len(syncRes.AssetMap) != 2 {
+		t.Fatalf("sync response: %+v", syncRes)
+	}
+	id1 := syncRes.AssetMap["IMG_0001.JPG"].ID
+	id2 := syncRes.AssetMap["IMG_0002.JPG"].ID
+	if id1 == 0 || id2 == 0 || id1 == id2 {
+		t.Fatalf("bad asset ids: %d %d", id1, id2)
+	}
+	// Complete sync with same assets should mark zero missing.
+	syncReq.Complete = true
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", syncReq, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &syncRes)
+	if syncRes.MissingMarked != 0 || syncRes.Upserted != 2 {
+		t.Fatalf("complete sync: %+v", syncRes)
+	}
+
+	// JSON base64 frame upload for asset 1.
+	payload := "jpeg-one"
+	dataURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte(payload))
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/frames", src.ID, id1), map[string]any{
+		"frames": []string{dataURL}, "duration": 1.5,
+	}, nil)
+	mustStatus(t, rec, 200)
+	var upRes map[string]any
+	decodeJSONBody(t, rec, &upRes)
+	if int(upRes["preview_frame_count"].(float64)) != 1 || upRes["preview_key"].(string) == "" {
+		t.Fatalf("json upload response: %+v", upRes)
+	}
+
+	// Multipart frame upload for asset 2 (two files).
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for i, body := range []string{"jpeg-two-a", "jpeg-two-b"} {
+		fw, err := mw.CreateFormFile("frames", fmt.Sprintf("%d.jpg", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/frames", src.ID, id2), buf.Bytes(), map[string]string{"Content-Type": mw.FormDataContentType()})
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &upRes)
+	if int(upRes["preview_frame_count"].(float64)) != 2 {
+		t.Fatalf("multipart upload response: %+v", upRes)
+	}
+
+	// Asset fields updated.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id1), nil, nil)
+	mustStatus(t, rec, 200)
+	var a1 protocol.Asset
+	decodeJSONBody(t, rec, &a1)
+	if a1.PreviewKey == "" || a1.PreviewFrameCount != 1 || a1.Duration != 1.5 {
+		t.Fatalf("asset1 preview fields: %+v", a1)
+	}
+
+	// Thumb & frames endpoints.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/thumb", id1), nil, nil)
+	mustStatus(t, rec, 200)
+	if rec.Body.String() != payload || rec.Header().Get("Content-Type") != "image/jpeg" || !strings.Contains(rec.Header().Get("Cache-Control"), "private") {
+		t.Fatalf("thumb body=%q ct=%q cc=%q", rec.Body.String(), rec.Header().Get("Content-Type"), rec.Header().Get("Cache-Control"))
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/frames", id1), nil, nil)
+	mustStatus(t, rec, 200)
+	var framesRes struct {
+		AssetID   int64    `json:"asset_id"`
+		MediaType string   `json:"media_type"`
+		Duration  float64  `json:"duration"`
+		Frames    []string `json:"frames"`
+	}
+	decodeJSONBody(t, rec, &framesRes)
+	if framesRes.AssetID != id1 || framesRes.Duration != 1.5 || len(framesRes.Frames) != 1 || framesRes.Frames[0] != dataURL {
+		t.Fatalf("frames response: %+v", framesRes)
+	}
+
+	// Run a task for the mobile source.
+	rec = e.do("GET", "/api/v1/rulesets", nil, nil)
+	mustStatus(t, rec, 200)
+	var rulesets []protocol.RuleSet
+	decodeJSONBody(t, rec, &rulesets)
+	var defaultRS protocol.RuleSet
+	for _, rs := range rulesets {
+		if rs.ID == "builtin-general-cleanup" {
+			defaultRS = rs
+		}
+	}
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": defaultRS.ID,
+		"scope": map[string]any{"concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task)
+	done := waitTask(t, e, task.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 2 || done.ErrorCount != 0 || done.TotalCount != 2 {
+		t.Fatalf("mobile task stats: %+v", done)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&status=kept&page_size=10", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 2 {
+		t.Fatalf("expected 2 kept mobile assets, got %d", page.Total)
+	}
+
+	// Delete intent create + list + ack.
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/delete-intents", map[string]any{"asset_id": id1, "reason": "duplicate"}, nil)
+	mustStatus(t, rec, 201)
+	rec = e.do("GET", "/api/v1/mobile/"+src.ID+"/delete-intents?state=pending", nil, nil)
+	mustStatus(t, rec, 200)
+	var intents []protocol.DeleteIntent
+	decodeJSONBody(t, rec, &intents)
+	if len(intents) != 1 || intents[0].AssetID != id1 {
+		t.Fatalf("pending intents: %+v", intents)
+	}
+	intentID := intents[0].ID
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/delete-intents/ack", map[string]any{
+		"acks": []protocol.DeleteIntentAck{{IntentID: intentID, AssetKey: "IMG_0001.JPG", Status: protocol.IntentStateConfirmedDeleted}},
+	}, nil)
+	mustStatus(t, rec, 200)
+	rec = e.do("GET", "/api/v1/mobile/"+src.ID+"/delete-intents?state=pending", nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &intents)
+	if len(intents) != 0 {
+		t.Fatalf("pending intents should be empty: %+v", intents)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id1), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &a1)
+	if a1.State != protocol.AssetStateDeleted {
+		t.Fatalf("acked asset state=%q", a1.State)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&page_size=10", src.ID, defaultRS.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 1 {
+		t.Fatalf("deleted asset should not appear, total=%d", page.Total)
+	}
+	col.wait(t, 2*time.Second, func(ev []protocol.SSEEvent) bool {
+		for _, x := range ev {
+			if x.Type == "mobile.ack" && x.SourceID == src.ID {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestLANAuthAndHealth(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+
+	rec := e.doRemote("GET", "/api/v1/sources", nil, nil, "127.0.0.1:5555")
+	mustStatus(t, rec, 200)
+
+	rec = e.doRemote("GET", "/api/v1/sources", nil, nil, "192.168.1.20:5555")
+	mustStatus(t, rec, 401)
+	var errEnv map[string]any
+	decodeJSONBody(t, rec, &errEnv)
+	if _, ok := errEnv["error"]; !ok {
+		t.Fatalf("401 body: %s", rec.Body.String())
+	}
+
+	rec = e.doRemote("GET", "/api/v1/sources", nil, map[string]string{"Authorization": "Bearer secret-token"}, "192.168.1.20:5555")
+	mustStatus(t, rec, 200)
+	rec = e.doRemote("GET", "/api/v1/sources?token=secret-token", nil, nil, "192.168.1.20:5555")
+	mustStatus(t, rec, 200)
+	rec = e.doRemote("GET", "/api/v1/sources", nil, map[string]string{"Authorization": "Bearer wrong"}, "192.168.1.20:5555")
+	mustStatus(t, rec, 401)
+
+	// /health exempt and does not leak auth token.
+	rec = e.doRemote("GET", "/health", nil, nil, "192.168.1.20:5555")
+	mustStatus(t, rec, 200)
+	var health map[string]any
+	decodeJSONBody(t, rec, &health)
+	if health["ok"] != true || health["version"] != "1.0.0" || health["magpie"] != "http://magpie.test" || health["auth_required_on_lan"] != true {
+		t.Fatalf("health: %+v", health)
+	}
+	if strings.Contains(rec.Body.String(), "secret-token") || strings.Contains(rec.Body.String(), "auth_token") {
+		t.Fatalf("health leaked auth token: %s", rec.Body.String())
+	}
+
+	// OPTIONS preflight.
+	rec = e.doRemote("OPTIONS", "/api/v1/sources", nil, nil, "192.168.1.20:5555")
+	mustStatus(t, rec, 204)
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatal("missing CORS allow origin")
+	}
+	if !strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Fatal("missing CORS allow headers")
+	}
+
+	// Static resource exempt.
+	rec = e.doRemote("GET", "/", nil, nil, "192.168.1.20:5555")
+	mustStatus(t, rec, 200)
+	if !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("static content-type=%q", rec.Header().Get("Content-Type"))
+	}
+
+	// Require auth on localhost.
+	e.srv.RequireAuthOnLocalhost = true
+	rec = e.doRemote("GET", "/api/v1/sources", nil, nil, "127.0.0.1:5555")
+	mustStatus(t, rec, 401)
+	rec = e.doRemote("GET", "/api/v1/sources", nil, map[string]string{"Authorization": "Bearer secret-token"}, "127.0.0.1:5555")
+	mustStatus(t, rec, 200)
+}
+
+func TestProxyForwarding(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotAuth, gotModel, gotProvider, gotBody string
+	rt := rtFunc(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotModel = r.Header.Get("X-Magpie-Model")
+		gotProvider = r.Header.Get("X-Magpie-Provider")
+		gotBody = string(b)
+		mu.Unlock()
+		return httpResp(200, []byte(`{"proxied":true}`), map[string]string{
+			"Content-Type": "application/json", "X-Magpie-Model": "out-model", "X-Magpie-Provider": "out-provider",
+		}), nil
+	})
+	e := newEnv(t, rt)
+	rec := e.do("POST", "/proxy/v1/chat/completions", map[string]any{"messages": []any{}}, map[string]string{
+		"X-Magpie-Model": "in-model", "X-Magpie-Provider": "in-provider",
+	})
+	mustStatus(t, rec, 200)
+	if !strings.Contains(rec.Body.String(), `"proxied":true`) {
+		t.Fatalf("proxy body: %s", rec.Body.String())
+	}
+	if rec.Header().Get("X-Magpie-Model") != "out-model" || rec.Header().Get("X-Magpie-Provider") != "out-provider" {
+		t.Fatalf("proxy response headers: %v", rec.Header())
+	}
+	mu.Lock()
+	if gotPath != "/v1/chat/completions" || gotAuth != "Bearer magpie-token" || gotModel != "in-model" || gotProvider != "in-provider" || !strings.Contains(gotBody, "messages") {
+		t.Fatalf("proxy upstream request: path=%q auth=%q model=%q provider=%q body=%q", gotPath, gotAuth, gotModel, gotProvider, gotBody)
+	}
+	mu.Unlock()
+
+	// Caller-provided auth takes precedence over default token.
+	rec = e.do("POST", "/proxy/v1/chat/completions", `{"x":1}`, map[string]string{"Authorization": "Bearer caller"})
+	mustStatus(t, rec, 200)
+	mu.Lock()
+	if gotAuth != "Bearer caller" {
+		t.Fatalf("caller auth not forwarded: %q", gotAuth)
+	}
+	mu.Unlock()
+
+	rec = e.do("POST", "/proxy/not-v1", map[string]any{}, nil)
+	mustStatus(t, rec, 403)
+}
+
+func TestEventsSSE(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("GET", "http://example.test/api/v1/events", nil).WithContext(ctx)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		e.handler.ServeHTTP(rec, req)
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	e.broker.Publish(protocol.SSEEvent{Type: "source.scanned", SourceID: "s1"})
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE handler did not stop on context cancel")
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: connected") || !strings.Contains(body, "event: source.scanned") || !strings.Contains(body, `"source_id":"s1"`) {
+		t.Fatalf("SSE body: %s", body)
+	}
+}
+
+func TestStaticAssetsServed(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	for _, tc := range []struct {
+		path string
+		ct   string
+	}{
+		{"/", "text/html"},
+		{"/styles.css", "text/css"},
+		{"/js/main.js", "javascript"},
+	} {
+		rec := e.do("GET", tc.path, nil, nil)
+		mustStatus(t, rec, 200)
+		got := rec.Header().Get("Content-Type")
+		if !strings.Contains(got, tc.ct) {
+			t.Fatalf("%s content-type=%q want contains %q", tc.path, got, tc.ct)
+		}
+		if rec.Body.Len() == 0 {
+			t.Fatalf("%s returned empty body", tc.path)
+		}
+	}
+	rec := e.do("GET", "/", nil, nil)
+	body := rec.Body.String()
+	if strings.Contains(body, "http://") || strings.Contains(body, "https://") {
+		t.Fatal("index.html must not reference external http(s) resources")
+	}
+	if !strings.Contains(body, "type=\"module\"") || !strings.Contains(body, "/js/main.js") {
+		t.Fatal("index.html missing module entrypoint")
+	}
+}
