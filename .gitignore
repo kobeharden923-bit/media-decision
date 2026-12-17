@@ -1,0 +1,11 @@
+# runtime data / previews / analysis cache
+.decision_studio/
+# trash created inside scanned media roots is outside repo, ignore any accidental local copies
+.decision_studio_trash/
+
+# python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
