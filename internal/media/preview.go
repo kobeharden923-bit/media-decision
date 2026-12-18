@@ -29,7 +29,7 @@ func NewPreviewer(d string, m int) *Previewer {
 	if m <= 0 {
 		m = 2048
 	}
-	return &Previewer{Dir: d, MaxMB: m, sem: make(chan struct{}, 4), keys: map[string]*sync.Mutex{}}
+	return &Previewer{Dir: d, MaxMB: m, sem: make(chan struct{}, 16), keys: map[string]*sync.Mutex{}}
 }
 func (p *Previewer) keyLock(k string) *sync.Mutex {
 	p.mu.Lock()
@@ -53,8 +53,8 @@ func (p *Previewer) Frames(ctx context.Context, path string, w, n int) (string, 
 	if n < 1 {
 		n = 1
 	}
-	if n > 8 {
-		n = 8
+	if n > 6 {
+		n = 6
 	}
 	st, e := os.Stat(path)
 	if e != nil {
@@ -184,6 +184,22 @@ func (p *Previewer) SaveUploadedFrames(k string, j [][]byte) error {
 	for i, b := range j {
 		if e := os.WriteFile(filepath.Join(d, strconv.Itoa(i)+".jpg"), b, 0644); e != nil {
 			return e
+		}
+	}
+	// Drop stale frame files: numeric indices >= len(j), plus any legacy
+	// frame_*.jpg or other .jpg names not part of the current frame set.
+	if entries, err := os.ReadDir(d); err == nil {
+		for _, ent := range entries {
+			name := ent.Name()
+			if !strings.HasSuffix(strings.ToLower(name), ".jpg") {
+				continue
+			}
+			base := strings.TrimSuffix(name, filepath.Ext(name))
+			n, err := strconv.Atoi(base)
+			if err == nil && n >= 0 && n < len(j) {
+				continue
+			}
+			_ = os.Remove(filepath.Join(d, name))
 		}
 	}
 	b, _ := json.Marshal(map[string]any{"frame_count": len(j), "duration": 0, "created_at": protocol.NowISO()})

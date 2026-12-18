@@ -26,7 +26,7 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    for (const id of ['cleanupModal', 'settingsModal', 'confirmModal']) {
+    for (const id of ['imageLightboxModal', 'cleanupModal', 'settingsModal', 'confirmModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {
         modal.classList.add('hidden');

@@ -4,6 +4,20 @@ import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast, confi
 let loading = false;
 let pendingReload = false;
 let searchTimer = null;
+let checkFilterOpen = false;
+
+function renderCheckFilterState() {
+  const row = document.getElementById('checkFilterRow');
+  const btn = document.getElementById('toggleCheckFilterBtn');
+  const active = Boolean(state.gallery.checkName || state.gallery.checkMin !== '');
+  if (row) row.classList.toggle('hidden', !checkFilterOpen);
+  if (btn) {
+    btn.classList.toggle('active', checkFilterOpen || active);
+    btn.setAttribute('aria-expanded', String(checkFilterOpen));
+    const arrow = checkFilterOpen ? '▴' : '▾';
+    btn.textContent = active ? `检测项筛查 · 已启用 ${arrow}` : `检测项筛查 ${arrow}`;
+  }
+}
 
 function badgeForStatus(status) {
   const map = {
@@ -34,6 +48,7 @@ export function updateCheckFilterOptions() {
   sel.innerHTML = opts.join('');
   const minInput = document.getElementById('checkFilterMin');
   if (minInput) minInput.value = state.gallery.checkMin;
+  renderCheckFilterState();
 }
 
 function renderStatusTabs() {
@@ -64,8 +79,14 @@ function renderBatchButtons() {
 }
 
 function renderSelectionState() {
+  const count = state.selected.size;
   const summary = document.getElementById('selectionSummary');
-  if (summary) summary.textContent = `已选 ${state.selected.size} 项`;
+  if (summary) summary.textContent = `已选 ${count} 项`;
+  const batchRow = document.getElementById('batchRow');
+  if (batchRow) batchRow.classList.toggle('hidden', count === 0);
+  const selectPageBtn = document.getElementById('selectPageBtn');
+  if (selectPageBtn) selectPageBtn.classList.toggle('hidden', count > 0);
+  renderBatchButtons();
   document.querySelectorAll('#galleryGrid .asset-card').forEach((card) => {
     const id = Number(card.dataset.assetId);
     const checked = state.selected.has(id);
@@ -253,6 +274,7 @@ function applyCheckFilter() {
   state.gallery.checkName = name;
   state.gallery.checkMin = min;
   state.gallery.page = 1;
+  renderCheckFilterState();
   loadAssets();
 }
 
@@ -283,6 +305,10 @@ export function initGallery() {
     state.gallery.density = state.gallery.density === 'compact' ? 'normal' : 'compact';
     renderGalleryGrid();
   });
+  document.getElementById('toggleCheckFilterBtn')?.addEventListener('click', () => {
+    checkFilterOpen = !checkFilterOpen;
+    renderCheckFilterState();
+  });
   document.getElementById('applyCheckFilterBtn')?.addEventListener('click', applyCheckFilter);
   document.getElementById('clearCheckFilterBtn')?.addEventListener('click', () => {
     const nameEl = document.getElementById('checkFilterName');
@@ -292,6 +318,7 @@ export function initGallery() {
     state.gallery.checkName = '';
     state.gallery.checkMin = '';
     state.gallery.page = 1;
+    renderCheckFilterState();
     loadAssets();
   });
   document.getElementById('checkFilterName')?.addEventListener('change', () => {
@@ -309,10 +336,12 @@ export function initGallery() {
     state.selected.clear();
     loadAssets();
   });
-  document.getElementById('selectPageBtn')?.addEventListener('click', () => {
+  const selectCurrentPage = () => {
     for (const item of state.gallery.items) state.selected.add(item.id);
     renderSelectionState();
-  });
+  };
+  document.getElementById('selectPageBtn')?.addEventListener('click', selectCurrentPage);
+  document.getElementById('batchSelectPageBtn')?.addEventListener('click', selectCurrentPage);
   document.getElementById('clearSelectionBtn')?.addEventListener('click', () => {
     state.selected.clear();
     renderSelectionState();
@@ -355,4 +384,7 @@ export function initGallery() {
   });
   on('selection-changed', renderSelectionState);
   on('asset-focus-changed', renderSelectionState);
+  on('render-sources', renderBatchButtons);
+  renderCheckFilterState();
+  renderBatchButtons();
 }

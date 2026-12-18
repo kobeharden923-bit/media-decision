@@ -46,6 +46,9 @@ func extractMessageContent(raw json.RawMessage) string {
 }
 
 func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
+	if len(frames) > 6 {
+		frames = frames[:6]
+	}
 	content := []any{map[string]any{"type": "text", "text": "视觉筛选任务 Brief：\"" + rs.Brief + "\"。仅返回严格 JSON 对象。"}}
 	for _, f := range frames {
 		content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": f}})
@@ -64,7 +67,7 @@ func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.Rule
 	}
 	cl := o.Client
 	if cl == nil {
-		cl = http.DefaultClient
+		cl = SharedHTTPClient()
 	}
 	start := time.Now()
 	var raw []byte
@@ -108,10 +111,6 @@ func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.Rule
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
-		Usage struct {
-			Completion int `json:"completion_tokens"`
-			Output     int `json:"output_tokens"`
-		} `json:"usage"`
 	}
 	if e = json.Unmarshal(raw, &v); e != nil {
 		return nil, raw, 0, lat, e
@@ -132,12 +131,6 @@ func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.Rule
 			}
 		}
 	}
-	tok := v.Usage.Output
-	if tok == 0 {
-		tok = v.Usage.Completion
-	}
-	if tok == 0 {
-		tok = len(text) / 4
-	}
-	return scores, raw, tok, lat, nil
+	// Output token counts are intentionally not parsed or reported.
+	return scores, raw, 0, lat, nil
 }

@@ -33,6 +33,7 @@ type Library struct {
 
 var _ bridge.PhotoLibrary = (*Library)(nil)
 var _ bridge.AlbumLister = (*Library)(nil)
+var _ bridge.MediaExporter = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -122,6 +123,21 @@ type TrashOutcomeDTO struct {
 // TrashResponse is the native reply for trashAssets.
 type TrashResponse struct {
 	Outcomes []TrashOutcomeDTO `json:"outcomes"`
+}
+
+// ExportMediaArgs are the JSON arguments for exportMedia.
+type ExportMediaArgs struct {
+	LocalID   string `json:"localId"`
+	MediaType string `json:"mediaType,omitempty"`
+	MaxBytes  int64  `json:"maxBytes,omitempty"`
+}
+
+// ExportMediaResponse is the native reply for exportMedia.
+type ExportMediaResponse struct {
+	Path     string `json:"path"`
+	MimeType string `json:"mimeType"`
+	Size     int64  `json:"size"`
+	Filename string `json:"filename"`
 }
 
 // RequestPermission asks the native plugin for photo library permission.
@@ -275,4 +291,24 @@ func (l *Library) TrashAssets(ctx context.Context, localIDs []string) ([]bridge.
 		out = append(out, bridge.TrashOutcome{LocalID: it.LocalID, Status: status, Error: errMsg})
 	}
 	return out, nil
+}
+
+// ExportMedia asks the native layer to export one original media file to a
+// temporary path for streaming upload to the Hub.
+func (l *Library) ExportMedia(ctx context.Context, req bridge.ExportMediaRequest) (bridge.ExportedMedia, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.ExportedMedia{}, err
+	}
+	var resp ExportMediaResponse
+	args := ExportMediaArgs{LocalID: req.LocalID, MediaType: req.MediaType, MaxBytes: req.MaxBytes}
+	if err := caller.Call(ctx, "exportMedia", args, &resp); err != nil {
+		return bridge.ExportedMedia{}, err
+	}
+	if strings.TrimSpace(resp.Path) == "" {
+		return bridge.ExportedMedia{}, errors.New("photolib: exportMedia returned empty path")
+	}
+	return bridge.ExportedMedia{
+		Path: resp.Path, MimeType: resp.MimeType, Size: resp.Size, Filename: resp.Filename,
+	}, nil
 }

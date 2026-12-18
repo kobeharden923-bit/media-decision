@@ -33,7 +33,6 @@ export function renderTaskUI() {
   const btnCancel = document.getElementById('cancelTaskBtn');
   const mTotal = document.getElementById('metricTotal');
   const mDone = document.getElementById('metricDone');
-  const mTokens = document.getElementById('metricTokens');
   const mLatency = document.getElementById('metricLatency');
 
   const status = task?.status || '';
@@ -51,6 +50,9 @@ export function renderTaskUI() {
     } else {
       const parts = [`${statusLabel(status)}`, `${done}/${total}`];
       if (errCount > 0) parts.push(`错误 ${errCount}`);
+      const effConc = task.scope?.concurrency;
+      const effFrames = task.scope?.frame_count;
+      if (effConc || effFrames) parts.push(`并发 ${effConc ?? '—'} · 抽帧 ${effFrames ?? '—'}`);
       if (task.last_error) parts.push(task.last_error.slice(0, 80));
       if (task.id) parts.push(`任务 ${task.id.slice(0, 8)}`);
       statusText.textContent = parts.join(' · ');
@@ -62,12 +64,10 @@ export function renderTaskUI() {
   if (btnCancel) btnCancel.disabled = !['running', 'queued', 'paused'].includes(status);
   if (mTotal) mTotal.textContent = String(total);
   if (mDone) mDone.textContent = String(done);
-  if (mTokens) mTokens.textContent = String(task?.total_output_tokens || 0);
   if (mLatency) mLatency.textContent = `${Math.round(task?.avg_latency_ms || 0)}ms`;
   if (!task) {
     if (mTotal) mTotal.textContent = '0';
     if (mDone) mDone.textContent = '0';
-    if (mTokens) mTokens.textContent = '0';
     if (mLatency) mLatency.textContent = '0ms';
   }
 }
@@ -250,6 +250,18 @@ export function connectSSE() {
   sse.addEventListener('mobile.ack', () => {
     scheduleRefresh(200);
     emit('cleanup-refresh');
+  });
+  sse.addEventListener('media.ready', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      emit('asset-media-ready', evt);
+    } catch { /* ignore malformed event */ }
+  });
+  sse.addEventListener('media.failed', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      emit('asset-media-failed', evt);
+    } catch { /* ignore malformed event */ }
   });
   sse.onerror = () => {
     state.sseStatus = 'reconnecting';

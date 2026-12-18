@@ -67,13 +67,13 @@ async function exportAssets(format) {
         items,
       }, null, 2), 'application/json;charset=utf-8');
     } else {
-      const headers = ['id', 'source_id', 'asset_key', 'filename', 'rel_path', 'folder', 'media_type', 'size', 'duration', 'taken_at', 'state', 'status', 'match_score', 'reason_tag', 'manual_override', 'latency_ms', 'output_tokens', 'error_msg', 'scores_json'];
+      const headers = ['id', 'source_id', 'asset_key', 'filename', 'rel_path', 'folder', 'media_type', 'size', 'duration', 'taken_at', 'state', 'status', 'match_score', 'reason_tag', 'manual_override', 'latency_ms', 'error_msg', 'scores_json'];
       const rows = [headers.join(',')];
       for (const a of items) {
         rows.push([
           a.id, a.source_id, a.asset_key, a.filename, a.rel_path, a.folder, a.media_type,
           a.size, a.duration, a.taken_at, a.state, a.status, a.match_score,
-          a.reason_tag, a.manual_override, a.latency_ms, a.output_tokens, a.error_msg,
+          a.reason_tag, a.manual_override, a.latency_ms, a.error_msg,
           JSON.stringify(a.scores || {}),
         ].map(csvEscape).join(','));
       }

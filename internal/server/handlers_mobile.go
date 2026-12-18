@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"media-decision/internal/media"
@@ -141,6 +142,8 @@ type mobileSyncResponse struct {
 	MissingMarked          int64                                 `json:"missing_marked"`
 	Total                  int                                   `json:"total"`
 	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
+	TargetFrameCount       int                                   `json:"target_frame_count,omitempty"`
+	TargetMaxWidth         int                                   `json:"target_max_width,omitempty"`
 	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
 	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
 }
@@ -258,6 +261,10 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		_ = s.Store.UpdateSource(r.Context(), src)
 	}
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
+	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
+		resp.TargetFrameCount = cfg.FrameCount
+		resp.TargetMaxWidth = cfg.MaxWidth
+	}
 	writeJSON(w, http.StatusOK, resp)
 	s.recordMobileSyncActivity(sourceID, resp.Upserted, 0, resp.MissingMarked, len(resp.MissingPreviewAssetIDs) > 0)
 }
@@ -538,4 +545,93 @@ func (s *Server) handleMobileAck(w http.ResponseWriter, r *http.Request) {
 	changedData, _ := json.Marshal(map[string]any{"source_id": sourceID, "pending_count": len(list)})
 	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: changedData})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": len(acks)})
+}
+
+func (s *Server) handleMobileMediaUpload(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	assetID, ok := parseID(w, r.PathValue("asset_id"))
+	if !ok {
+		return
+	}
+	asset, err := s.Store.GetAsset(r.Context(), assetID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if asset.SourceID != sourceID {
+		writeError(w, http.StatusBadRequest, "asset does not belong to source", "invalid_argument")
+		return
+	}
+	cache := s.mediaCache()
+	if cache == nil {
+		writeError(w, http.StatusInternalServerError, "media cache unavailable", "internal_error")
+		return
+	}
+	key := media.MediaCacheKey(asset.SourceID, asset.AssetKey, asset.Fingerprint)
+	ext := media.SafeMediaExt(asset.Filename, r.Header.Get("Content-Type"), asset.MediaType)
+	size, err := cache.Put(key, ext, r.Body, cache.MaxFileBytes)
+	if err != nil {
+		if errors.Is(err, media.ErrMediaTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "media too large", "request_entity_too_large")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error(), "media_cache_failed")
+		return
+	}
+	requestID := r.URL.Query().Get("request_id")
+	mediaURL := fmt.Sprintf("/api/v1/assets/%d/media", asset.ID)
+	data, _ := json.Marshal(map[string]any{
+		"source_id": sourceID, "asset_id": asset.ID, "request_id": requestID,
+		"size": size, "media_url": mediaURL,
+	})
+	s.publish(protocol.SSEEvent{Type: "media.ready", SourceID: sourceID, AssetID: asset.ID, Data: data})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size": size, "media_url": mediaURL})
+}
+
+func (s *Server) handleMobileMediaError(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	assetID, ok := parseID(w, r.PathValue("asset_id"))
+	if !ok {
+		return
+	}
+	asset, err := s.Store.GetAsset(r.Context(), assetID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if asset.SourceID != sourceID {
+		writeError(w, http.StatusBadRequest, "asset does not belong to source", "invalid_argument")
+		return
+	}
+	var req struct {
+		RequestID string `json:"request_id"`
+		Error     string `json:"error"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	data, _ := json.Marshal(map[string]any{
+		"source_id": sourceID, "asset_id": asset.ID, "request_id": req.RequestID, "error": req.Error,
+	})
+	s.publish(protocol.SSEEvent{Type: "media.failed", SourceID: sourceID, AssetID: asset.ID, Data: data})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

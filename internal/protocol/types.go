@@ -154,6 +154,7 @@ type Asset struct {
 	SHA1Hash          string  `json:"sha1_hash,omitempty"`
 	PreviewKey        string  `json:"preview_key,omitempty"`
 	PreviewFrameCount int     `json:"preview_frame_count"`
+	MediaCached       bool    `json:"media_cached,omitempty"`
 	State             string  `json:"state"`
 	SeenGeneration    int64   `json:"seen_generation"`
 	CreatedAt         string  `json:"created_at"`
@@ -500,6 +501,8 @@ type MobileSyncResponse struct {
 	Missing                int                 `json:"missing"`
 	Total                  int                 `json:"total"`
 	MissingPreviewAssetIDs []int64             `json:"missing_preview_asset_ids"`
+	TargetFrameCount       int                 `json:"target_frame_count,omitempty"`
+	TargetMaxWidth         int                 `json:"target_max_width,omitempty"`
 	Assets                 []MobileSyncedAsset `json:"assets,omitempty"`
 }
 

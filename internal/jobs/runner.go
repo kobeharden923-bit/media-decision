@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
@@ -25,9 +26,9 @@ type EngineFactory func(protocol.Settings) decision.Engine
 // DefaultEngineFactory selects D1 or OpenAI protocol based on settings.
 func DefaultEngineFactory(cfg protocol.Settings) decision.Engine {
 	if cfg.Protocol == protocol.ProtocolOpenAIVision {
-		return decision.OpenAI{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey}
+		return decision.OpenAI{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey, Client: decision.SharedHTTPClient()}
 	}
-	return decision.D1{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey}
+	return decision.D1{Endpoint: cfg.Endpoint, Model: cfg.Model, APIKey: cfg.APIKey, Client: decision.SharedHTTPClient()}
 }
 
 type runHandle struct {
@@ -277,6 +278,12 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 	if frameCount <= 0 {
 		frameCount = 4
 	}
+	if frameCount < 1 {
+		frameCount = 1
+	}
+	if frameCount > 6 {
+		frameCount = 6
+	}
 
 	if n, err := r.Store.CountPendingAssetsForTask(context.Background(), task.SourceID, task.RuleSignature, scope); err == nil {
 		stateMu.Lock()
@@ -296,7 +303,7 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 				task.LastError = o.errMsg
 			}
 		}
-		task.TotalOutputTokens += o.tokens
+		task.TotalOutputTokens = 0
 		// Incremental average over all processed items.
 		totalLat := task.AvgLatencyMs*float64(task.DoneCount-1) + float64(o.latency)
 		if task.DoneCount > 0 {
@@ -399,6 +406,27 @@ loop:
 	close(h.done)
 }
 
+func downsampleFrames(frames []string, n int) []string {
+	if n <= 0 || len(frames) <= n {
+		return frames
+	}
+	if n == 1 {
+		return []string{frames[len(frames)/2]}
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		idx := int(math.Round(float64(i) * float64(len(frames)-1) / float64(n-1)))
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(frames) {
+			idx = len(frames) - 1
+		}
+		out = append(out, frames[idx])
+	}
+	return out
+}
+
 func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, source *protocol.Source, rs *protocol.RuleSet, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
 	start := time.Now()
 	dbCtx := context.WithoutCancel(ctx)
@@ -434,6 +462,9 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 				frameErr = errors.New("no preview frames")
 			} else {
 				frames = fs
+				if len(frames) > frameCount {
+					frames = downsampleFrames(frames, frameCount)
+				}
 			}
 		}
 	}
@@ -451,7 +482,7 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 		return evalOutcome{decision: d, latency: lat, isError: true, errMsg: frameErr.Error()}
 	}
 
-	scores, raw, tok, lat, err := engine.Evaluate(ctx, asset, *rs, frames)
+	scores, raw, _, lat, err := engine.Evaluate(ctx, asset, *rs, frames)
 	if err != nil {
 		if ctx.Err() != nil {
 			return evalOutcome{canceled: true}
@@ -462,20 +493,20 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 		d := &protocol.Decision{
 			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
 			RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
-			Status: protocol.StatusError, ErrorMsg: err.Error(), Scores: map[string]float64{}, RawResponse: raw, LatencyMs: lat, OutputTokens: tok,
+			Status: protocol.StatusError, ErrorMsg: err.Error(), Scores: map[string]float64{}, RawResponse: raw, LatencyMs: lat, OutputTokens: 0,
 		}
 		_ = r.Store.UpsertDecision(dbCtx, d)
-		return evalOutcome{decision: d, latency: lat, tokens: tok, isError: true, errMsg: err.Error()}
+		return evalOutcome{decision: d, latency: lat, tokens: 0, isError: true, errMsg: err.Error()}
 	}
 	status, score, reason := decision.ApplyRoutingRule(*rs, scores)
 	d := &protocol.Decision{
 		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
 		RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
 		Status: status, MatchScore: &score, ReasonTag: reason, Scores: scores,
-		RawResponse: raw, LatencyMs: lat, OutputTokens: tok,
+		RawResponse: raw, LatencyMs: lat, OutputTokens: 0,
 	}
 	if e := r.Store.UpsertDecision(dbCtx, d); e != nil {
-		return evalOutcome{latency: lat, tokens: tok, isError: true, errMsg: e.Error()}
+		return evalOutcome{latency: lat, tokens: 0, isError: true, errMsg: e.Error()}
 	}
-	return evalOutcome{decision: d, latency: lat, tokens: tok}
+	return evalOutcome{decision: d, latency: lat, tokens: 0}
 }

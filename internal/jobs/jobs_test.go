@@ -231,7 +231,7 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 		t.Fatal("expected duplicate start error")
 	}
 	done := waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
-	if done.DoneCount != 4 || done.TotalCount != 4 || done.ErrorCount != 0 || done.TotalOutputTokens != 44 {
+	if done.DoneCount != 4 || done.TotalCount != 4 || done.ErrorCount != 0 || done.TotalOutputTokens != 0 {
 		t.Fatalf("unexpected task stats: %+v", done)
 	}
 	if done.StartedAt == nil || done.FinishedAt == nil || done.AvgLatencyMs < 0 {
@@ -248,7 +248,7 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if d.Status != protocol.StatusKept || d.MatchScore == nil || *d.MatchScore != 85 || d.OutputTokens != 11 {
+		if d.Status != protocol.StatusKept || d.MatchScore == nil || *d.MatchScore != 85 || d.OutputTokens != 0 {
 			t.Fatalf("decision wrong: %+v", d)
 		}
 		a, e := st.GetAsset(ctx, id)
@@ -518,5 +518,114 @@ func TestRunnerRecoverRunningAndQueued(t *testing.T) {
 	tk, e := st.GetTask(ctx, doneID)
 	if e != nil || tk.Status != protocol.TaskStatusDone {
 		t.Fatalf("done task changed: %+v %v", tk, e)
+	}
+}
+
+type multiFramePreviewer struct {
+	mu     sync.Mutex
+	frames []string
+	reads  int
+}
+
+func (p *multiFramePreviewer) Frames(ctx context.Context, path string, w, n int) (string, []string, float64, error) {
+	return "local-key", append([]string(nil), p.frames...), 1, nil
+}
+func (p *multiFramePreviewer) ReadFrames(key string) ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reads++
+	return append([]string(nil), p.frames...), nil
+}
+
+type frameCaptureEngine struct {
+	mu         sync.Mutex
+	active     int
+	maxActive  int
+	framesByID map[int64][]string
+	delay      time.Duration
+}
+
+func (m *frameCaptureEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
+	m.mu.Lock()
+	m.active++
+	if m.active > m.maxActive {
+		m.maxActive = m.active
+	}
+	m.mu.Unlock()
+	if m.delay > 0 {
+		select {
+		case <-time.After(m.delay):
+		case <-ctx.Done():
+			m.mu.Lock()
+			m.active--
+			m.mu.Unlock()
+			return nil, nil, 0, 0, ctx.Err()
+		}
+	}
+	m.mu.Lock()
+	m.active--
+	if m.framesByID == nil {
+		m.framesByID = map[int64][]string{}
+	}
+	m.framesByID[a.ID] = append([]string(nil), frames...)
+	m.mu.Unlock()
+	raw := json.RawMessage(`{"ok":true}`)
+	return map[string]float64{"matches_brief": 85, "visual_quality": 75}, raw, 0, 2, nil
+}
+
+func TestRunnerMobileDownsamplesFramesWithConcurrency(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	if e := st.CreateSource(ctx, &protocol.Source{ID: "mob-ds", Name: "mob-ds", Kind: protocol.SourceKindMobile}); e != nil {
+		t.Fatal(e)
+	}
+	ids := []int64{}
+	for i := 1; i <= 4; i++ {
+		name := fmt.Sprintf("v%d.mp4", i)
+		id, e := st.UpsertAsset(ctx, "mob-ds", protocol.AssetInput{
+			AssetKey: name, RelPath: "DCIM/" + name, Filename: name,
+			MediaType: protocol.MediaTypeVideo, Size: int64(1000 + i), Fingerprint: fmt.Sprintf("vfp%d", i),
+			PreviewKey: "k1", PreviewFrameCount: 5,
+		})
+		if e != nil {
+			t.Fatal(e)
+		}
+		ids = append(ids, id)
+	}
+	tk, _ := createTask(t, ctx, st, "mob-ds", protocol.TaskStatusQueued, protocol.TaskScope{Concurrency: 3, FrameCount: 2})
+	rawFrames := []string{"f0", "f1", "f2", "f3", "f4"}
+	pv := &multiFramePreviewer{frames: rawFrames}
+	eng := &frameCaptureEngine{delay: 25 * time.Millisecond}
+	broker := NewBroker()
+	r := NewRunner(st, broker, pv)
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng }
+	if err := r.Start(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 4 || done.ErrorCount != 0 || done.TotalOutputTokens != 0 {
+		t.Fatalf("task stats: %+v", done)
+	}
+	eng.mu.Lock()
+	maxActive := eng.maxActive
+	framesByID := map[int64][]string{}
+	for k, v := range eng.framesByID {
+		framesByID[k] = append([]string(nil), v...)
+	}
+	eng.mu.Unlock()
+	if maxActive < 2 {
+		t.Fatalf("expected concurrent mobile evaluation, maxActive=%d", maxActive)
+	}
+	for _, id := range ids {
+		got := framesByID[id]
+		if len(got) != 2 || got[0] != "f0" || got[1] != "f4" {
+			t.Fatalf("asset %d frames=%v want uniform downsample [f0 f4]", id, got)
+		}
+	}
+	pv.mu.Lock()
+	reads := pv.reads
+	pv.mu.Unlock()
+	if reads != 4 {
+		t.Fatalf("ReadFrames calls=%d want 4", reads)
 	}
 }

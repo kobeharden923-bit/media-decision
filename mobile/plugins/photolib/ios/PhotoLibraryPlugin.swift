@@ -32,6 +32,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             scanAssets(args, reply)
         case "getFrames":
             getFrames(args, reply)
+        case "exportMedia":
+            exportMedia(args, reply)
         case "trashAssets":
             trashAssets(args, reply)
         default:
@@ -350,6 +352,167 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             }
         }
         reply(.success(["frames": frames, "duration": duration]))
+    }
+
+    // MARK: - Export original media (stream to temp file, never base64)
+
+    private func exportMimeType(filename: String, mediaType: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "mkv": return "video/x-matroska"
+        case "avi": return "video/x-msvideo"
+        case "3gp": return "video/3gpp"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        default: return mediaType == "video" ? "video/mp4" : "image/jpeg"
+        }
+    }
+
+    private func exportExtension(filename: String, isVideo: Bool) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let allowed = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "jpg", "jpeg", "png", "webp", "heic"]
+        if allowed.contains(ext) { return ext }
+        return isVideo ? "mp4" : "jpg"
+    }
+
+    private func exportMedia(_ args: [String: Any], _ reply: @escaping PluginReply) {
+        let localID = args["localId"] as? String ?? ""
+        let requestedType = args["mediaType"] as? String ?? ""
+        let maxBytes = int64Value(args, "maxBytes", Int64(256) * 1024 * 1024)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+            guard let asset = fetch.firstObject else {
+                reply(.failure(PluginFailure("ExportFailed", "asset not found: \(localID)")))
+                return
+            }
+            let isVideo = asset.mediaType == .video || requestedType == "video"
+            let resources = PHAssetResource.assetResources(for: asset)
+            let preferred: [PHAssetResourceType] = isVideo ? [.video, .fullSizeVideo] : [.photo, .fullSizePhoto]
+            guard let resource = preferred.compactMap({ type in resources.first(where: { $0.type == type }) }).first ?? resources.first else {
+                reply(.failure(PluginFailure("ExportFailed", "no asset resource available")))
+                return
+            }
+            let rawFilename = resource.originalFilename
+            let filename = rawFilename.isEmpty ? (isVideo ? "export.mp4" : "export.jpg") : rawFilename
+            let mediaType = requestedType.isEmpty ? (isVideo ? "video" : "image") : requestedType
+            let mimeType = self.exportMimeType(filename: filename, mediaType: mediaType)
+            let ext = self.exportExtension(filename: filename, isVideo: isVideo)
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("md-export-\(UUID().uuidString).\(ext)")
+            guard FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil) else {
+                reply(.failure(PluginFailure("ExportFailed", "cannot create temporary export file")))
+                return
+            }
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forWritingTo: fileURL)
+            } catch {
+                try? FileManager.default.removeItem(at: fileURL)
+                reply(.failure(PluginFailure("ExportFailed", "cannot open temporary export file: \(error.localizedDescription)")))
+                return
+            }
+
+            let lock = NSLock()
+            var replied = false
+            var handleClosed = false
+            var totalBytes: Int64 = 0
+            var requestID: PHAssetResourceDataRequestID?
+            var cancelPending = false
+            let manager = PHAssetResourceManager.default()
+
+            let closeHandleLocked: () -> Void = {
+                if !handleClosed {
+                    handleClosed = true
+                    try? handle.close()
+                }
+            }
+            let cleanup: () -> Void = {
+                lock.lock()
+                closeHandleLocked()
+                lock.unlock()
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            let failOnce: (String) -> Void = { message in
+                lock.lock()
+                if replied {
+                    lock.unlock()
+                    return
+                }
+                replied = true
+                if requestID == nil {
+                    cancelPending = true
+                }
+                let rid = requestID
+                lock.unlock()
+                if let rid = rid {
+                    manager.cancelDataRequest(rid)
+                }
+                cleanup()
+                reply(.failure(PluginFailure("ExportFailed", message)))
+            }
+
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = false
+            let rid = manager.requestData(
+                for: resource,
+                options: options,
+                dataReceivedHandler: { data in
+                    lock.lock()
+                    if replied || handleClosed {
+                        lock.unlock()
+                        return
+                    }
+                    totalBytes += Int64(data.count)
+                    if maxBytes > 0 && totalBytes > maxBytes {
+                        cancelPending = true
+                        lock.unlock()
+                        failOnce("原文件超过大小上限 \(maxBytes) 字节")
+                        return
+                    }
+                    do {
+                        try handle.write(contentsOf: data)
+                        lock.unlock()
+                    } catch {
+                        lock.unlock()
+                        failOnce("写入临时文件失败: \(error.localizedDescription)")
+                    }
+                },
+                completionHandler: { error in
+                    lock.lock()
+                    if replied {
+                        lock.unlock()
+                        return
+                    }
+                    replied = true
+                    let savedTotal = totalBytes
+                    closeHandleLocked()
+                    lock.unlock()
+                    if let error = error {
+                        try? FileManager.default.removeItem(at: fileURL)
+                        reply(.failure(PluginFailure("ExportFailed", error.localizedDescription)))
+                        return
+                    }
+                    reply(.success([
+                        "path": fileURL.path,
+                        "mimeType": mimeType,
+                        "size": savedTotal,
+                        "filename": filename,
+                    ]))
+                }
+            )
+            lock.lock()
+            requestID = rid
+            let shouldCancel = cancelPending
+            lock.unlock()
+            if shouldCancel {
+                manager.cancelDataRequest(rid)
+            }
+        }
     }
 
     // MARK: - Move to system Trash (Recently Deleted, recoverable for 30 days)

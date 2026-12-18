@@ -32,7 +32,6 @@
         <div class="metric-pills">
           <span class="pill"><b id="metricTotal">0</b><small>素材总数</small></span>
           <span class="pill"><b id="metricDone">0</b><small>已完成</small></span>
-          <span class="pill"><b id="metricTokens">0</b><small>Output Tokens</small></span>
           <span class="pill"><b id="metricLatency">0ms</b><small>均值耗时</small></span>
         </div>
       </div>
@@ -170,15 +169,18 @@
 
       <section id="centerPanel" class="panel center-panel">
         <div class="gallery-toolbar">
-          <div id="statusTabs" class="status-tabs">
-            <button data-status="all" type="button">全部</button>
-            <button data-status="kept" type="button">已保留</button>
-            <button data-status="review" type="button">待复核</button>
-            <button data-status="filtered" type="button">已过滤</button>
-            <button data-status="pending" type="button">待处理</button>
-            <button data-status="error" type="button">错误</button>
+          <div class="toolbar-head">
+            <div id="statusTabs" class="status-tabs">
+              <button data-status="all" type="button">全部</button>
+              <button data-status="kept" type="button">已保留</button>
+              <button data-status="review" type="button">待复核</button>
+              <button data-status="filtered" type="button">已过滤</button>
+              <button data-status="pending" type="button">待处理</button>
+              <button data-status="error" type="button">错误</button>
+            </div>
+            <button id="densityBtn" class="btn btn-mini density-btn" type="button" title="切换网格密度">密度：标准</button>
           </div>
-          <div class="toolbar-row">
+          <div class="toolbar-row toolbar-main-row">
             <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / 原因标签…" autocomplete="off">
             <select id="gallerySort" title="排序">
               <option value="score_desc">匹配分从高到低</option>
@@ -189,23 +191,24 @@
               <option value="name_asc">文件名 A-Z</option>
               <option value="status">分流状态</option>
             </select>
-            <button id="densityBtn" class="btn btn-mini" type="button" title="切换网格密度">密度：标准</button>
+            <button id="toggleCheckFilterBtn" class="btn btn-mini" type="button" aria-expanded="false">检测项筛查 ▾</button>
+            <button id="selectPageBtn" class="btn btn-mini" type="button">全选本页</button>
           </div>
-          <div class="toolbar-row check-filter-row">
+          <div id="checkFilterRow" class="toolbar-row check-filter-row hidden">
             <select id="checkFilterName" title="按检测项筛查">
               <option value="">按检测项筛查…</option>
             </select>
             <input id="checkFilterMin" type="number" step="1" min="0" max="100" placeholder="最低分">
-            <button id="applyCheckFilterBtn" class="btn btn-mini" type="button">应用</button>
+            <button id="applyCheckFilterBtn" class="btn btn-mini btn-primary" type="button">应用</button>
             <button id="clearCheckFilterBtn" class="btn btn-mini" type="button">清除</button>
-            <span class="spacer"></span>
-            <span id="selectionSummary" class="selection-summary">已选 0 项</span>
           </div>
-          <div class="toolbar-row batch-row">
-            <button id="selectPageBtn" class="btn btn-mini" type="button">全选本页</button>
-            <button id="clearSelectionBtn" class="btn btn-mini" type="button">取消全选</button>
+          <div id="batchRow" class="toolbar-row batch-row hidden">
+            <span id="selectionSummary" class="selection-summary">已选 0 项</span>
+            <button id="batchSelectPageBtn" class="btn btn-mini" type="button">全选本页</button>
+            <button id="clearSelectionBtn" class="btn btn-mini" type="button">取消选择</button>
+            <span class="spacer"></span>
             <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">批量移入隔离区</button>
-            <button id="batchIntentBtn" class="btn btn-mini" type="button">加入手机待删队列</button>
+            <button id="batchIntentBtn" class="btn btn-mini btn-soft" type="button">加入手机待删队列</button>
           </div>
         </div>
 
@@ -299,6 +302,17 @@
           <button id="confirmOkBtn" class="btn btn-danger" type="button">确认</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <div id="imageLightboxModal" class="modal lightbox-modal hidden" role="dialog" aria-modal="true" aria-label="图片放大预览">
+    <button class="icon-btn lightbox-close" data-close="imageLightboxModal" type="button" aria-label="关闭">✕</button>
+    <button id="imageLightboxPrev" class="lightbox-nav lightbox-prev" type="button" aria-label="上一帧">‹</button>
+    <img id="imageLightboxImg" src="" alt="">
+    <button id="imageLightboxNext" class="lightbox-nav lightbox-next" type="button" aria-label="下一帧">›</button>
+    <div class="lightbox-caption">
+      <strong id="imageLightboxTitle"></strong>
+      <span id="imageLightboxMeta"></span>
     </div>
   </div>
 

@@ -59,6 +59,29 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
+		if req.Scope.Concurrency <= 0 {
+			req.Scope.Concurrency = cfg.Concurrency
+		}
+		if req.Scope.FrameCount <= 0 {
+			req.Scope.FrameCount = cfg.FrameCount
+		}
+		if req.Scope.MaxWidth <= 0 {
+			req.Scope.MaxWidth = cfg.MaxWidth
+		}
+	}
+	if req.Scope.Concurrency < 1 {
+		req.Scope.Concurrency = 1
+	}
+	if req.Scope.Concurrency > 16 {
+		req.Scope.Concurrency = 16
+	}
+	if req.Scope.FrameCount < 1 {
+		req.Scope.FrameCount = 1
+	}
+	if req.Scope.FrameCount > 6 {
+		req.Scope.FrameCount = 6
+	}
 	tk := &protocol.ScreeningTask{
 		SourceID: req.SourceID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
 		Scope: req.Scope, Status: protocol.TaskStatusQueued,

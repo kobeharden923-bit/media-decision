@@ -398,7 +398,7 @@ func TestLocalSourceFullFlow(t *testing.T) {
 		t.Fatalf("bad task: %+v", task)
 	}
 	done := waitTask(t, e, task.ID, protocol.TaskStatusDone)
-	if done.DoneCount != 5 || done.TotalCount != 5 || done.ErrorCount != 0 || done.TotalOutputTokens != 35 {
+	if done.DoneCount != 5 || done.TotalCount != 5 || done.ErrorCount != 0 || done.TotalOutputTokens != 0 {
 		t.Fatalf("task stats: %+v", done)
 	}
 	if done.StartedAt == nil || done.FinishedAt == nil {
@@ -571,6 +571,9 @@ func TestLocalSourceFullFlow(t *testing.T) {
 	if testRes["ok"] != true {
 		t.Fatalf("test-decision: %+v", testRes)
 	}
+	if _, ok := testRes["output_tokens"]; ok {
+		t.Fatalf("test-decision should omit output_tokens: %+v", testRes)
+	}
 
 	col.wait(t, 2*time.Second, func(ev []protocol.SSEEvent) bool {
 		seenDecision, seenReroute := false, false
@@ -611,6 +614,9 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	decodeJSONBody(t, rec, &syncRes)
 	if syncRes.Upserted != 2 || len(syncRes.MissingPreviewAssetIDs) != 2 || len(syncRes.AssetMap) != 2 {
 		t.Fatalf("sync response: %+v", syncRes)
+	}
+	if syncRes.TargetFrameCount != 4 || syncRes.TargetMaxWidth != 512 {
+		t.Fatalf("sync response target fields: frames=%d width=%d", syncRes.TargetFrameCount, syncRes.TargetMaxWidth)
 	}
 	id1 := syncRes.AssetMap["IMG_0001.JPG"].ID
 	id2 := syncRes.AssetMap["IMG_0002.JPG"].ID
@@ -1174,4 +1180,181 @@ func TestServerCloseStopsMobileSyncTimers(t *testing.T) {
 		t.Fatalf("Close did not stop in-flight timer: got %d mobile.synced", n)
 	}
 	e.srv.Close() // idempotent
+}
+
+func TestMobileMediaCacheRequestUploadRangeAndError(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "media-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 77,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "video.mp4", RelPath: "DCIM/video.mp4", Filename: "video.mp4",
+			MediaType: "video", Size: 16, Mtime: 1700000000,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var syncRes mobileSyncResponse
+	decodeJSONBody(t, rec, &syncRes)
+	assetID := syncRes.AssetMap["video.mp4"].ID
+	if assetID == 0 {
+		t.Fatalf("missing synced asset id: %+v", syncRes)
+	}
+
+	// Not cached yet: detail false / media 404 media_not_cached.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", assetID), nil, nil)
+	mustStatus(t, rec, 200)
+	var detail protocol.Asset
+	decodeJSONBody(t, rec, &detail)
+	if detail.MediaCached {
+		t.Fatal("new mobile asset should not be media_cached")
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
+	mustStatus(t, rec, 404)
+	if !strings.Contains(rec.Body.String(), "media_not_cached") {
+		t.Fatalf("404 body: %s", rec.Body.String())
+	}
+
+	// request-media emits media.requested and returns 202.
+	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", assetID), map[string]any{}, nil)
+	mustStatus(t, rec, 202)
+	var reqRes map[string]any
+	decodeJSONBody(t, rec, &reqRes)
+	if reqRes["status"] != "requested" || reqRes["request_id"] == "" || reqRes["request_id"] == nil {
+		t.Fatalf("request-media response: %+v", reqRes)
+	}
+	requestID := reqRes["request_id"].(string)
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.requested", src.ID)) >= 1
+	})
+	reqEv := eventsOfType(evs, "media.requested", src.ID)[0]
+	reqData := eventDataObject(t, reqEv)
+	if reqEv.AssetID != assetID || reqData["request_id"] != requestID || reqData["asset_key"] != "video.mp4" ||
+		reqData["media_type"] != "video" || reqData["filename"] != "video.mp4" {
+		t.Fatalf("media.requested event wrong: ev=%+v data=%+v", reqEv, reqData)
+	}
+
+	// Stream original bytes into mobile media upload endpoint.
+	payload := "0123456789abcdef"
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media?request_id=%s", src.ID, assetID, requestID),
+		[]byte(payload), map[string]string{"Content-Type": "video/mp4"})
+	mustStatus(t, rec, 200)
+	var upRes map[string]any
+	decodeJSONBody(t, rec, &upRes)
+	if int64(upRes["size"].(float64)) != int64(len(payload)) || upRes["media_url"] != fmt.Sprintf("/api/v1/assets/%d/media", assetID) {
+		t.Fatalf("media upload response: %+v", upRes)
+	}
+	evs = waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.ready", src.ID)) >= 1
+	})
+	readyData := eventDataObject(t, eventsOfType(evs, "media.ready", src.ID)[0])
+	if readyData["request_id"] != requestID || int(readyData["asset_id"].(float64)) != int(assetID) ||
+		int64(readyData["size"].(float64)) != int64(len(payload)) {
+		t.Fatalf("media.ready data wrong: %+v", readyData)
+	}
+
+	// Detail now reports media_cached and request-media becomes ready.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", assetID), nil, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &detail)
+	if !detail.MediaCached {
+		t.Fatal("asset should be media_cached after upload")
+	}
+	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", assetID), map[string]any{}, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &reqRes)
+	if reqRes["status"] != "ready" || reqRes["cached"] != true {
+		t.Fatalf("cached request-media: %+v", reqRes)
+	}
+
+	// Range request is served with 206 and exact bytes.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, map[string]string{"Range": "bytes=0-3"})
+	mustStatus(t, rec, 206)
+	if rec.Body.String() != "0123" {
+		t.Fatalf("range body=%q", rec.Body.String())
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 0-3/16") {
+		t.Fatalf("content-range=%q", rec.Header().Get("Content-Range"))
+	}
+	if !strings.Contains(rec.Header().Get("Content-Type"), "video/mp4") {
+		t.Fatalf("content-type=%q", rec.Header().Get("Content-Type"))
+	}
+
+	// media-error emits media.failed.
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media-error", src.ID, assetID),
+		map[string]any{"request_id": "req-err", "error": "phone export failed"}, nil)
+	mustStatus(t, rec, 200)
+	evs = waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.failed", src.ID)) >= 1
+	})
+	failedData := eventDataObject(t, eventsOfType(evs, "media.failed", src.ID)[0])
+	if failedData["request_id"] != "req-err" || failedData["error"] != "phone export failed" || int(failedData["asset_id"].(float64)) != int(assetID) {
+		t.Fatalf("media.failed data wrong: %+v", failedData)
+	}
+
+	// Local source request-media is immediately ready.
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "photo.jpg"), []byte("local-jpeg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.do("POST", "/api/v1/sources", map[string]any{"name": "media-local", "kind": "local", "root_path": root}, nil)
+	mustStatus(t, rec, 201)
+	var localSrc protocol.Source
+	decodeJSONBody(t, rec, &localSrc)
+	rec = e.do("POST", "/api/v1/sources/"+localSrc.ID+"/scan", nil, nil)
+	mustStatus(t, rec, 200)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&page_size=10", localSrc.ID), nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if len(page.Items) != 1 {
+		t.Fatalf("local assets=%d", len(page.Items))
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", page.Items[0].ID), nil, nil)
+	mustStatus(t, rec, 200)
+	var localDetail protocol.Asset
+	decodeJSONBody(t, rec, &localDetail)
+	if !localDetail.MediaCached {
+		t.Fatal("local existing asset should report media_cached")
+	}
+	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", page.Items[0].ID), map[string]any{}, nil)
+	mustStatus(t, rec, 200)
+	decodeJSONBody(t, rec, &reqRes)
+	if reqRes["status"] != "ready" || reqRes["cached"] != true {
+		t.Fatalf("local request-media: %+v", reqRes)
+	}
+}
+
+func TestMobileMediaUploadTooLarge(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	cacheDir := t.TempDir()
+	cache := media.NewMediaCache(cacheDir)
+	cache.MaxFileBytes = 8
+	e.srv.MediaCache = cache
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "small-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 78,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "big.mp4", RelPath: "DCIM/big.mp4", Filename: "big.mp4",
+			MediaType: "video", Size: 9, Mtime: 1700000000,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var syncRes mobileSyncResponse
+	decodeJSONBody(t, rec, &syncRes)
+	assetID := syncRes.AssetMap["big.mp4"].ID
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media", src.ID, assetID), []byte("123456789"), map[string]string{"Content-Type": "video/mp4"})
+	mustStatus(t, rec, 413)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
+	mustStatus(t, rec, 404)
 }

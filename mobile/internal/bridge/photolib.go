@@ -3,7 +3,10 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,6 +90,27 @@ type TrashOutcome struct {
 	Error   string `json:"error,omitempty"`
 }
 
+// ExportMediaRequest asks the native layer to stream one original media file
+// to a temporary local path (never base64 over JSON).
+type ExportMediaRequest struct {
+	LocalID   string `json:"local_id"`
+	MediaType string `json:"media_type,omitempty"`
+	MaxBytes  int64  `json:"max_bytes,omitempty"`
+}
+
+// ExportedMedia describes a temporary exported original file.
+type ExportedMedia struct {
+	Path     string `json:"path"`
+	MimeType string `json:"mime_type"`
+	Size     int64  `json:"size"`
+	Filename string `json:"filename"`
+}
+
+// MediaExporter is an optional PhotoLibrary extension for original media export.
+type MediaExporter interface {
+	ExportMedia(ctx context.Context, req ExportMediaRequest) (ExportedMedia, error)
+}
+
 // PhotoLibrary abstracts iOS Photos / Android MediaStore access.
 type PhotoLibrary interface {
 	RequestPermission(ctx context.Context) (PermissionStatus, error)
@@ -113,9 +137,17 @@ type MockPhotoLibrary struct {
 	trashed       map[string]bool
 	framesReqs    []FramesRequest
 	scanReqs      []ScanRequest
+
+	customMedia   map[string][]byte
+	customMime    map[string]string
+	exportErrors  map[string]error
+	exportReqs    []ExportMediaRequest
+	exportCalls   int
+	exportedPaths []string
 }
 
 var _ AlbumLister = (*MockPhotoLibrary)(nil)
+var _ MediaExporter = (*MockPhotoLibrary)(nil)
 
 // NewMockPhotoLibrary creates a mock library with authorized permission.
 func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
@@ -127,6 +159,9 @@ func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
 		frameErrors:   map[string]error{},
 		trashOutcomes: map[string]TrashOutcome{},
 		trashed:       map[string]bool{},
+		customMedia:   map[string][]byte{},
+		customMime:    map[string]string{},
+		exportErrors:  map[string]error{},
 	}
 	m.assets = append(m.assets, assets...)
 	return m
@@ -464,6 +499,122 @@ func (m *MockPhotoLibrary) ResetCounters() {
 	m.trashCalls = nil
 	m.framesReqs = nil
 	m.scanReqs = nil
+}
+
+// ExportMedia writes mock original bytes to a temporary file for streaming
+// upload tests. The caller (uploader goroutine) removes the file afterwards.
+func (m *MockPhotoLibrary) ExportMedia(ctx context.Context, req ExportMediaRequest) (ExportedMedia, error) {
+	if err := ctx.Err(); err != nil {
+		return ExportedMedia{}, err
+	}
+	m.mu.Lock()
+	m.exportCalls++
+	m.exportReqs = append(m.exportReqs, req)
+	if err, ok := m.exportErrors[req.LocalID]; ok && err != nil {
+		m.mu.Unlock()
+		return ExportedMedia{}, err
+	}
+	var asset *NativeAsset
+	for i := range m.assets {
+		if m.assets[i].LocalID == req.LocalID {
+			a := m.assets[i]
+			asset = &a
+			break
+		}
+	}
+	if asset == nil {
+		m.mu.Unlock()
+		return ExportedMedia{}, fmt.Errorf("mock: asset %q not found", req.LocalID)
+	}
+	data, ok := m.customMedia[req.LocalID]
+	if !ok {
+		data = []byte("mock-media:" + req.LocalID)
+	}
+	data = append([]byte(nil), data...)
+	mimeType := m.customMime[req.LocalID]
+	m.mu.Unlock()
+
+	mediaType := strings.TrimSpace(req.MediaType)
+	if mediaType == "" {
+		mediaType = strings.TrimSpace(asset.MediaType)
+	}
+	if mimeType == "" {
+		if strings.EqualFold(mediaType, "video") {
+			mimeType = "video/mp4"
+		} else {
+			mimeType = "image/jpeg"
+		}
+	}
+	if req.MaxBytes > 0 && int64(len(data)) > req.MaxBytes {
+		return ExportedMedia{}, fmt.Errorf("mock: media size %d exceeds max bytes %d", len(data), req.MaxBytes)
+	}
+	ext := strings.ToLower(filepath.Ext(asset.Filename))
+	if ext == "" {
+		if strings.HasPrefix(mimeType, "video/") {
+			ext = ".mp4"
+		} else {
+			ext = ".jpg"
+		}
+	}
+	tmp, err := os.CreateTemp("", "md-mock-export-*"+ext)
+	if err != nil {
+		return ExportedMedia{}, err
+	}
+	path := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(path)
+		return ExportedMedia{}, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(path)
+		return ExportedMedia{}, err
+	}
+	m.mu.Lock()
+	m.exportedPaths = append(m.exportedPaths, path)
+	m.mu.Unlock()
+	filename := asset.Filename
+	if filename == "" {
+		filename = req.LocalID + ext
+	}
+	return ExportedMedia{Path: path, MimeType: mimeType, Size: int64(len(data)), Filename: filename}, nil
+}
+
+func (m *MockPhotoLibrary) SetMediaData(localID string, data []byte, mimeType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.customMedia[localID] = append([]byte(nil), data...)
+	if mimeType != "" {
+		m.customMime[localID] = mimeType
+	}
+}
+
+func (m *MockPhotoLibrary) SetExportError(localID string, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil {
+		delete(m.exportErrors, localID)
+		return
+	}
+	m.exportErrors[localID] = err
+}
+
+func (m *MockPhotoLibrary) ExportMediaCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.exportCalls
+}
+
+func (m *MockPhotoLibrary) ExportMediaRequests() []ExportMediaRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]ExportMediaRequest(nil), m.exportReqs...)
+}
+
+func (m *MockPhotoLibrary) ExportedPaths() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.exportedPaths...)
 }
 
 // NowUnix is a small helper shared by callers generating timestamps.

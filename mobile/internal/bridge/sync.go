@@ -136,8 +136,11 @@ func (b *Bridge) CancelSync() SyncStatus {
 }
 
 type pendingFrame struct {
-	AssetID int64
-	Asset   NativeAsset
+	AssetID             int64
+	Asset               NativeAsset
+	Count               int
+	MaxWidth            int
+	RequestedFrameCount int
 }
 
 type syncBatchResponse struct {
@@ -148,6 +151,8 @@ type syncBatchResponse struct {
 	MissingMarked          int64                           `json:"missing_marked"`
 	Total                  int                             `json:"total"`
 	MissingPreviewAssetIDs []int64                         `json:"missing_preview_asset_ids"`
+	TargetFrameCount       int                             `json:"target_frame_count"`
+	TargetMaxWidth         int                             `json:"target_max_width"`
 	Assets                 []mp.MobileSyncedAsset          `json:"assets"`
 	AssetMap               map[string]mp.MobileSyncedAsset `json:"asset_map"`
 }
@@ -225,20 +230,39 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 		}
 		b.updateStatus(func(s *SyncStatus) { s.Scanned += len(chunk) })
 
+		// Adopt Hub-configured preview target (clamped to the supported range).
+		targetFrames := resp.TargetFrameCount
+		if targetFrames <= 0 {
+			targetFrames = cfg.FrameCount
+		}
+		targetFrames = clampFrameCount(targetFrames)
+		targetWidth := resp.TargetMaxWidth
+		if targetWidth <= 0 {
+			targetWidth = cfg.MaxWidth
+		}
+		targetWidth = clampPreviewWidth(targetWidth)
+
 		localByKey := make(map[string]NativeAsset, len(chunk))
 		for _, a := range chunk {
 			localByKey[assetKeyOf(a)] = a
 		}
 		idToKey := map[int64]string{}
+		syncedByKey := map[string]mp.MobileSyncedAsset{}
 		for key, sa := range resp.AssetMap {
 			idToKey[sa.ID] = key
+			syncedByKey[key] = sa
 		}
 		for _, sa := range resp.Assets {
 			if _, ok := idToKey[sa.ID]; !ok {
 				idToKey[sa.ID] = sa.AssetKey
 			}
+			if _, ok := syncedByKey[sa.AssetKey]; !ok {
+				syncedByKey[sa.AssetKey] = sa
+			}
 		}
+		missingIDs := map[int64]bool{}
 		for _, id := range resp.MissingPreviewAssetIDs {
+			missingIDs[id] = true
 			key := idToKey[id]
 			if key == "" {
 				continue
@@ -250,7 +274,36 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 			// Always trust the Hub's missing_preview_asset_ids list. If the
 			// Hub rebuilt its database or evicted preview cache files it
 			// explicitly asks for frames, so never skip based on local state.
-			missingByKey[key] = pendingFrame{AssetID: id, Asset: a}
+			item := pendingFrame{AssetID: id, Asset: a, Count: 1, MaxWidth: targetWidth}
+			if isVideoAsset(a) {
+				item.Count = targetFrames
+				item.RequestedFrameCount = targetFrames
+			}
+			missingByKey[key] = item
+		}
+		// If Hub increased target_frame_count, existing videos with fewer
+		// uploaded frames should be refetched once per target change. Short
+		// videos whose actual frame count stays lower are not retried forever
+		// because RequestedFrameCount is persisted in preview state.
+		for key, sa := range syncedByKey {
+			a, ok := localByKey[key]
+			if !ok || !isVideoAsset(a) {
+				continue
+			}
+			if sa.PreviewFrameCount >= targetFrames {
+				continue
+			}
+			if missingIDs[sa.ID] {
+				continue
+			}
+			rec, hasRec := b.previewRecord(sourceID, key)
+			if hasRec && rec.RequestedFrameCount == targetFrames {
+				continue
+			}
+			missingByKey[key] = pendingFrame{
+				AssetID: sa.ID, Asset: a, Count: targetFrames, MaxWidth: targetWidth,
+				RequestedFrameCount: targetFrames,
+			}
 		}
 		return nil
 	}
@@ -338,6 +391,36 @@ func assetKeyOf(a NativeAsset) string {
 
 func fingerprintOf(a NativeAsset) string {
 	return mp.Fingerprint(a.Size, float64(a.TakenAt))
+}
+
+func clampFrameCount(v int) int {
+	if v < 1 {
+		return 1
+	}
+	if v > 6 {
+		return 6
+	}
+	return v
+}
+
+func clampPreviewWidth(v int) int {
+	if v < 128 {
+		return 128
+	}
+	if v > 1280 {
+		return 1280
+	}
+	return v
+}
+
+func isVideoAsset(a NativeAsset) bool {
+	if strings.EqualFold(strings.TrimSpace(a.MediaType), mp.MediaTypeVideo) {
+		return true
+	}
+	if strings.TrimSpace(a.MediaType) != "" {
+		return false
+	}
+	return mediaTypeFromFilename(a.Filename) == mp.MediaTypeVideo
 }
 
 func mediaTypeFromFilename(name string) string {
@@ -454,19 +537,30 @@ func (b *Bridge) processFrameItem(ctx context.Context, cfg Config, sourceID stri
 	if mediaType == "" {
 		mediaType = mediaTypeFromFilename(asset.Filename)
 	}
-	maxWidth := cfg.MaxWidth
+	maxWidth := item.MaxWidth
+	if maxWidth <= 0 {
+		maxWidth = cfg.MaxWidth
+	}
 	if maxWidth <= 0 {
 		maxWidth = defaultMaxWidth
 	}
+	maxWidth = clampPreviewWidth(maxWidth)
 	count := 1
+	requestedFrameCount := 0
 	if mediaType == mp.MediaTypeVideo {
-		count = cfg.FrameCount
+		count = item.Count
+		if count <= 0 {
+			count = cfg.FrameCount
+		}
 		if count <= 0 {
 			count = defaultFrames
 		}
-		if count > 6 {
-			count = 6
+		count = clampFrameCount(count)
+		requestedFrameCount = item.RequestedFrameCount
+		if requestedFrameCount <= 0 {
+			requestedFrameCount = count
 		}
+		requestedFrameCount = clampFrameCount(requestedFrameCount)
 	}
 	frames, duration, err := b.lib.GetFrames(ctx, FramesRequest{
 		LocalID:   asset.LocalID,
@@ -501,9 +595,10 @@ func (b *Bridge) processFrameItem(ctx context.Context, cfg Config, sourceID stri
 		frameCount = len(frames)
 	}
 	b.savePreviewRecord(sourceID, assetKeyOf(asset), previewRecord{
-		Fingerprint: fingerprintOf(asset),
-		PreviewKey:  up.PreviewKey,
-		FrameCount:  frameCount,
+		Fingerprint:         fingerprintOf(asset),
+		PreviewKey:          up.PreviewKey,
+		FrameCount:          frameCount,
+		RequestedFrameCount: requestedFrameCount,
 	})
 	b.updateStatus(func(s *SyncStatus) {
 		s.UploadedFrames += len(frames)

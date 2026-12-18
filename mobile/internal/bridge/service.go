@@ -24,9 +24,10 @@ import (
 // can tell the Hub that the preview already exists and avoid re-fetching
 // frames from the phone library.
 type previewRecord struct {
-	Fingerprint string `json:"fingerprint"`
-	PreviewKey  string `json:"preview_key"`
-	FrameCount  int    `json:"preview_frame_count"`
+	Fingerprint         string `json:"fingerprint"`
+	PreviewKey          string `json:"preview_key"`
+	FrameCount          int    `json:"preview_frame_count"`
+	RequestedFrameCount int    `json:"requested_frame_count,omitempty"`
 }
 
 // Bridge is the shared pure-Go mobile core behind both the HTTP bridge proxy
@@ -57,6 +58,9 @@ type Bridge struct {
 	eventSink   func(HubEvent)
 	eventNotify chan struct{}
 	eventDone   chan struct{}
+
+	mediaUploadsMu sync.Mutex
+	mediaUploads   map[int64]struct{}
 }
 
 func defaultTransport() *http.Transport {
@@ -81,13 +85,14 @@ func NewBridge(cfgStore *ConfigStore, lib PhotoLibrary) *Bridge {
 		lib = NewMockPhotoLibrary()
 	}
 	b := &Bridge{
-		cfgStore:    cfgStore,
-		lib:         lib,
-		status:      SyncStatus{Phase: "idle"},
-		previews:    map[string]previewRecord{},
-		previewPath: filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
-		thumbCache:  newLocalThumbCache(160, 8<<20),
-		eventNotify: make(chan struct{}, 1),
+		cfgStore:     cfgStore,
+		lib:          lib,
+		status:       SyncStatus{Phase: "idle"},
+		previews:     map[string]previewRecord{},
+		previewPath:  filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
+		thumbCache:   newLocalThumbCache(160, 8<<20),
+		eventNotify:  make(chan struct{}, 1),
+		mediaUploads: map[int64]struct{}{},
 	}
 	cfgStore.setOnChange(func(old, next Config) {
 		if old.HubURL != next.HubURL || old.AuthToken != next.AuthToken {

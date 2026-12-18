@@ -21,6 +21,8 @@ import android.util.Size
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -86,6 +88,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
             "listAlbums" -> listAlbums(reply)
             "scanAssets" -> scanAssets(args, reply)
             "getFrames" -> getFrames(args, reply)
+            "exportMedia" -> exportMedia(args, reply)
             "trashAssets" -> trashAssets(args, reply)
             else -> reply.failure(PluginFailure("NoMethod", method))
         }
@@ -466,6 +469,99 @@ class PhotoLibraryPlugin : MyGoPlugin {
             throw IllegalStateException("jpeg encode failed")
         }
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    // MARK: - Export original media (stream to cache temp file, never base64)
+
+    private fun exportMedia(args: JSONObject, reply: PluginReply) {
+        val localId = args.optString("localId")
+        val maxBytes = args.optLong("maxBytes", 256L * 1024L * 1024L)
+        Thread {
+            var tmp: File? = null
+            try {
+                val ctx = PluginHost.context
+                val parsed = parseLocalId(localId) ?: throw IllegalArgumentException("invalid localId: $localId")
+                val uri = contentUri(parsed.first, parsed.second)
+                val resolver = ctx.contentResolver
+
+                var displayName = ""
+                var mimeType = if (parsed.first) "image/jpeg" else "video/mp4"
+                var knownSize = -1L
+                resolver.query(
+                    uri,
+                    arrayOf(COL_NAME, "mime_type", COL_SIZE),
+                    null, null, null,
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val iName = c.getColumnIndex(COL_NAME)
+                        if (iName >= 0 && !c.isNull(iName)) displayName = c.getString(iName) ?: ""
+                        val iMime = c.getColumnIndex("mime_type")
+                        if (iMime >= 0 && !c.isNull(iMime)) {
+                            val v = c.getString(iMime)
+                            if (!v.isNullOrBlank()) mimeType = v
+                        }
+                        val iSize = c.getColumnIndex(COL_SIZE)
+                        if (iSize >= 0 && !c.isNull(iSize)) knownSize = c.getLong(iSize)
+                    }
+                }
+                if (knownSize > 0 && maxBytes > 0 && knownSize > maxBytes) {
+                    throw IllegalArgumentException("media size $knownSize exceeds max bytes $maxBytes")
+                }
+
+                val dir = File(ctx.cacheDir, "md-export")
+                if (!dir.exists()) dir.mkdirs()
+                val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) f.delete()
+                }
+
+                val rawExt = if (displayName.contains('.')) {
+                    displayName.substringAfterLast('.').lowercase().filter { it.isLetterOrDigit() }
+                } else {
+                    ""
+                }
+                val ext = if (rawExt.length in 1..10) {
+                    ".$rawExt"
+                } else if (mimeType.startsWith("video/")) {
+                    ".mp4"
+                } else {
+                    ".jpg"
+                }
+                val file = File.createTempFile("media-", ext, dir)
+                tmp = file
+                val input = resolver.openInputStream(uri)
+                    ?: throw IllegalStateException("cannot open input stream")
+                var total = 0L
+                val buf = ByteArray(64 * 1024)
+                FileOutputStream(file).use { output ->
+                    input.use { inp ->
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n
+                            if (maxBytes > 0 && total > maxBytes) {
+                                throw IllegalArgumentException("media size $total exceeds max bytes $maxBytes")
+                            }
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                    }
+                }
+
+                val filename = if (displayName.isNotBlank()) displayName else file.name
+                reply.success(
+                    JSONObject()
+                        .put("path", file.absolutePath)
+                        .put("mimeType", mimeType)
+                        .put("size", total)
+                        .put("filename", filename),
+                )
+            } catch (e: Exception) {
+                runCatching { tmp?.delete() }
+                reply.failure(PluginFailure("ExportFailed", e.message ?: e.toString()))
+            }
+        }.start()
     }
 
     // MARK: - Move to system Trash

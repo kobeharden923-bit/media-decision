@@ -168,10 +168,6 @@ func (s *Server) handleTestDecision(w http.ResponseWriter, r *http.Request) {
 		var data struct {
 			Model   string         `json:"model"`
 			Answers map[string]any `json:"answers"`
-			Usage   struct {
-				Output     int `json:"output_tokens"`
-				Completion int `json:"completion_tokens"`
-			} `json:"usage"`
 		}
 		if err := json.Unmarshal(body, &data); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error(), "upstream_error")
@@ -181,17 +177,13 @@ func (s *Server) handleTestDecision(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, "响应中缺少 answers 字段（请确认协议为 mlx-serve Native Decision API）", "upstream_error")
 			return
 		}
-		tokens := data.Usage.Output
-		if tokens == 0 {
-			tokens = data.Usage.Completion
-		}
 		usedModel := data.Model
 		if usedModel == "" {
 			usedModel = model
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "protocol": proto, "endpoint": url, "status": resp.StatusCode,
-			"model": usedModel, "output_tokens": tokens, "answers": data.Answers,
+			"model": usedModel, "answers": data.Answers,
 		})
 		return
 	}

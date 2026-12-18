@@ -113,6 +113,8 @@ func (s *Store) GetSettings(ctx context.Context) (protocol.Settings, error) {
 	}
 	cfg.Concurrency = atoiSetting(raw, "concurrency", cfg.Concurrency)
 	cfg.FrameCount = atoiSetting(raw, "frame_count", cfg.FrameCount)
+	cfg.Concurrency = clampInt(cfg.Concurrency, 1, 16)
+	cfg.FrameCount = clampInt(cfg.FrameCount, 1, 6)
 	cfg.MaxWidth = atoiSetting(raw, "max_width", cfg.MaxWidth)
 	cfg.KeepThreshold = atoiSetting(raw, "keep_threshold", cfg.KeepThreshold)
 	cfg.RejectThreshold = atoiSetting(raw, "reject_threshold", cfg.RejectThreshold)
@@ -124,8 +126,20 @@ func (s *Store) GetSettings(ctx context.Context) (protocol.Settings, error) {
 	return cfg, nil
 }
 
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 // SaveSettings persists all typed settings.
 func (s *Store) SaveSettings(ctx context.Context, cfg protocol.Settings) error {
+	cfg.Concurrency = clampInt(cfg.Concurrency, 1, 16)
+	cfg.FrameCount = clampInt(cfg.FrameCount, 1, 6)
 	pairs := []struct{ k, v string }{
 		{"protocol", cfg.Protocol},
 		{"endpoint", cfg.Endpoint},

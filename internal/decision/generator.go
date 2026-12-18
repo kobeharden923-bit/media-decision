@@ -164,7 +164,7 @@ const generatorSystemPrompt = `你是视觉素材筛选助手。根据用户的�
 
 func RequestGenerateChecks(ctx context.Context, cl *http.Client, endpoint, model, key, brief string) ([]protocol.Check, json.RawMessage, error) {
 	if cl == nil {
-		cl = http.DefaultClient
+		cl = SharedHTTPClient()
 	}
 	userPrompt := "筛选需求 Brief：\n" + brief + "\n\n请生成检测项 JSON。"
 	base := map[string]any{

@@ -231,6 +231,39 @@ func TestErrorPassThrough(t *testing.T) {
 	if _, err := lib.ListAlbums(ctx); err != sentinel {
 		t.Fatalf("ListAlbums error not passed through: %v", err)
 	}
+	if _, err := lib.ExportMedia(ctx, bridge.ExportMediaRequest{LocalID: "x"}); err != sentinel {
+		t.Fatalf("ExportMedia error not passed through: %v", err)
+	}
+}
+
+func TestExportMediaCallMapping(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"exportMedia": map[string]any{
+			"path": "/tmp/md-export/video.mp4", "mimeType": "video/mp4",
+			"size": int64(123456), "filename": "VID_0007.MOV",
+		},
+	}}
+	lib := NewWithCaller(mc)
+	got, err := lib.ExportMedia(context.Background(), bridge.ExportMediaRequest{
+		LocalID: "video:7", MediaType: "video", MaxBytes: 999999,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Path != "/tmp/md-export/video.mp4" || got.MimeType != "video/mp4" || got.Size != 123456 || got.Filename != "VID_0007.MOV" {
+		t.Fatalf("export result mismatch: %+v", got)
+	}
+	if len(mc.calls) != 1 || mc.calls[0].Method != "exportMedia" {
+		t.Fatalf("unexpected calls: %+v", mc.calls)
+	}
+	args := mc.calls[0].Args
+	if args["localId"] != "video:7" || args["mediaType"] != "video" || args["maxBytes"] != float64(999999) {
+		t.Fatalf("export args mismatch: %+v", args)
+	}
+	empty := &mockCaller{replies: map[string]any{"exportMedia": map[string]any{"path": ""}}}
+	if _, err := NewWithCaller(empty).ExportMedia(context.Background(), bridge.ExportMediaRequest{LocalID: "video:7"}); err == nil {
+		t.Fatal("empty path should error")
+	}
 }
 
 func TestListAlbumsAndScanAlbumsFilter(t *testing.T) {

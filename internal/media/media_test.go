@@ -149,3 +149,35 @@ func TestPreviewLREvict(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveUploadedFramesCleansStaleFrames(t *testing.T) {
+	dir := t.TempDir()
+	p := NewPreviewer(dir, 1)
+	if err := p.SaveUploadedFrames("k", [][]byte{[]byte("a"), []byte("b"), []byte("c")}); err != nil {
+		t.Fatal(err)
+	}
+	// Add a legacy frame_*.jpg leftover to ensure cleanup removes it.
+	if err := os.WriteFile(filepath.Join(dir, "k", "frame_2.jpg"), []byte("legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SaveUploadedFrames("k", [][]byte{[]byte("only")}); err != nil {
+		t.Fatal(err)
+	}
+	frames, err := p.ReadFrames("k")
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("frames=%v err=%v", frames, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jpgs := []string{}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".jpg" {
+			jpgs = append(jpgs, e.Name())
+		}
+	}
+	if len(jpgs) != 1 || jpgs[0] != "0.jpg" {
+		t.Fatalf("stale frames not cleaned: %v", jpgs)
+	}
+}

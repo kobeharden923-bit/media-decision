@@ -1599,3 +1599,257 @@ func TestHubEventLoopWaitsForConfig(t *testing.T) {
 		t.Fatal("event loop did not stop after context cancel")
 	}
 }
+
+func TestHubMediaRequestedExportUploadAndError(t *testing.T) {
+	now := time.Now().Unix()
+	v1 := NativeAsset{LocalID: "video:101", Filename: "VID_1.MP4", AlbumName: "DCIM", MediaType: mp.MediaTypeVideo, Size: 15, TakenAt: now - 10, Duration: 3}
+	v2 := NativeAsset{LocalID: "video:102", Filename: "VID_2.MP4", AlbumName: "DCIM", MediaType: mp.MediaTypeVideo, Size: 10, TakenAt: now - 20, Duration: 2}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{v1, v2}, nil)
+	mediaBytes := []byte("VIDEO-BYTES-123")
+	h.lib.SetMediaData("video:101", mediaBytes, "video/mp4")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan HubEvent, 128)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	srcID := h.b.Config().SourceID
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=50", nil, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("list assets: %s", rec.Body.String())
+	}
+	var page mp.AssetPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	idByKey := map[string]int64{}
+	for _, a := range page.Items {
+		idByKey[a.AssetKey] = a.ID
+	}
+	id1, id2 := idByKey["video:101"], idByKey["video:102"]
+	if id1 == 0 || id2 == 0 {
+		t.Fatalf("missing asset ids: %+v", idByKey)
+	}
+
+	h.b.StartEventLoop(ctx)
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "connected")
+
+	// 1) Request original video -> media.requested -> export/upload -> media.ready.
+	rec = callHub(t, h.env.Handler, http.MethodPost, fmt.Sprintf("/api/v1/assets/%d/request-media", id1), map[string]any{}, "secret-token")
+	if rec.Code != 202 {
+		t.Fatalf("request-media code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var reqResp struct {
+		Status    string `json:"status"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reqResp); err != nil || reqResp.Status != "requested" || reqResp.RequestID == "" {
+		t.Fatalf("request-media response: %+v err=%v", reqResp, err)
+	}
+	readyEv := waitHubEvent(t, events, 4*time.Second, func(ev HubEvent) bool { return ev.Event == "media.ready" }, "media.ready")
+	if !strings.Contains(readyEv.Data, reqResp.RequestID) || !strings.Contains(readyEv.Data, fmt.Sprintf(`"asset_id":%d`, id1)) {
+		t.Fatalf("media.ready event payload: %+v", readyEv)
+	}
+	uploadPath := fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media", srcID, id1)
+	waitFor(t, 3*time.Second, func() bool {
+		rec, ok := h.ht.lastRequestFor(http.MethodPost, uploadPath)
+		return ok && bytes.Equal(rec.Body, mediaBytes) && rec.ContentType == "video/mp4" &&
+			strings.Contains(rec.RawQuery, "request_id="+reqResp.RequestID) &&
+			rec.Auth == "Bearer "+h.b.Config().AuthToken
+	}, "streaming media upload")
+	exportReqs := h.lib.ExportMediaRequests()
+	if len(exportReqs) != 1 || exportReqs[0].LocalID != "video:101" || exportReqs[0].MaxBytes != 256<<20 {
+		t.Fatalf("export request mismatch: %+v", exportReqs)
+	}
+	exportedPaths := h.lib.ExportedPaths()
+	if len(exportedPaths) != 1 {
+		t.Fatalf("exported paths=%v", exportedPaths)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		_, err := os.Stat(exportedPaths[0])
+		return os.IsNotExist(err)
+	}, "phone temp export file removed")
+
+	// Hub now serves the cached media with Range support and reports media_cached.
+	rec = callHub(t, h.env.Handler, http.MethodGet, fmt.Sprintf("/api/v1/assets/%d", id1), nil, "secret-token")
+	var detail struct {
+		MediaCached bool `json:"media_cached"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil || !detail.MediaCached {
+		t.Fatalf("detail media_cached: %+v err=%v body=%s", detail, err, rec.Body.String())
+	}
+	rangeReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("http://hub.test/api/v1/assets/%d/media", id1), nil)
+	rangeReq.RemoteAddr = "127.0.0.1:12345"
+	rangeReq.Header.Set("Authorization", "Bearer secret-token")
+	rangeReq.Header.Set("Range", "bytes=0-3")
+	rangeRec := httptest.NewRecorder()
+	h.env.Handler.ServeHTTP(rangeRec, rangeReq)
+	if rangeRec.Code != http.StatusPartialContent || !bytes.Equal(rangeRec.Body.Bytes(), mediaBytes[:4]) {
+		t.Fatalf("range status=%d body=%q", rangeRec.Code, rangeRec.Body.String())
+	}
+
+	// 2) Export failure -> media-error -> media.failed.
+	h.lib.SetExportError("video:102", errors.New("export boom"))
+	rec = callHub(t, h.env.Handler, http.MethodPost, fmt.Sprintf("/api/v1/assets/%d/request-media", id2), map[string]any{}, "secret-token")
+	if rec.Code != 202 {
+		t.Fatalf("request-media video2 code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	failedEv := waitHubEvent(t, events, 4*time.Second, func(ev HubEvent) bool { return ev.Event == "media.failed" }, "media.failed")
+	if !strings.Contains(failedEv.Data, "export boom") || !strings.Contains(failedEv.Data, fmt.Sprintf(`"asset_id":%d`, id2)) {
+		t.Fatalf("media.failed event payload: %+v", failedEv)
+	}
+	errPath := fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media-error", srcID, id2)
+	waitFor(t, 3*time.Second, func() bool {
+		rec, ok := h.ht.lastRequestFor(http.MethodPost, errPath)
+		return ok && strings.Contains(string(rec.Body), "export boom")
+	}, "media-error report")
+}
+
+func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
+	now := time.Now().Unix()
+	video := NativeAsset{LocalID: "video:777", Filename: "SHORT.MP4", AlbumName: "DCIM", MediaType: mp.MediaTypeVideo, Size: 200, TakenAt: now - 10, Duration: 1}
+	cfg := DefaultConfig()
+	cfg.FrameCount = 1
+	cfg.MaxWidth = 512
+	h := newHarness(t, cfg, []NativeAsset{video}, nil)
+	h.lib.SetFrames("video:777", [][]byte{[]byte("f0"), []byte("f1")}, 1)
+
+	rec := callHub(t, h.env.Handler, http.MethodPut, "/api/v1/settings", map[string]any{"frame_count": 4, "max_width": 320}, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("put settings: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	ctx := context.Background()
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	if err != nil || st.Phase != "done" {
+		t.Fatalf("first sync: %+v err=%v", st, err)
+	}
+	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 1 {
+		t.Fatalf("first sync GetFrames calls=%d want 1", calls)
+	}
+	reqs := h.lib.FramesRequests()
+	var videoReq *FramesRequest
+	for i := range reqs {
+		if reqs[i].LocalID == "video:777" {
+			videoReq = &reqs[i]
+		}
+	}
+	if videoReq == nil || videoReq.Count != 4 || videoReq.MaxWidth != 320 {
+		t.Fatalf("hub target not adopted: %+v", videoReq)
+	}
+	srcID := h.b.Config().SourceID
+	getAsset := func() mp.Asset {
+		rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=20", nil, "secret-token")
+		var page mp.AssetPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) == 0 {
+			t.Fatalf("list assets: code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page.Items[0]
+	}
+	if a := getAsset(); a.PreviewFrameCount != 2 {
+		t.Fatalf("short video preview frame count=%d want 2", a.PreviewFrameCount)
+	}
+
+	// Second sync with same target 4: RequestedFrameCount=4 prevents endless re-fetch.
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 1 {
+		t.Fatalf("short video refetched endlessly with unchanged target: calls=%d", calls)
+	}
+
+	// Target increases 4 -> 5: refetch exactly once, then persist RequestedFrameCount=5.
+	rec = callHub(t, h.env.Handler, http.MethodPut, "/api/v1/settings", map[string]any{"frame_count": 5, "max_width": 320}, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("put settings 5: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("third sync: %v", err)
+	}
+	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 2 {
+		t.Fatalf("target change should refetch once: calls=%d", calls)
+	}
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("fourth sync: %v", err)
+	}
+	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 2 {
+		t.Fatalf("short video looped after target change: calls=%d", calls)
+	}
+}
+
+func TestMediaRequestedAfterSourceIDUpdateWithoutSSEReconnect(t *testing.T) {
+	now := time.Now().Unix()
+	video := NativeAsset{LocalID: "video:301", Filename: "LATE.MP4", AlbumName: "DCIM", MediaType: mp.MediaTypeVideo, Size: 14, TakenAt: now - 10, Duration: 2}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{video}, nil)
+	mediaBytes := []byte("LATE-VIDEO-123")
+	h.lib.SetMediaData("video:301", mediaBytes, "video/mp4")
+	if h.b.Config().SourceID != "" {
+		t.Fatalf("test requires empty initial SourceID, got %q", h.b.Config().SourceID)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan HubEvent, 128)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+
+	// Start SSE loop while SourceID is still empty.
+	h.b.StartEventLoop(ctx)
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "connected")
+	if n := countEventRequests(h.ht); n != 1 {
+		t.Fatalf("event stream requests=%d want 1", n)
+	}
+
+	// First sync writes SourceID without changing HubURL/AuthToken (so SSE
+	// stays on the same long-lived connection).
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	srcID := h.b.Config().SourceID
+	if srcID == "" {
+		t.Fatal("expected SourceID after first sync")
+	}
+	// Give any accidental reconnect a chance to appear; none should happen.
+	time.Sleep(50 * time.Millisecond)
+	if n := countEventRequests(h.ht); n != 1 {
+		t.Fatalf("SourceID update unexpectedly reconnected SSE: requests=%d", n)
+	}
+
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=20", nil, "secret-token")
+	var page mp.AssetPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) == 0 {
+		t.Fatalf("list assets: code=%d err=%v body=%s", rec.Code, err, rec.Body.String())
+	}
+	assetID := page.Items[0].ID
+	rec = callHub(t, h.env.Handler, http.MethodPost, fmt.Sprintf("/api/v1/assets/%d/request-media", assetID), map[string]any{}, "secret-token")
+	if rec.Code != 202 {
+		t.Fatalf("request-media code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	readyEv := waitHubEvent(t, events, 4*time.Second, func(ev HubEvent) bool { return ev.Event == "media.ready" }, "media.ready after SourceID update")
+	if !strings.Contains(readyEv.Data, fmt.Sprintf(`"asset_id":%d`, assetID)) {
+		t.Fatalf("media.ready payload: %+v", readyEv)
+	}
+	uploadPath := fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media", srcID, assetID)
+	waitFor(t, 3*time.Second, func() bool {
+		rec, ok := h.ht.lastRequestFor(http.MethodPost, uploadPath)
+		return ok && bytes.Equal(rec.Body, mediaBytes) && rec.ContentType == "video/mp4"
+	}, "streaming upload after SourceID update")
+	paths := h.lib.ExportedPaths()
+	if len(paths) == 0 {
+		t.Fatal("expected exported temp file")
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		_, err := os.Stat(paths[len(paths)-1])
+		return os.IsNotExist(err)
+	}, "exported temp file removed")
+}

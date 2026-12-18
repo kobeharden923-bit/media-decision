@@ -56,7 +56,7 @@ function renderSettingsBody() {
         <input id="cfgConcurrency" type="number" min="1" max="16" value="${escapeHtml(s.concurrency ?? 3)}">
       </label>
       <label>抽帧数
-        <input id="cfgFrameCount" type="number" min="1" max="8" value="${escapeHtml(s.frame_count ?? 4)}">
+        <input id="cfgFrameCount" type="number" min="1" max="6" value="${escapeHtml(s.frame_count ?? 4)}">
       </label>
       <label>最大分辨率 (px)
         <input id="cfgMaxWidth" type="number" min="128" max="1280" value="${escapeHtml(s.max_width ?? 512)}">
@@ -65,6 +65,7 @@ function renderSettingsBody() {
         <input id="cfgCacheMB" type="number" min="64" value="${escapeHtml(s.preview_cache_max_mb ?? 2048)}">
       </label>
     </div>
+    <div class="muted" style="font-size:11px;line-height:1.5;margin-top:2px">提示：单卡本地 mlx-serve 在低并发下即可能打满算力；修改抽帧数后，手机视频将在下次同步时补传对应帧数（调低抽帧数立即对本地/已缓存帧生效）。</div>
     <div class="modal-actions" style="justify-content:flex-start">
       <button id="testDecisionBtn" class="btn btn-soft" type="button">测试连接</button>
       <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存配置</button>
@@ -117,8 +118,8 @@ function collectForm() {
     generator_endpoint: val('cfgGenEndpoint').trim(),
     generator_model: val('cfgGenModel').trim(),
     generator_api_key: val('cfgGenApiKey').trim(),
-    concurrency: num('cfgConcurrency', 3),
-    frame_count: num('cfgFrameCount', 4),
+    concurrency: Math.min(16, Math.max(1, num('cfgConcurrency', 3))),
+    frame_count: Math.min(6, Math.max(1, num('cfgFrameCount', 4))),
     max_width: num('cfgMaxWidth', 512),
     preview_cache_max_mb: num('cfgCacheMB', 2048),
   };
@@ -178,8 +179,7 @@ async function testDecision() {
     });
     if (box) {
       box.classList.add('ok');
-      const tok = res?.output_tokens ? ` · output_tokens=${res.output_tokens}` : '';
-      box.textContent = `✓ 连接成功 (HTTP ${res?.status ?? 200}) · model=${res?.model || payload.model}${tok}`;
+      box.textContent = `✓ 连接成功 (HTTP ${res?.status ?? 200}) · model=${res?.model || payload.model}`;
     }
     toast('决策接口连接成功', 'success');
   } catch (err) {

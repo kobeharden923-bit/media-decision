@@ -125,7 +125,7 @@ func (d D1) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet,
 	}
 	cl := d.Client
 	if cl == nil {
-		cl = http.DefaultClient
+		cl = SharedHTTPClient()
 	}
 	start := time.Now()
 	resp, e := cl.Do(req)
@@ -142,10 +142,6 @@ func (d D1) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet,
 		Answers   map[string]any `json:"answers"`
 		Decisions map[string]any `json:"decisions"`
 		Scores    map[string]any `json:"scores"`
-		Usage     struct {
-			Output     int `json:"output_tokens"`
-			Completion int `json:"completion_tokens"`
-		} `json:"usage"`
 	}
 	if e = json.Unmarshal(raw, &v); e != nil {
 		return nil, raw, 0, lat, e
@@ -161,9 +157,6 @@ func (d D1) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet,
 	for k, x := range ans {
 		scores[k] = convertAnswer(x)
 	}
-	tok := v.Usage.Output
-	if tok == 0 {
-		tok = v.Usage.Completion
-	}
-	return scores, raw, tok, lat, nil
+	// Output token counts are intentionally not parsed or reported.
+	return scores, raw, 0, lat, nil
 }

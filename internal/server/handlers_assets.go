@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -129,11 +131,28 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 			asset.Scores = d.Scores
 			asset.ManualOverride = d.ManualOverride
 			asset.LatencyMs = d.LatencyMs
-			asset.OutputTokens = d.OutputTokens
+			asset.OutputTokens = 0
 			asset.ErrorMsg = d.ErrorMsg
 			asset.DecisionID = d.ID
 		} else {
 			asset.Status = protocol.StatusPending
+		}
+	}
+	if src, err := s.Store.GetSource(r.Context(), asset.SourceID); err == nil {
+		switch src.Kind {
+		case protocol.SourceKindLocal:
+			if asset.AbsPath != "" {
+				if st, err := os.Stat(asset.AbsPath); err == nil && !st.IsDir() {
+					asset.MediaCached = true
+				}
+			}
+		case protocol.SourceKindMobile:
+			if cache := s.mediaCache(); cache != nil {
+				key := media.MediaCacheKey(asset.SourceID, asset.AssetKey, asset.Fingerprint)
+				if _, _, ok := cache.Get(key); ok {
+					asset.MediaCached = true
+				}
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, asset)

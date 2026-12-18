@@ -44,7 +44,7 @@ func TestResolveAndD1(t *testing.T) {
 	d := D1{Endpoint: "http://example.invalid", Client: c}
 	rs := protocol.RuleSet{Brief: "x", Checks: []protocol.Check{{Name: "matches_brief", Type: "yesno", Enabled: true}, {Name: "quality", Type: "score", Enabled: true}}}
 	scores, raw, tok, lat, e := d.Evaluate(context.Background(), protocol.Asset{}, rs, nil)
-	if e != nil || len(raw) == 0 || tok != 3 || lat < 0 || scores["matches_brief"] != 80 || scores["quality"] != 2 {
+	if e != nil || len(raw) == 0 || tok != 0 || lat < 0 || scores["matches_brief"] != 80 || scores["quality"] != 2 {
 		t.Fatalf("%v %#v %d %d", e, scores, tok, lat)
 	}
 	if gotPath != "/v1/decisions" || !strings.Contains(gotBody, "matches_brief") {
@@ -81,9 +81,9 @@ func TestOpenAIEvaluateRetryReturnsResponseBody(t *testing.T) {
 	if !strings.Contains(string(raw), `"choices"`) {
 		t.Fatalf("raw should be the HTTP response body, got %s", raw)
 	}
-	// No usage reported: estimated len(text)/4 where text is the fence-stripped? we measure raw content length.
-	if tok <= 0 {
-		t.Fatalf("expected estimated tokens > 0, got %d", tok)
+	// Output token counts are intentionally not parsed or estimated.
+	if tok != 0 {
+		t.Fatalf("expected zero output tokens, got %d", tok)
 	}
 	// Error status surfaces and still returns response body.
 	c2 := client(func(r *http.Request) (*http.Response, error) {

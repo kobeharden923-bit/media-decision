@@ -2,10 +2,14 @@ package bridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -160,7 +164,11 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 			if ev == "" {
 				ev = "message"
 			}
-			b.emitHubEvent(HubEvent{Event: ev, Data: strings.Join(dataLines, "\n")})
+			hubEv := HubEvent{Event: ev, Data: strings.Join(dataLines, "\n")}
+			b.emitHubEvent(hubEv)
+			if ev == "media.requested" {
+				b.handleMediaRequestedEvent(hubEv)
+			}
 		}
 		event = ""
 		dataLines = nil
@@ -195,4 +203,175 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 	}
 	flush()
 	return ctx.Err()
+}
+
+const maxMediaExportBytes = int64(256 << 20)
+
+type hubSSEPayload struct {
+	Type     string          `json:"type"`
+	SourceID string          `json:"source_id"`
+	AssetID  int64           `json:"asset_id"`
+	Data     json.RawMessage `json:"data"`
+}
+
+type mediaRequestedPayload struct {
+	SourceID  string `json:"source_id"`
+	RequestID string `json:"request_id"`
+	AssetID   int64  `json:"asset_id"`
+	AssetKey  string `json:"asset_key"`
+	MediaType string `json:"media_type"`
+	Filename  string `json:"filename"`
+}
+
+func (b *Bridge) handleMediaRequestedEvent(ev HubEvent) {
+	var sse hubSSEPayload
+	if err := json.Unmarshal([]byte(ev.Data), &sse); err != nil {
+		return
+	}
+	var req mediaRequestedPayload
+	_ = json.Unmarshal(sse.Data, &req)
+	sourceID := sse.SourceID
+	if sourceID == "" {
+		sourceID = req.SourceID
+	}
+	// Always read the live config: SourceID is written only on first sync and
+	// does not restart the SSE stream (HubURL/AuthToken are unchanged).
+	cfg := b.Config()
+	if sourceID == "" || sourceID != cfg.SourceID {
+		return
+	}
+	assetID := sse.AssetID
+	if assetID == 0 {
+		assetID = req.AssetID
+	}
+	if assetID == 0 || req.AssetKey == "" {
+		return
+	}
+	b.mediaUploadsMu.Lock()
+	if b.mediaUploads == nil {
+		b.mediaUploads = map[int64]struct{}{}
+	}
+	if _, busy := b.mediaUploads[assetID]; busy {
+		b.mediaUploadsMu.Unlock()
+		return
+	}
+	b.mediaUploads[assetID] = struct{}{}
+	b.mediaUploadsMu.Unlock()
+
+	// Snapshot config + request payload for the async upload.
+	uploadCfg := cfg
+	uploadReq := req
+	uploadReq.SourceID = sourceID
+	uploadReq.AssetID = assetID
+	go func() {
+		defer func() {
+			b.mediaUploadsMu.Lock()
+			delete(b.mediaUploads, assetID)
+			b.mediaUploadsMu.Unlock()
+		}()
+		b.uploadRequestedMedia(uploadCfg, uploadReq)
+	}()
+}
+
+func (b *Bridge) uploadRequestedMedia(cfg Config, req mediaRequestedPayload) {
+	fail := func(msg string) {
+		b.reportMediaError(cfg, req.SourceID, req.AssetID, req.RequestID, msg)
+	}
+	exporter, ok := b.lib.(MediaExporter)
+	if !ok {
+		fail("当前手机端不支持原视频导出")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	exported, err := exporter.ExportMedia(ctx, ExportMediaRequest{
+		LocalID:   req.AssetKey,
+		MediaType: req.MediaType,
+		MaxBytes:  maxMediaExportBytes,
+	})
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if exported.Path != "" {
+		defer os.Remove(exported.Path)
+	}
+	if exported.Path == "" {
+		fail("导出文件路径为空")
+		return
+	}
+	if exported.Size > maxMediaExportBytes {
+		fail(fmt.Sprintf("原文件超过 %d MB 上限", maxMediaExportBytes>>20))
+		return
+	}
+	f, err := os.Open(exported.Path)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	defer f.Close()
+
+	base := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	endpoint := fmt.Sprintf("%s/api/v1/mobile/%s/assets/%d/media", base, url.PathEscape(req.SourceID), req.AssetID)
+	q := url.Values{}
+	if req.RequestID != "" {
+		q.Set("request_id", req.RequestID)
+	}
+	if encoded := q.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, f)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if cfg.AuthToken != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
+	}
+	mimeType := strings.TrimSpace(exported.MimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	httpReq.Header.Set("Content-Type", mimeType)
+	if exported.Size > 0 {
+		httpReq.ContentLength = exported.Size
+	} else if st, serr := f.Stat(); serr == nil {
+		httpReq.ContentLength = st.Size()
+	}
+	client := &http.Client{Transport: b.currentTransport(), Timeout: 3 * time.Minute}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fail(fmt.Sprintf("上传原文件失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+}
+
+func (b *Bridge) reportMediaError(cfg Config, sourceID string, assetID int64, requestID, message string) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	if base == "" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"request_id": requestID, "error": message})
+	endpoint := fmt.Sprintf("%s/api/v1/mobile/%s/assets/%d/media-error", base, url.PathEscape(sourceID), assetID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.AuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
+	}
+	client := &http.Client{Transport: b.currentTransport(), Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}
 }
