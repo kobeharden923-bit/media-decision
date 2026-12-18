@@ -3,8 +3,15 @@ import UIKit
 import Photos
 import AVFoundation
 import CoreGraphics
+import Darwin
 
 final class PhotoLibraryPlugin: MyGoPlugin {
+    private let mediaServerLock = NSLock()
+    private var mediaServerSocket: Int32 = -1
+    private var mediaServerPort: UInt16 = 0
+    private var mediaStreamToken: String = ""
+    private let mediaStreamQueue = DispatchQueue(label: "dev.mygo.photolib.media-stream", attributes: .concurrent)
+
     // MARK: - Argument helpers
 
     private func intValue(_ args: [String: Any], _ key: String, _ fallback: Int = 0) -> Int {
@@ -32,8 +39,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             scanAssets(args, reply)
         case "getFrames":
             getFrames(args, reply)
-        case "exportMedia":
-            exportMedia(args, reply)
+        case "startMediaServer":
+            startMediaServer(reply)
         case "trashAssets":
             trashAssets(args, reply)
         default:
@@ -354,9 +361,16 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         reply(.success(["frames": frames, "duration": duration]))
     }
 
-    // MARK: - Export original media (stream to temp file, never base64)
+    // MARK: - Local loopback original media streaming server
 
-    private func exportMimeType(filename: String, mediaType: String) -> String {
+    private func randomHexToken(byteCount: Int = 16) -> String {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<byteCount).map { _ in
+            String(format: "%02x", UInt8.random(in: 0...255, using: &rng))
+        }.joined()
+    }
+
+    private func mediaMimeType(filename: String, mediaType: String) -> String {
         let ext = (filename as NSString).pathExtension.lowercased()
         switch ext {
         case "mp4", "m4v": return "video/mp4"
@@ -373,145 +387,378 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         }
     }
 
-    private func exportExtension(filename: String, isVideo: Bool) -> String {
-        let ext = (filename as NSString).pathExtension.lowercased()
-        let allowed = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "jpg", "jpeg", "png", "webp", "heic"]
-        if allowed.contains(ext) { return ext }
-        return isVideo ? "mp4" : "jpg"
+    private func resourceFileSize(_ resource: PHAssetResource) -> Int64 {
+        if resource.responds(to: NSSelectorFromString("fileSize")),
+           let number = resource.value(forKey: "fileSize") as? NSNumber {
+            return number.int64Value
+        }
+        return 0
     }
 
-    private func exportMedia(_ args: [String: Any], _ reply: @escaping PluginReply) {
-        let localID = args["localId"] as? String ?? ""
-        let requestedType = args["mediaType"] as? String ?? ""
-        let maxBytes = int64Value(args, "maxBytes", Int64(256) * 1024 * 1024)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
-            guard let asset = fetch.firstObject else {
-                reply(.failure(PluginFailure("ExportFailed", "asset not found: \(localID)")))
-                return
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        if data.isEmpty { return true }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            var sent = 0
+            while sent < data.count {
+                let n = send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
             }
-            let isVideo = asset.mediaType == .video || requestedType == "video"
-            let resources = PHAssetResource.assetResources(for: asset)
-            let preferred: [PHAssetResourceType] = isVideo ? [.video, .fullSizeVideo] : [.photo, .fullSizePhoto]
-            guard let resource = preferred.compactMap({ type in resources.first(where: { $0.type == type }) }).first ?? resources.first else {
-                reply(.failure(PluginFailure("ExportFailed", "no asset resource available")))
-                return
-            }
-            let rawFilename = resource.originalFilename
-            let filename = rawFilename.isEmpty ? (isVideo ? "export.mp4" : "export.jpg") : rawFilename
-            let mediaType = requestedType.isEmpty ? (isVideo ? "video" : "image") : requestedType
-            let mimeType = self.exportMimeType(filename: filename, mediaType: mediaType)
-            let ext = self.exportExtension(filename: filename, isVideo: isVideo)
-            let fileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("md-export-\(UUID().uuidString).\(ext)")
-            guard FileManager.default.createFile(atPath: fileURL.path, contents: nil, attributes: nil) else {
-                reply(.failure(PluginFailure("ExportFailed", "cannot create temporary export file")))
-                return
-            }
-            let handle: FileHandle
-            do {
-                handle = try FileHandle(forWritingTo: fileURL)
-            } catch {
-                try? FileManager.default.removeItem(at: fileURL)
-                reply(.failure(PluginFailure("ExportFailed", "cannot open temporary export file: \(error.localizedDescription)")))
-                return
-            }
+            return true
+        }
+    }
 
-            let lock = NSLock()
-            var replied = false
-            var handleClosed = false
-            var totalBytes: Int64 = 0
-            var requestID: PHAssetResourceDataRequestID?
-            var cancelPending = false
-            let manager = PHAssetResourceManager.default()
+    private func sendString(_ fd: Int32, _ text: String) -> Bool {
+        guard let data = text.data(using: .utf8) else { return false }
+        return sendAll(fd, data)
+    }
 
-            let closeHandleLocked: () -> Void = {
-                if !handleClosed {
-                    handleClosed = true
-                    try? handle.close()
+    private func sendEmptyError(_ fd: Int32, _ status: Int, _ reason: String) {
+        let body = reason
+        let response = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        _ = sendString(fd, response)
+    }
+
+    private func sendRangeNotSatisfiable(_ fd: Int32, totalSize: Int64) {
+        let response = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        _ = sendString(fd, response)
+    }
+
+    private func parseSwiftRangeHeader(_ header: String, totalSize: Int64) -> (Int64, Int64)? {
+        let h = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard h.hasPrefix("bytes="), totalSize > 0 else { return nil }
+        let spec = String(h.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        if spec.contains(",") { return nil }
+        guard let dash = spec.firstIndex(of: "-") else { return nil }
+        let startPart = String(spec[..<dash]).trimmingCharacters(in: .whitespaces)
+        let endPart = String(spec[spec.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+        var start: Int64
+        var end: Int64
+        if startPart.isEmpty {
+            guard let suffix = Int64(endPart), suffix > 0 else { return nil }
+            start = max(0, totalSize - suffix)
+            end = totalSize - 1
+        } else {
+            guard let s = Int64(startPart), s >= 0, s < totalSize else { return nil }
+            start = s
+            if endPart.isEmpty {
+                end = totalSize - 1
+            } else {
+                guard let e = Int64(endPart), e >= start else { return nil }
+                end = min(e, totalSize - 1)
+            }
+        }
+        return (start, end)
+    }
+
+    private func readHTTPRequest(_ fd: Int32) -> (method: String, target: String, headers: [String: String])? {
+        var data = Data()
+        let marker = Data([13, 10, 13, 10])
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while data.range(of: marker) == nil {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { return nil }
+            data.append(buf, count: n)
+            if data.count > 65536 { return nil }
+        }
+        guard let end = data.range(of: marker) else { return nil }
+        let headData = data.subdata(in: 0..<end.lowerBound)
+        guard let head = String(data: headData, encoding: .utf8) else { return nil }
+        let lines = head.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let key = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                headers[key] = value
+            }
+        }
+        return (String(parts[0]).uppercased(), String(parts[1]), headers)
+    }
+
+    private func startMediaServer(_ reply: @escaping PluginReply) {
+        mediaServerLock.lock()
+        if mediaServerSocket >= 0 {
+            let ep = ["baseUrl": "http://127.0.0.1:\(mediaServerPort)", "token": mediaStreamToken]
+            mediaServerLock.unlock()
+            reply(.success(ep))
+            return
+        }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            mediaServerLock.unlock()
+            reply(.failure(PluginFailure("MediaServerFailed", "socket() failed")))
+            return
+        }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            close(fd)
+            mediaServerLock.unlock()
+            reply(.failure(PluginFailure("MediaServerFailed", "bind() failed")))
+            return
+        }
+        guard listen(fd, 32) == 0 else {
+            close(fd)
+            mediaServerLock.unlock()
+            reply(.failure(PluginFailure("MediaServerFailed", "listen() failed")))
+            return
+        }
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &boundLen)
+            }
+        }
+        guard nameResult == 0 else {
+            close(fd)
+            mediaServerLock.unlock()
+            reply(.failure(PluginFailure("MediaServerFailed", "getsockname() failed")))
+            return
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        let token = randomHexToken()
+        mediaServerSocket = fd
+        mediaServerPort = port
+        mediaStreamToken = token
+        mediaServerLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        accept(fd, sa, &clientLen)
+                    }
+                }
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                var noSigPipe: Int32 = 1
+                setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                self?.mediaStreamQueue.async {
+                    self?.handleMediaStreamClient(cfd, token: token)
                 }
             }
-            let cleanup: () -> Void = {
-                lock.lock()
-                closeHandleLocked()
-                lock.unlock()
-                try? FileManager.default.removeItem(at: fileURL)
+        }
+        reply(.success(["baseUrl": "http://127.0.0.1:\(port)", "token": token]))
+    }
+
+    private func handleMediaStreamClient(_ fd: Int32, token: String) {
+        var closeInCompletion = false
+        defer {
+            if !closeInCompletion {
+                close(fd)
             }
-            let failOnce: (String) -> Void = { message in
-                lock.lock()
-                if replied {
-                    lock.unlock()
+        }
+        guard let req = readHTTPRequest(fd) else { return }
+        if (req.headers["x-stream-token"] ?? "") != token {
+            sendEmptyError(fd, 403, "Forbidden")
+            return
+        }
+        if req.method != "GET" && req.method != "HEAD" {
+            sendEmptyError(fd, 405, "Method Not Allowed")
+            return
+        }
+        guard let comps = URLComponents(string: "http://127.0.0.1" + req.target),
+              comps.path == "/media",
+              let localID = comps.queryItems?.first(where: { $0.name == "localId" })?.value,
+              !localID.isEmpty else {
+            sendEmptyError(fd, 400, "Bad Request")
+            return
+        }
+        let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = fetch.firstObject else {
+            sendEmptyError(fd, 404, "Not Found")
+            return
+        }
+        let rangeHeader = req.headers["range"] ?? ""
+        let isVideo = asset.mediaType == .video
+
+        if isVideo {
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = false
+            options.version = .current
+            let sem = DispatchSemaphore(value: 0)
+            var localURL: URL?
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                if let urlAsset = avAsset as? AVURLAsset {
+                    localURL = urlAsset.url
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 10)
+            if let url = localURL, let handle = try? FileHandle(forReadingFrom: url) {
+                defer { try? handle.close() }
+                let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+                let total = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                let mime = mediaMimeType(filename: url.lastPathComponent, mediaType: "video")
+                let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
+                if !rangeHeader.isEmpty && range == nil {
+                    sendRangeNotSatisfiable(fd, totalSize: total)
                     return
                 }
-                replied = true
-                if requestID == nil {
-                    cancelPending = true
+                let start = range?.0 ?? 0
+                let end = range?.1 ?? max(0, total - 1)
+                let contentLen = total > 0 ? end - start + 1 : 0
+                let status = range != nil ? 206 : 200
+                var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
+                head += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+                if status == 206 {
+                    head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
                 }
-                let rid = requestID
-                lock.unlock()
-                if let rid = rid {
-                    manager.cancelDataRequest(rid)
+                head += "Connection: close\r\n\r\n"
+                if !sendString(fd, head) { return }
+                if req.method == "HEAD" || contentLen <= 0 { return }
+                do {
+                    try handle.seek(toOffset: UInt64(start))
+                } catch {
+                    return
                 }
-                cleanup()
-                reply(.failure(PluginFailure("ExportFailed", message)))
+                var remaining = contentLen
+                let chunkSize = 64 * 1024
+                while remaining > 0 {
+                    let want = Int(min(Int64(chunkSize), remaining))
+                    guard let data = try? handle.read(upToCount: want), let d = data, !d.isEmpty else { break }
+                    if !sendAll(fd, d) { break }
+                    remaining -= Int64(d.count)
+                }
+                return
             }
+        }
 
-            let options = PHAssetResourceRequestOptions()
-            options.isNetworkAccessAllowed = false
+        let resources = PHAssetResource.assetResources(for: asset)
+        let preferred: [PHAssetResourceType] = isVideo ? [.video, .fullSizeVideo] : [.photo, .fullSizePhoto]
+        guard let resource = preferred.compactMap({ type in resources.first(where: { $0.type == type }) }).first ?? resources.first else {
+            sendEmptyError(fd, 404, "No Resource")
+            return
+        }
+        let rawName = resource.originalFilename
+        let filename = rawName.isEmpty ? (isVideo ? "export.mp4" : "export.jpg") : rawName
+        let mime = mediaMimeType(filename: filename, mediaType: isVideo ? "video" : "image")
+        let total = resourceFileSize(resource)
+        let manager = PHAssetResourceManager.default()
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = false
+
+        // Unknown resource size with no Range: stream without Content-Length
+        // until completion closes the socket.
+        if total <= 0 && rangeHeader.isEmpty {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            if !sendString(fd, head) { return }
+            if req.method == "HEAD" { return }
+            closeInCompletion = true
+            var requestID: PHAssetResourceDataRequestID?
+            var cancelNeeded = false
             let rid = manager.requestData(
                 for: resource,
                 options: options,
                 dataReceivedHandler: { data in
-                    lock.lock()
-                    if replied || handleClosed {
-                        lock.unlock()
-                        return
-                    }
-                    totalBytes += Int64(data.count)
-                    if maxBytes > 0 && totalBytes > maxBytes {
-                        cancelPending = true
-                        lock.unlock()
-                        failOnce("原文件超过大小上限 \(maxBytes) 字节")
-                        return
-                    }
-                    do {
-                        try handle.write(contentsOf: data)
-                        lock.unlock()
-                    } catch {
-                        lock.unlock()
-                        failOnce("写入临时文件失败: \(error.localizedDescription)")
+                    if data.isEmpty { return }
+                    if !sendAll(fd, data) {
+                        if let id = requestID {
+                            manager.cancelDataRequest(id)
+                        } else {
+                            cancelNeeded = true
+                        }
                     }
                 },
-                completionHandler: { error in
-                    lock.lock()
-                    if replied {
-                        lock.unlock()
-                        return
-                    }
-                    replied = true
-                    let savedTotal = totalBytes
-                    closeHandleLocked()
-                    lock.unlock()
-                    if let error = error {
-                        try? FileManager.default.removeItem(at: fileURL)
-                        reply(.failure(PluginFailure("ExportFailed", error.localizedDescription)))
-                        return
-                    }
-                    reply(.success([
-                        "path": fileURL.path,
-                        "mimeType": mimeType,
-                        "size": savedTotal,
-                        "filename": filename,
-                    ]))
+                completionHandler: { _ in
+                    close(fd)
                 }
             )
-            lock.lock()
             requestID = rid
-            let shouldCancel = cancelPending
-            lock.unlock()
-            if shouldCancel {
+            if cancelNeeded {
                 manager.cancelDataRequest(rid)
             }
+            return
+        }
+
+        let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
+        if !rangeHeader.isEmpty && (range == nil || total <= 0) {
+            sendRangeNotSatisfiable(fd, totalSize: total)
+            return
+        }
+        let start = range?.0 ?? 0
+        let end = range?.1 ?? max(0, total - 1)
+        let contentLen = total > 0 ? end - start + 1 : 0
+        let status = range != nil ? 206 : 200
+        var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
+        head += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+        if status == 206 {
+            head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        if !sendString(fd, head) { return }
+        if req.method == "HEAD" || contentLen <= 0 { return }
+
+        var offset: Int64 = 0
+        var sent: Int64 = 0
+        var requestID: PHAssetResourceDataRequestID?
+        var cancelNeeded = false
+        closeInCompletion = true
+        let rid = manager.requestData(
+            for: resource,
+            options: options,
+            dataReceivedHandler: { data in
+                if sent >= contentLen {
+                    if let id = requestID {
+                        manager.cancelDataRequest(id)
+                    } else {
+                        cancelNeeded = true
+                    }
+                    return
+                }
+                let chunkStart = offset
+                let chunkEnd = offset + Int64(data.count) - 1
+                offset += Int64(data.count)
+                if chunkEnd < start || chunkStart > end { return }
+                let sliceStart = Int(max(start, chunkStart) - chunkStart)
+                let sliceEnd = Int(min(end, chunkEnd) - chunkStart + 1)
+                if sliceStart < sliceEnd && sliceEnd <= data.count {
+                    let sub = data.subdata(in: sliceStart..<sliceEnd)
+                    if sendAll(fd, sub) {
+                        sent += Int64(sub.count)
+                        if sent >= contentLen {
+                            if let id = requestID {
+                                manager.cancelDataRequest(id)
+                            } else {
+                                cancelNeeded = true
+                            }
+                        }
+                    } else {
+                        if let id = requestID {
+                            manager.cancelDataRequest(id)
+                        } else {
+                            cancelNeeded = true
+                        }
+                    }
+                }
+            },
+            completionHandler: { _ in
+                close(fd)
+            }
+        )
+        requestID = rid
+        if cancelNeeded {
+            manager.cancelDataRequest(rid)
         }
     }
 

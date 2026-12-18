@@ -33,7 +33,7 @@ type Library struct {
 
 var _ bridge.PhotoLibrary = (*Library)(nil)
 var _ bridge.AlbumLister = (*Library)(nil)
-var _ bridge.MediaExporter = (*Library)(nil)
+var _ bridge.MediaStreamProvider = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -125,19 +125,10 @@ type TrashResponse struct {
 	Outcomes []TrashOutcomeDTO `json:"outcomes"`
 }
 
-// ExportMediaArgs are the JSON arguments for exportMedia.
-type ExportMediaArgs struct {
-	LocalID   string `json:"localId"`
-	MediaType string `json:"mediaType,omitempty"`
-	MaxBytes  int64  `json:"maxBytes,omitempty"`
-}
-
-// ExportMediaResponse is the native reply for exportMedia.
-type ExportMediaResponse struct {
-	Path     string `json:"path"`
-	MimeType string `json:"mimeType"`
-	Size     int64  `json:"size"`
-	Filename string `json:"filename"`
+// StartMediaServerResponse is the native reply for startMediaServer.
+type StartMediaServerResponse struct {
+	BaseURL string `json:"baseUrl"`
+	Token   string `json:"token"`
 }
 
 // RequestPermission asks the native plugin for photo library permission.
@@ -293,22 +284,19 @@ func (l *Library) TrashAssets(ctx context.Context, localIDs []string) ([]bridge.
 	return out, nil
 }
 
-// ExportMedia asks the native layer to export one original media file to a
-// temporary path for streaming upload to the Hub.
-func (l *Library) ExportMedia(ctx context.Context, req bridge.ExportMediaRequest) (bridge.ExportedMedia, error) {
+// StartMediaServer asks the native plugin to start (or reuse) its local
+// 127.0.0.1 token-protected original media streaming HTTP server.
+func (l *Library) StartMediaServer(ctx context.Context) (bridge.MediaStreamEndpoint, error) {
 	caller, err := l.c()
 	if err != nil {
-		return bridge.ExportedMedia{}, err
+		return bridge.MediaStreamEndpoint{}, err
 	}
-	var resp ExportMediaResponse
-	args := ExportMediaArgs{LocalID: req.LocalID, MediaType: req.MediaType, MaxBytes: req.MaxBytes}
-	if err := caller.Call(ctx, "exportMedia", args, &resp); err != nil {
-		return bridge.ExportedMedia{}, err
+	var resp StartMediaServerResponse
+	if err := caller.Call(ctx, "startMediaServer", RequestArgs{}, &resp); err != nil {
+		return bridge.MediaStreamEndpoint{}, err
 	}
-	if strings.TrimSpace(resp.Path) == "" {
-		return bridge.ExportedMedia{}, errors.New("photolib: exportMedia returned empty path")
+	if strings.TrimSpace(resp.BaseURL) == "" || strings.TrimSpace(resp.Token) == "" {
+		return bridge.MediaStreamEndpoint{}, errors.New("photolib: startMediaServer returned incomplete endpoint")
 	}
-	return bridge.ExportedMedia{
-		Path: resp.Path, MimeType: resp.MimeType, Size: resp.Size, Filename: resp.Filename,
-	}, nil
+	return bridge.MediaStreamEndpoint{BaseURL: strings.TrimSpace(resp.BaseURL), Token: strings.TrimSpace(resp.Token)}, nil
 }

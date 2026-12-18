@@ -28,6 +28,11 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []protocol.Source{}
 	}
+	for i := range list {
+		if list[i].Kind == protocol.SourceKindMobile {
+			list[i].Online = s.IsMobileOnline(list[i].ID)
+		}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -77,6 +82,9 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if src.Kind == protocol.SourceKindMobile {
+		src.Online = s.IsMobileOnline(src.ID)
 	}
 	writeJSON(w, http.StatusOK, src)
 }

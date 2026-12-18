@@ -44,9 +44,12 @@ export function renderSources() {
       const badgeCls = kind === 'mobile' ? 'badge-mobile' : kind === 'nas_agent' ? 'badge-nas' : 'badge-local';
       const kindLabel = kind === 'mobile' ? 'MOBILE' : kind === 'nas_agent' ? 'NAS' : 'LOCAL';
       const sub = s.root_path || s.device_info?.name || s.id;
+      const presence = kind === 'mobile'
+        ? `<span class="badge ${s.online ? 'badge-kept' : 'badge-muted'}">${s.online ? '在线' : '离线'}</span>`
+        : '';
       return `<button class="source-item${active}" data-source-id="${escapeHtml(s.id)}" type="button">
         <span class="source-name">${escapeHtml(s.name)}<small>${escapeHtml(sub)}</small></span>
-        <span class="badge ${badgeCls}">${kindLabel}</span>
+        <span class="source-badges">${presence}<span class="badge ${badgeCls}">${kindLabel}</span></span>
       </button>`;
     }).join('');
   }
@@ -115,6 +118,7 @@ export async function loadSources(notify = true) {
     state.currentSourceId = state.sources[0]?.id || '';
     persistenceSet('source', state.currentSourceId);
   }
+  emit('sources-loaded');
   renderSources();
   if (state.currentSourceId) await loadFolders();
   if (notify) emit('source-changed');
@@ -188,6 +192,7 @@ async function refreshSourcesSilently() {
   const prevId = state.currentSourceId;
   const stillExists = !!prevId && next.some((s) => s.id === prevId);
   state.sources = next;
+  emit('sources-loaded');
   if (stillExists) {
     // Keep the selected source and do not emit source-changed / reload gallery.
     renderSources();
@@ -255,6 +260,7 @@ export function initSources() {
   });
 
   on('render-sources', renderSources);
+  on('mobile-presence-changed', renderSources);
   on('sources-changed', () => {
     refreshSourcesSilently().catch(() => {});
   });

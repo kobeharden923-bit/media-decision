@@ -86,7 +86,25 @@ async function exportAssets(format) {
 }
 
 function ensureCleanupState() {
-  return state.cleanup;
+  const c = state.cleanup;
+  if (!c.pendingStatus) c.pendingStatus = 'filtered';
+  return c;
+}
+
+function cleanupStatusLabel(status) {
+  return ({ kept: '已保留（命中需求）', filtered: '已过滤（未命中/被排除）', review: '待复核' })[status] || status;
+}
+
+function cleanupStatusBadge(status) {
+  const map = {
+    kept: ['badge-kept', '已保留'],
+    filtered: ['badge-filtered', '已过滤'],
+    review: ['badge-review', '待复核'],
+    pending: ['badge-pending', '待处理'],
+    error: ['badge-error', '错误'],
+  };
+  const [cls, label] = map[status] || ['badge-muted', status || '未知'];
+  return `<span class="badge ${cls}">${label}</span>`;
 }
 
 async function loadPendingList() {
@@ -98,7 +116,7 @@ async function loadPendingList() {
     const params = {
       source_id: src.id,
       rule_set_id: rs?.id || undefined,
-      status: 'filtered',
+      status: c.pendingStatus || 'filtered',
       page: 1,
       page_size: 500,
       folder: state.scope.folder || undefined,
@@ -183,12 +201,26 @@ function renderPendingTab(body) {
   const src = currentSource();
   const c = ensureCleanupState();
   if (!src) { body.innerHTML = '<div class="empty-state">请先选择媒体源</div>'; return; }
+  const rs = currentRuleSet();
   const items = filteredPendingItems();
   const reasons = [...new Set(c.pending.map((a) => a.reason_tag || '').filter(Boolean))].sort();
   const folders = [...new Set(c.pending.map((a) => a.folder || ''))].sort();
   const isLocal = src.kind === 'local';
+  const status = c.pendingStatus || 'filtered';
+  const selectedCount = c.selectedCleanup.size;
+  const executeText = isLocal
+    ? `移入隔离区 (${selectedCount})`
+    : `加入手机待删队列 (${selectedCount})`;
   body.innerHTML = `
+    <div class="cleanup-rule-alert" style="font-size:11px;line-height:1.55;padding:7px 9px;border-radius:8px;background:var(--amber-bg);border:1px solid var(--amber-border);color:var(--amber)">
+      当前规则：「${escapeHtml(rs?.name || '未选择规则')}」 · 筛选需求：${escapeHtml(rs?.brief || '未设置')} — 请确认要清理的是「已保留（命中需求）」还是「已过滤（未命中/被排除）」
+    </div>
     <div class="cleanup-toolbar">
+      <select id="cleanupStatusFilter" title="清理清单状态">
+        <option value="kept"${status === 'kept' ? ' selected' : ''}>已保留（命中需求）</option>
+        <option value="filtered"${status === 'filtered' ? ' selected' : ''}>已过滤（未命中/被排除）</option>
+        <option value="review"${status === 'review' ? ' selected' : ''}>待复核</option>
+      </select>
       <select id="cleanupReasonFilter">
         <option value="">全部原因标签</option>
         ${reasons.map((r) => `<option value="${escapeHtml(r)}"${c.filters.reason === r ? ' selected' : ''}>${escapeHtml(r)}</option>`).join('')}
@@ -199,10 +231,11 @@ function renderPendingTab(body) {
       </select>
       <input id="cleanupMaxScore" type="number" placeholder="最高匹配分" value="${escapeHtml(c.filters.maxScore || '')}">
       <button id="cleanupSelectAllBtn" class="btn btn-mini" type="button">全选当前</button>
+      <button id="cleanupClearSelectionBtn" class="btn btn-mini" type="button">取消全选</button>
       <button id="cleanupPreviewJsonBtn" class="btn btn-mini" type="button">仅预览导出 JSON 清单</button>
-      <button id="cleanupExecuteBtn" class="btn btn-mini ${isLocal ? 'danger-text' : 'btn-soft'}" type="button">${isLocal ? '移入隔离区' : '加入手机待删队列'}</button>
+      <button id="cleanupExecuteBtn" class="btn btn-mini ${isLocal ? 'danger-text' : 'btn-soft'}" type="button" ${selectedCount === 0 ? 'disabled' : ''}>${executeText}</button>
     </div>
-    <div class="muted" style="font-size:11px">已过滤素材 ${items.length} 项（共 ${c.pending.length}） · 已选 ${c.selectedCleanup.size} 项 · ${isLocal ? '移入隔离区可恢复' : '加入后需在手机端确认删除'}</div>
+    <div class="muted" style="font-size:11px">当前列出「${cleanupStatusLabel(status)}」素材 ${items.length} 项（共 ${c.pending.length}） · 已选 ${selectedCount} 项 · ${isLocal ? '移入隔离区可恢复' : '加入后需在手机端确认删除'}</div>
     <div class="cleanup-list">
       ${items.length ? items.map((a) => `<label class="cleanup-item">
         <input type="checkbox" data-cleanup-select="${a.id}" ${c.selectedCleanup.has(a.id) ? 'checked' : ''}>
@@ -210,11 +243,10 @@ function renderPendingTab(body) {
           <strong>${escapeHtml(a.filename)}</strong>
           <small>${escapeHtml(a.rel_path || '')} · ${formatBytes(a.size)} · 匹配分 ${a.match_score ?? '—'} · ${escapeHtml(a.reason_tag || '无原因标签')}</small>
         </span>
-        <span class="badge badge-filtered">已过滤</span>
-      </label>`).join('') : '<div class="empty-state">当前没有符合过滤条件的已过滤素材</div>'}
+        ${cleanupStatusBadge(a.status)}
+      </label>`).join('') : `<div class="empty-state">当前没有「${cleanupStatusLabel(status)}」状态的素材</div>`}
     </div>`;
 }
-
 function renderQueueTab(body) {
   const src = currentSource();
   const c = ensureCleanupState();
@@ -309,6 +341,11 @@ function renderCleanupBody() {
 
 export async function openCleanupModal(tab) {
   if (tab) activeCleanupTab = tab;
+  const c = ensureCleanupState();
+  if (activeCleanupTab === 'pending') {
+    const st = state.gallery?.statusTab;
+    c.pendingStatus = ['kept', 'filtered', 'review'].includes(st) ? st : 'filtered';
+  }
   document.getElementById('cleanupModal')?.classList.remove('hidden');
   renderCleanupBody();
   if (activeCleanupTab === 'pending') await loadPendingList();
@@ -320,14 +357,12 @@ async function executePendingSelection() {
   const src = currentSource();
   const c = ensureCleanupState();
   if (!src) return toast('请先选择媒体源', 'warn');
-  let ids = [...c.selectedCleanup];
+  const ids = [...c.selectedCleanup];
   if (!ids.length) {
-    ids = filteredPendingItems().map((a) => a.id);
-    for (const id of ids) c.selectedCleanup.add(id);
+    return toast('请先勾选要清理的素材（或点击「全选当前」）', 'warn');
   }
-  if (!ids.length) return toast('没有可清理的已过滤素材', 'warn');
   if (src.kind === 'local') {
-    const ok = await confirmAction('移入隔离区', `确定将 ${ids.length} 个已过滤素材移入隔离区吗？可在隔离区恢复。`, '移入隔离区');
+    const ok = await confirmAction('移入隔离区', `确定将 ${ids.length} 个「${cleanupStatusLabel(c.pendingStatus)}」素材移入隔离区吗？可在隔离区恢复。`, '移入隔离区');
     if (!ok) return;
     try {
       const res = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/trash`, {
@@ -411,7 +446,7 @@ async function executeDuplicatesSelection() {
 }
 
 export function initCleanup() {
-  document.getElementById('openCleanupBtn')?.addEventListener('click', () => openCleanupModal());
+  document.getElementById('openCleanupBtn')?.addEventListener('click', () => openCleanupModal('pending'));
   document.querySelectorAll('#cleanupTabs button').forEach((btn) => {
     btn.addEventListener('click', async () => {
       activeCleanupTab = btn.dataset.tab;
@@ -428,6 +463,11 @@ export function initCleanup() {
     if (e.target.id === 'cleanupExecuteBtn') return executePendingSelection();
     if (e.target.id === 'cleanupSelectAllBtn') {
       for (const a of filteredPendingItems()) c.selectedCleanup.add(a.id);
+      renderCleanupBody();
+      return;
+    }
+    if (e.target.id === 'cleanupClearSelectionBtn') {
+      c.selectedCleanup.clear();
       renderCleanupBody();
       return;
     }
@@ -488,6 +528,12 @@ export function initCleanup() {
   });
   document.getElementById('cleanupBody')?.addEventListener('change', (e) => {
     const c = ensureCleanupState();
+    if (e.target.id === 'cleanupStatusFilter') {
+      c.pendingStatus = ['kept', 'filtered', 'review'].includes(e.target.value) ? e.target.value : 'filtered';
+      c.selectedCleanup.clear();
+      loadPendingList();
+      return;
+    }
     const sel = e.target.closest('[data-cleanup-select]');
     if (sel) {
       const id = Number(sel.dataset.cleanupSelect);

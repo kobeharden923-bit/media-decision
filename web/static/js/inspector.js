@@ -4,18 +4,12 @@ import { state, emit, on, currentRuleSet, toast } from './state.js';
 let detailSeq = 0;
 let slideshowTimer = null;
 let slideshowPlaying = false;
-let requestTimer = null;
-let requestPending = false;
-let requestId = null;
-let requestAssetId = null;
-let requestMessage = '';
-let requestMessageIsErr = false;
+let inspectorStreamImageFailed = false;
+let inspectorVideoFailed = false;
 let lightboxFrames = [];
 let lightboxIndex = 0;
+let lightboxMode = 'image';
 let lightboxMetaPrefix = '';
-
-const MEDIA_REQUEST_TIMEOUT_MS = 25000;
-const MOBILE_MEDIA_FAIL_MSG = '手机未响应，请打开手机端 Decision Studio 并保持同一局域网，或先使用关键帧连播';
 
 function badgeClass(status) {
   return ['kept', 'review', 'filtered', 'pending', 'error'].includes(status) ? `badge-${status}` : 'badge-muted';
@@ -31,48 +25,79 @@ function clearSlideshowTimer() {
   }
   slideshowPlaying = false;
 }
-
-function clearRequestTimer() {
-  if (requestTimer) {
-    clearTimeout(requestTimer);
-    requestTimer = null;
-  }
-}
-
 function clearInspectorTimers() {
   clearSlideshowTimer();
-  clearRequestTimer();
 }
 
-function resetRequestState() {
-  clearRequestTimer();
-  requestPending = false;
-  requestId = null;
-  requestAssetId = null;
-  requestMessage = '';
-  requestMessageIsErr = false;
+function sourceFor(asset) {
+  return state.sources.find((s) => s.id === asset?.source_id) || null;
 }
-
 function sourceKindOf(asset) {
-  return state.sources.find((s) => s.id === asset?.source_id)?.kind || 'local';
+  return sourceFor(asset)?.kind || 'local';
 }
 function isMobileAsset(asset) {
   return sourceKindOf(asset) === 'mobile';
+}
+function isStreamable(asset) {
+  const src = sourceFor(asset);
+  if (src?.kind === 'mobile') {
+    if (typeof src.online === 'boolean') return src.online;
+    return !!asset.stream_available;
+  }
+  if (src?.kind === 'local' || !src) {
+    return asset.stream_available !== false;
+  }
+  return asset.stream_available !== false;
 }
 function isLightboxOpen() {
   const modal = document.getElementById('imageLightboxModal');
   return !!modal && !modal.classList.contains('hidden');
 }
-function closeImageLightbox() {
-  document.getElementById('imageLightboxModal')?.classList.add('hidden');
+function stopLightboxVideo(writeBack = true) {
+  const lv = document.getElementById('imageLightboxVideo');
+  const iv = document.getElementById('inspectorVideo');
+  if (!lv) return;
+  const hadSrc = !!lv.getAttribute('src');
+  if (hadSrc) {
+    try { lv.pause(); } catch { /* ignore */ }
+    if (writeBack) {
+      const t = lv.currentTime;
+      const aid = Number(lv.dataset.assetId || 0);
+      if (iv && aid && Number(state.currentAssetId) === aid) {
+        try { if (Number.isFinite(t)) iv.currentTime = t; } catch { /* ignore */ }
+      }
+    }
+    try { lv.removeAttribute('src'); lv.load(); } catch { /* ignore */ }
+  }
+  lv.classList.add('hidden');
+  lv.dataset.assetId = '';
+}
+
+export function closeImageLightbox() {
+  const modal = document.getElementById('imageLightboxModal');
+  // Hide the modal and leave video mode BEFORE clearing the lightbox video
+  // src, otherwise removeAttribute('src') + load() may fire an error event
+  // while the modal is still considered open.
+  modal?.classList.add('hidden');
+  lightboxMode = 'image';
+  stopLightboxVideo(true);
+  const img = document.getElementById('imageLightboxImg');
+  if (img) {
+    img.removeAttribute('src');
+    img.classList.remove('hidden');
+    img.dataset.fallbackUsed = '';
+  }
   lightboxFrames = [];
   lightboxIndex = 0;
+  lightboxMetaPrefix = '';
 }
 
 function updateLightboxView() {
   const modal = document.getElementById('imageLightboxModal');
   if (!modal || modal.classList.contains('hidden')) return;
+  if (lightboxMode === 'video') return;
   const img = document.getElementById('imageLightboxImg');
+  const video = document.getElementById('imageLightboxVideo');
   const prev = document.getElementById('imageLightboxPrev');
   const next = document.getElementById('imageLightboxNext');
   if (!lightboxFrames.length) {
@@ -80,7 +105,11 @@ function updateLightboxView() {
     return;
   }
   lightboxIndex = ((lightboxIndex % lightboxFrames.length) + lightboxFrames.length) % lightboxFrames.length;
-  if (img) img.src = lightboxFrames[lightboxIndex];
+  video?.classList.add('hidden');
+  if (img) {
+    img.classList.remove('hidden');
+    img.src = lightboxFrames[lightboxIndex];
+  }
   const multiple = lightboxFrames.length > 1;
   prev?.classList.toggle('hidden', !multiple);
   next?.classList.toggle('hidden', !multiple);
@@ -97,19 +126,73 @@ function updateLightboxView() {
 function openImageLightbox(frames, index, metaPrefix = '') {
   const list = (frames || []).filter(Boolean);
   if (!list.length) return;
+  stopLightboxVideo(true);
+  lightboxMode = 'image';
   lightboxFrames = list;
   lightboxIndex = Math.max(0, Math.min(list.length - 1, Number(index) || 0));
   lightboxMetaPrefix = metaPrefix;
   const modal = document.getElementById('imageLightboxModal');
   if (!modal) return;
+  const img = document.getElementById('imageLightboxImg');
+  if (img) img.dataset.fallbackUsed = '';
   modal.classList.remove('hidden');
   updateLightboxView();
 }
 
+function saveInspectorVideoTime() {
+  const iv = document.getElementById('inspectorVideo');
+  if (!iv) return 0;
+  try {
+    const t = Number(iv.currentTime);
+    return Number.isFinite(t) ? t : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function openVideoLightbox(asset) {
+  const modal = document.getElementById('imageLightboxModal');
+  const img = document.getElementById('imageLightboxImg');
+  const video = document.getElementById('imageLightboxVideo');
+  if (!modal || !video) return;
+  const inspectorVideo = document.getElementById('inspectorVideo');
+  const startTime = saveInspectorVideoTime();
+  if (inspectorVideo) {
+    try { inspectorVideo.pause(); } catch { /* ignore */ }
+  }
+  lightboxMode = 'video';
+  lightboxFrames = [];
+  lightboxIndex = 0;
+  lightboxMetaPrefix = asset.rel_path || '';
+  img?.classList.add('hidden');
+  document.getElementById('imageLightboxPrev')?.classList.add('hidden');
+  document.getElementById('imageLightboxNext')?.classList.add('hidden');
+  video.classList.remove('hidden');
+  video.dataset.assetId = String(asset.id);
+  const title = document.getElementById('imageLightboxTitle');
+  const meta = document.getElementById('imageLightboxMeta');
+  if (title) title.textContent = asset.filename || '视频';
+  if (meta) meta.textContent = [asset.rel_path || '', '流式播放'].filter(Boolean).join(' · ');
+  modal.classList.remove('hidden');
+  video.onloadedmetadata = () => {
+    video.onloadedmetadata = null;
+    if (startTime > 0 && Number.isFinite(video.duration)) {
+      try { video.currentTime = Math.min(startTime, Math.max(0, video.duration - 0.05)); } catch { /* ignore */ }
+    }
+  };
+  video.src = videoSrcFor(asset);
+  try { video.load(); } catch { /* ignore */ }
+  video.play().catch(() => {});
+}
+
 function stepLightbox(delta) {
-  if (!isLightboxOpen() || lightboxFrames.length <= 1) return;
+  if (!isLightboxOpen() || lightboxMode !== 'image' || lightboxFrames.length <= 1) return;
   lightboxIndex += delta;
   updateLightboxView();
+}
+
+function framePreviewSrc(asset, frames) {
+  return frames[0] || withToken(`/api/v1/assets/${asset.id}/thumb`);
 }
 
 function openCurrentPreviewLightbox() {
@@ -118,82 +201,107 @@ function openCurrentPreviewLightbox() {
   const frames = state.inspectorFrames || [];
   const idx = Math.min(Math.max(0, state.inspectorPreviewIndex), Math.max(0, frames.length - 1));
   if (asset.media_type !== 'video') {
-    if (isMobileAsset(asset)) {
-      const src = frames[0] || withToken(`/api/v1/assets/${asset.id}/thumb`);
-      openImageLightbox([src], 0, asset.rel_path || '');
+    let src;
+    if (!isMobileAsset(asset)) {
+      src = withToken(`/api/v1/assets/${asset.id}/media`);
+    } else if (isStreamable(asset) && !inspectorStreamImageFailed) {
+      const v = encodeURIComponent(asset.fingerprint || asset.preview_key || '1');
+      src = withToken(`/api/v1/assets/${asset.id}/media?v=${v}`);
     } else {
-      openImageLightbox([withToken(`/api/v1/assets/${asset.id}/media`)], 0, asset.rel_path || '');
+      src = framePreviewSrc(asset, frames);
     }
+    openImageLightbox([src], 0, asset.rel_path || '');
     return;
   }
-  const showingFrame = state.inspectorPreviewOverride || (isMobileAsset(asset) && !asset.media_cached);
+  const streamable = isStreamable(asset) && !inspectorVideoFailed;
+  const showingFrame = !streamable || state.inspectorPreviewOverride;
   if (!showingFrame || !frames.length) return;
   openImageLightbox(frames, idx, asset.rel_path || '');
 }
 
 function videoSrcFor(asset) {
+  const v = encodeURIComponent(asset.fingerprint || asset.preview_key || '1');
   if (isMobileAsset(asset)) {
-    const v = encodeURIComponent(asset.preview_key || asset.fingerprint || '1');
     return withToken(`/api/v1/assets/${asset.id}/media?v=${v}`);
   }
   return withToken(`/api/v1/assets/${asset.id}/media`);
 }
 
-function renderPreviewMarkup(asset, frames, idx, override) {
-  const isVideo = asset.media_type === 'video';
-  const isMobile = isMobileAsset(asset);
-  if (!isVideo) {
-    if (isMobile) {
-      const src = frames[idx] || frames[0] || withToken(`/api/v1/assets/${asset.id}/thumb`);
-      return `<img src="${escapeHtml(src)}" alt="手机预览帧">`;
-    }
-    return `<img src="${withToken(`/api/v1/assets/${asset.id}/media`)}" alt="${escapeHtml(asset.filename)}" onerror="this.style.display='none';this.parentElement.innerHTML='<div class=&quot;placeholder&quot;>无法加载预览</div>'">`;
-  }
-  if (isMobile && !asset.media_cached) {
-    if (frames.length) {
-      return `<img src="${escapeHtml(frames[idx] || frames[0])}" alt="手机视频关键帧">`;
-    }
-    return `<div class="placeholder">手机源尚未缓存原视频，也暂无预览帧</div>`;
-  }
-  if (override && frames[idx]) {
-    return `<img src="${escapeHtml(frames[idx])}" alt="关键帧预览">`;
-  }
-  return `<video controls preload="metadata" src="${videoSrcFor(asset)}"></video>`;
+function renderSlideshowControls(frames, idx) {
+  if (frames.length <= 1) return '';
+  return `<div class="slideshow-controls">
+    <button class="btn btn-mini" data-slideshow-toggle type="button">${slideshowPlaying ? '⏸ 暂停' : '▶ 关键帧连播'}</button>
+    <button class="btn btn-mini" data-frame-step="-1" type="button" title="上一帧">‹</button>
+    <span class="frame-counter">${idx + 1} / ${frames.length}</span>
+    <button class="btn btn-mini" data-frame-step="1" type="button" title="下一帧">›</button>
+  </div>`;
 }
 
-function renderMobileUncachedControls(asset, frames, idx) {
-  const isMobile = isMobileAsset(asset);
-  if (asset.media_type !== 'video' || !isMobile || asset.media_cached) return '';
-  const hint = requestMessage
-    ? `<div class="media-hint${requestMessageIsErr ? ' err' : ''}">${escapeHtml(requestMessage)}</div>`
-    : '';
-  const requestLabel = requestPending ? '正在等待手机传输原视频…' : '▶ 从手机拉取原视频播放';
-  let slideshow = '';
-  if (frames.length > 1) {
-    slideshow = `<div class="slideshow-controls">
-      <button class="btn btn-mini" data-slideshow-toggle type="button">${slideshowPlaying ? '⏸ 暂停' : '▶ 关键帧连播'}</button>
-      <button class="btn btn-mini" data-frame-step="-1" type="button" title="上一帧">‹</button>
-      <span class="frame-counter">${idx + 1} / ${frames.length}</span>
-      <button class="btn btn-mini" data-frame-step="1" type="button" title="下一帧">›</button>
-    </div>`;
+function renderPreviewSection(asset, frames, idx) {
+  const isVideo = asset.media_type === 'video';
+  const mobile = isMobileAsset(asset);
+  const streamable = isStreamable(asset);
+
+  if (!isVideo) {
+    if (!mobile) {
+      return {
+        preview: `<img src="${withToken(`/api/v1/assets/${asset.id}/media`)}" alt="${escapeHtml(asset.filename)}" onerror="this.style.display='none';this.parentElement.innerHTML='<div class=&quot;placeholder&quot;>无法加载预览</div>'">`,
+        after: '',
+      };
+    }
+    if (streamable && !inspectorStreamImageFailed) {
+      const v = encodeURIComponent(asset.fingerprint || asset.preview_key || '1');
+      return {
+        preview: `<img src="${withToken(`/api/v1/assets/${asset.id}/media?v=${v}`)}" alt="${escapeHtml(asset.filename)}" onerror="window.__inspectorImgFallback && window.__inspectorImgFallback(${asset.id})">`,
+        after: '',
+      };
+    }
+    const fallback = framePreviewSrc(asset, frames);
+    const hint = !streamable
+      ? '当前显示预览图 · 打开手机 App（同一局域网）可查看高清原图'
+      : '手机原图流不可用，已回退显示预览图 · 请确认手机端在线';
+    return {
+      preview: `<img src="${escapeHtml(fallback)}" alt="手机预览图">`,
+      after: `<div class="stream-status-hint">${escapeHtml(hint)}</div>`,
+    };
   }
-  return `<div class="mobile-video-controls">
-    <button id="requestMediaBtn" class="btn btn-primary btn-mini" data-request-media type="button" ${requestPending ? 'disabled' : ''}>${requestLabel}</button>
-    ${hint}
-    ${slideshow}
-  </div>`;
+
+  // Video
+  const canPlayVideo = streamable && !inspectorVideoFailed;
+  const showingFrame = !canPlayVideo || state.inspectorPreviewOverride;
+  if (canPlayVideo && !state.inspectorPreviewOverride) {
+    return {
+      preview: `<video id="inspectorVideo" controls preload="metadata" playsinline src="${videoSrcFor(asset)}" onerror="window.__inspectorVideoFallback && window.__inspectorVideoFallback(${asset.id})"></video>`,
+      after: `<div class="preview-actions-row"><button class="btn btn-mini video-zoom-btn" data-video-zoom type="button">⤢ 全屏放大播放</button></div>`,
+    };
+  }
+  if (showingFrame && frames.length) {
+    let hint = '';
+    if (!streamable && mobile) {
+      hint = '手机端未在线 · 打开手机 App（同一局域网）即可直接流式播放原视频';
+    } else if (inspectorVideoFailed || !streamable) {
+      hint = '原视频流不可用 · 已切换为关键帧预览';
+    }
+    const backButton = canPlayVideo
+      ? `<div class="preview-actions-row"><button class="btn btn-mini" data-video-back type="button">返回视频播放</button></div>`
+      : '';
+    return {
+      preview: `<img src="${escapeHtml(frames[idx] || frames[0])}" alt="视频关键帧">`,
+      after: `<div class="stream-status-hint${hint ? '' : ' hidden'}">${escapeHtml(hint)}</div>${backButton}${renderSlideshowControls(frames, idx)}`,
+    };
+  }
+  const emptyHint = mobile && !streamable
+    ? '手机端未在线 · 打开手机 App（同一局域网）即可直接流式播放原视频'
+    : (inspectorVideoFailed ? '原视频流不可用 · 暂无可预览关键帧' : '暂无可用预览');
+  return {
+    preview: `<div class="placeholder">${escapeHtml(emptyHint)}</div>`,
+    after: renderSlideshowControls(frames, idx),
+  };
 }
 
 function renderInspector(opts = {}) {
   const preserveTimers = !!opts.preserveTimers;
-  if (!preserveTimers) {
-    clearInspectorTimers();
-    if (requestPending) {
-      requestPending = false;
-      requestId = null;
-      requestAssetId = null;
-    }
-  }
+  if (!preserveTimers) clearInspectorTimers();
   const body = document.getElementById('inspectorBody');
   const badge = document.getElementById('inspectorStatusBadge');
   if (!body) return;
@@ -249,15 +357,11 @@ function renderInspector(opts = {}) {
   try { rawPretty = JSON.stringify(JSON.parse(rawText), null, 2); } catch { /* keep raw */ }
 
   const isVideo = asset.media_type === 'video';
-  const showingFrame = override && frames.length > 0;
-  const backButton = isVideo && showingFrame && !(isMobileAsset(asset) && !asset.media_cached)
-    ? `<div class="preview-back-row"><button class="btn btn-mini" data-video-back type="button">返回视频播放</button></div>`
-    : '';
+  const section = renderPreviewSection(asset, frames, idx);
   const framesStrip = isVideo && frames.length > 0
     ? `<div class="frames-strip" id="inspectorFramesStrip">${frames.map((f, i) =>
-      `<img src="${f}" data-frame-idx="${i}" class="${i === idx && (override || (isMobileAsset(asset) && !asset.media_cached)) ? 'active' : ''}" alt="帧 ${i + 1}">`).join('')}</div>`
+      `<img src="${f}" data-frame-idx="${i}" class="${i === idx && (override || !isStreamable(asset) || inspectorVideoFailed) ? 'active' : ''}" alt="帧 ${i + 1}">`).join('')}</div>`
     : '';
-  const mobileControls = renderMobileUncachedControls(asset, frames, idx);
 
   body.innerHTML = `
     <div class="inspector-title">
@@ -272,9 +376,8 @@ function renderInspector(opts = {}) {
       <div><span>匹配分</span>${asset.match_score ?? decision?.match_score ?? '—'}</div>
       <div><span>原因标签</span>${escapeHtml(asset.reason_tag || decision?.reason_tag || '—')}</div>
     </div>
-    <div class="preview-box" id="inspectorPreviewBox">${renderPreviewMarkup(asset, frames, idx, override)}</div>
-    ${backButton}
-    ${mobileControls}
+    <div class="preview-box" id="inspectorPreviewBox">${section.preview}</div>
+    ${section.after}
     ${framesStrip}
     <div class="override-row">
       <button class="btn btn-mini${status === 'kept' ? ' active' : ''}" data-override="kept" type="button">1 · 保留</button>
@@ -296,8 +399,9 @@ function renderInspector(opts = {}) {
 async function loadAssetDetail(id) {
   const seq = ++detailSeq;
   clearInspectorTimers();
-  resetRequestState();
   closeImageLightbox();
+  inspectorStreamImageFailed = false;
+  inspectorVideoFailed = false;
   if (!id) {
     state.currentAsset = null;
     state.currentAssetId = null;
@@ -376,7 +480,6 @@ function startSlideshow() {
   }, 700);
   renderInspector({ preserveTimers: true });
 }
-
 function toggleSlideshow() {
   if (slideshowPlaying) {
     clearSlideshowTimer();
@@ -385,7 +488,6 @@ function toggleSlideshow() {
     startSlideshow();
   }
 }
-
 function stepFrame(delta) {
   const frames = state.inspectorFrames || [];
   if (frames.length <= 0) return;
@@ -393,51 +495,6 @@ function stepFrame(delta) {
   state.inspectorPreviewIndex = ((state.inspectorPreviewIndex + delta) % len + len) % len;
   state.inspectorPreviewOverride = true;
   renderInspector({ preserveTimers: true });
-}
-
-async function requestMediaForCurrent() {
-  const asset = state.currentAsset;
-  if (!asset || asset.media_type !== 'video') return;
-  const id = asset.id;
-  requestPending = true;
-  requestAssetId = id;
-  requestId = null;
-  requestMessage = '';
-  requestMessageIsErr = false;
-  clearRequestTimer();
-  requestTimer = setTimeout(() => {
-    requestTimer = null;
-    if (requestAssetId !== id || state.currentAssetId !== id) return;
-    requestPending = false;
-    requestMessage = MOBILE_MEDIA_FAIL_MSG;
-    requestMessageIsErr = true;
-    renderInspector({ preserveTimers: true });
-  }, MEDIA_REQUEST_TIMEOUT_MS);
-  renderInspector({ preserveTimers: true });
-  try {
-    const res = await api(`/api/v1/assets/${id}/request-media`, { method: 'POST', body: {} });
-    if (state.currentAssetId !== id) return;
-    if (res?.status === 'ready' || res?.cached) {
-      resetRequestState();
-      state.inspectorPreviewOverride = false;
-      if (state.currentAsset) state.currentAsset.media_cached = true;
-      renderInspector();
-      return;
-    }
-    if (res?.status === 'requested') {
-      requestId = res.request_id || null;
-      renderInspector({ preserveTimers: true });
-      return;
-    }
-    resetRequestState();
-    renderInspector({ preserveTimers: true });
-  } catch (err) {
-    if (state.currentAssetId !== id) return;
-    resetRequestState();
-    requestMessage = `拉取原视频失败: ${err.message}`;
-    requestMessageIsErr = true;
-    renderInspector({ preserveTimers: true });
-  }
 }
 
 function navigate(delta) {
@@ -450,7 +507,6 @@ function navigate(delta) {
   if (next >= items.length) next = 0;
   emit('select-asset', items[next].id);
 }
-
 function isEditableTarget(el) {
   if (!el) return false;
   const tag = el.tagName;
@@ -458,6 +514,18 @@ function isEditableTarget(el) {
 }
 
 export function initInspector() {
+  window.__inspectorImgFallback = (id) => {
+    if (Number(state.currentAssetId) !== Number(id)) return;
+    inspectorStreamImageFailed = true;
+    renderInspector({ preserveTimers: true });
+  };
+  window.__inspectorVideoFallback = (id) => {
+    if (Number(state.currentAssetId) !== Number(id)) return;
+    inspectorVideoFailed = true;
+    state.inspectorPreviewOverride = false;
+    renderInspector({ preserveTimers: true });
+  };
+
   on('select-asset', (id) => {
     loadAssetDetail(id);
     emit('asset-focus-changed');
@@ -473,29 +541,17 @@ export function initInspector() {
   on('ruleset-changed', () => {
     if (state.currentAssetId) loadAssetDetail(state.currentAssetId);
   });
-  on('asset-media-ready', (evt) => {
-    const payload = evt && typeof evt.data === 'object' && evt.data ? evt.data : {};
-    const id = Number(evt?.asset_id ?? payload.asset_id ?? 0);
-    if (!id || id !== state.currentAssetId) return;
-    resetRequestState();
-    state.inspectorPreviewOverride = false;
-    if (state.currentAsset) state.currentAsset.media_cached = true;
+  on('mobile-presence-changed', (evt) => {
+    const asset = state.currentAsset;
+    if (!asset || !isMobileAsset(asset)) return;
+    if (evt?.source_id && evt.source_id !== asset.source_id) return;
+    if (state.inspectorPreviewOverride) return; // user intentionally chose a frame
+    inspectorStreamImageFailed = false;
+    inspectorVideoFailed = false;
+    if (isLightboxOpen() && lightboxMode === 'video' && evt?.online === false) {
+      closeImageLightbox();
+    }
     renderInspector();
-  });
-  on('asset-media-failed', (evt) => {
-    const payload = evt && typeof evt.data === 'object' && evt.data ? evt.data : {};
-    const id = Number(evt?.asset_id ?? payload.asset_id ?? 0);
-    if (!id || id !== state.currentAssetId) return;
-    clearRequestTimer();
-    requestPending = false;
-    requestId = null;
-    requestAssetId = id;
-    const detail = typeof payload.error === 'string' ? payload.error.trim() : '';
-    requestMessage = detail
-      ? `原视频拉取失败：${detail}（可先使用关键帧连播）`
-      : MOBILE_MEDIA_FAIL_MSG;
-    requestMessageIsErr = true;
-    renderInspector({ preserveTimers: true });
   });
 
   document.getElementById('inspectorBody')?.addEventListener('click', (e) => {
@@ -504,8 +560,8 @@ export function initInspector() {
       overrideCurrent(override.dataset.override);
       return;
     }
-    if (e.target.closest('[data-request-media]')) {
-      requestMediaForCurrent();
+    if (e.target.closest('[data-video-zoom]')) {
+      if (state.currentAsset) openVideoLightbox(state.currentAsset);
       return;
     }
     if (e.target.closest('[data-slideshow-toggle]')) {
@@ -532,6 +588,23 @@ export function initInspector() {
     const previewImg = e.target.closest('#inspectorPreviewBox img');
     if (previewImg) {
       openCurrentPreviewLightbox();
+      return;
+    }
+    const previewVideo = e.target.closest('#inspectorVideo');
+    if (previewVideo) {
+      const rect = previewVideo.getBoundingClientRect();
+      const localY = e.clientY - rect.top;
+      if (localY < rect.height - 52) {
+        e.preventDefault();
+        if (state.currentAsset) openVideoLightbox(state.currentAsset);
+      }
+    }
+  });
+  document.getElementById('inspectorBody')?.addEventListener('dblclick', (e) => {
+    const previewVideo = e.target.closest('#inspectorVideo');
+    if (previewVideo) {
+      e.preventDefault();
+      if (state.currentAsset) openVideoLightbox(state.currentAsset);
     }
   });
 
@@ -543,13 +616,38 @@ export function initInspector() {
     e.stopPropagation();
     stepLightbox(1);
   });
+  document.getElementById('imageLightboxVideo')?.addEventListener('error', (e) => {
+    const el = e.currentTarget;
+    if (!el || !el.getAttribute('src')) return;
+    if (!isLightboxOpen() || lightboxMode !== 'video') return;
+    closeImageLightbox();
+    inspectorVideoFailed = true;
+    state.inspectorPreviewOverride = false;
+    renderInspector({ preserveTimers: true });
+  });
+  document.getElementById('imageLightboxImg')?.addEventListener('error', (e) => {
+    const img = e.currentTarget;
+    if (!img || !isLightboxOpen() || lightboxMode !== 'image') return;
+    const asset = state.currentAsset;
+    if (!asset || asset.media_type === 'video') return;
+    if (!isMobileAsset(asset) || !isStreamable(asset)) return;
+    if (img.dataset.fallbackUsed === '1') return;
+    const currentSrc = img.getAttribute('src') || '';
+    if (!currentSrc.includes(`/api/v1/assets/${asset.id}/media`)) return;
+    const fallback = framePreviewSrc(asset, state.inspectorFrames || []);
+    if (!fallback) return;
+    img.dataset.fallbackUsed = '1';
+    img.src = fallback;
+    inspectorStreamImageFailed = true;
+    renderInspector({ preserveTimers: true });
+  });
 
   document.addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (isLightboxOpen()) {
       if (e.key === 'Escape') { e.preventDefault(); closeImageLightbox(); return; }
-      if (e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); return; }
-      if (e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); return; }
+      if (lightboxMode === 'image' && e.key === 'ArrowLeft') { e.preventDefault(); stepLightbox(-1); return; }
+      if (lightboxMode === 'image' && e.key === 'ArrowRight') { e.preventDefault(); stepLightbox(1); return; }
       return;
     }
     if (document.querySelector('.modal:not(.hidden)')) return;

@@ -59,8 +59,12 @@ type Bridge struct {
 	eventNotify chan struct{}
 	eventDone   chan struct{}
 
-	mediaUploadsMu sync.Mutex
-	mediaUploads   map[int64]struct{}
+	mediaEndpointMu sync.Mutex
+	mediaEndpoint   *MediaStreamEndpoint
+
+	streamsMu     sync.Mutex
+	activeStreams map[string]context.CancelFunc
+	streamSem     chan struct{}
 }
 
 func defaultTransport() *http.Transport {
@@ -85,17 +89,18 @@ func NewBridge(cfgStore *ConfigStore, lib PhotoLibrary) *Bridge {
 		lib = NewMockPhotoLibrary()
 	}
 	b := &Bridge{
-		cfgStore:     cfgStore,
-		lib:          lib,
-		status:       SyncStatus{Phase: "idle"},
-		previews:     map[string]previewRecord{},
-		previewPath:  filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
-		thumbCache:   newLocalThumbCache(160, 8<<20),
-		eventNotify:  make(chan struct{}, 1),
-		mediaUploads: map[int64]struct{}{},
+		cfgStore:      cfgStore,
+		lib:           lib,
+		status:        SyncStatus{Phase: "idle"},
+		previews:      map[string]previewRecord{},
+		previewPath:   filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
+		thumbCache:    newLocalThumbCache(160, 8<<20),
+		eventNotify:   make(chan struct{}, 1),
+		activeStreams: map[string]context.CancelFunc{},
+		streamSem:     make(chan struct{}, 8),
 	}
 	cfgStore.setOnChange(func(old, next Config) {
-		if old.HubURL != next.HubURL || old.AuthToken != next.AuthToken {
+		if old.HubURL != next.HubURL || old.AuthToken != next.AuthToken || old.SourceID != next.SourceID {
 			b.notifyEventLoop()
 		}
 	})

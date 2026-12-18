@@ -2,14 +2,15 @@ package bridge
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,8 +52,8 @@ func (b *Bridge) emitHubEvent(ev HubEvent) {
 // StartEventLoop starts a background goroutine that directly connects to the
 // Hub /api/v1/events stream (bypassing the WebView proxy, whose Android
 // WebResourceResponse buffers SSE chunks). It silently waits while no Hub is
-// configured, reconnects immediately when HubURL/AuthToken changes, and backs
-// off 1s -> 2s -> 5s on failures until ctx is canceled.
+// configured, reconnects immediately when HubURL/AuthToken/SourceID changes,
+// and backs off 1s -> 2s -> 5s on failures until ctx is canceled.
 func (b *Bridge) StartEventLoop(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -72,6 +73,7 @@ func (b *Bridge) eventLoop(ctx context.Context) {
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
+			b.cancelAllMediaStreams()
 			return
 		}
 		cfg := b.Config()
@@ -80,6 +82,7 @@ func (b *Bridge) eventLoop(ctx context.Context) {
 			attempt = 0
 			select {
 			case <-ctx.Done():
+				b.cancelAllMediaStreams()
 				return
 			case <-b.eventNotify:
 				continue
@@ -96,6 +99,7 @@ func (b *Bridge) eventLoop(ctx context.Context) {
 		case <-ctx.Done():
 			cancel()
 			<-result
+			b.cancelAllMediaStreams()
 			return
 		case <-b.eventNotify:
 			// Configuration changed: close the old stream and reconnect now.
@@ -106,6 +110,7 @@ func (b *Bridge) eventLoop(ctx context.Context) {
 		case err := <-result:
 			cancel()
 			if ctx.Err() != nil {
+				b.cancelAllMediaStreams()
 				return
 			}
 			if err != nil && err != context.Canceled {
@@ -121,6 +126,7 @@ func (b *Bridge) eventLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			b.cancelAllMediaStreams()
 			return
 		case <-b.eventNotify:
 			// Config changed during backoff: reconnect immediately.
@@ -136,7 +142,14 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 	if base == "" {
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/v1/events", nil)
+	eventsURL := base + "/api/v1/events"
+	if strings.TrimSpace(cfg.SourceID) != "" {
+		q := url.Values{}
+		q.Set("client", "mobile")
+		q.Set("source_id", cfg.SourceID)
+		eventsURL += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, eventsURL, nil)
 	if err != nil {
 		return err
 	}
@@ -166,8 +179,11 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 			}
 			hubEv := HubEvent{Event: ev, Data: strings.Join(dataLines, "\n")}
 			b.emitHubEvent(hubEv)
-			if ev == "media.requested" {
-				b.handleMediaRequestedEvent(hubEv)
+			switch ev {
+			case "media.stream_request":
+				b.handleMediaStreamRequestEvent(hubEv)
+			case "media.stream_cancel":
+				b.handleMediaStreamCancelEvent(hubEv)
 			}
 		}
 		event = ""
@@ -205,8 +221,6 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 	return ctx.Err()
 }
 
-const maxMediaExportBytes = int64(256 << 20)
-
 type hubSSEPayload struct {
 	Type     string          `json:"type"`
 	SourceID string          `json:"source_id"`
@@ -214,161 +228,257 @@ type hubSSEPayload struct {
 	Data     json.RawMessage `json:"data"`
 }
 
-type mediaRequestedPayload struct {
+type mediaStreamRequestPayload struct {
+	StreamID  string `json:"stream_id"`
 	SourceID  string `json:"source_id"`
-	RequestID string `json:"request_id"`
 	AssetID   int64  `json:"asset_id"`
 	AssetKey  string `json:"asset_key"`
 	MediaType string `json:"media_type"`
 	Filename  string `json:"filename"`
+	Method    string `json:"method"`
+	Range     string `json:"range"`
 }
 
-func (b *Bridge) handleMediaRequestedEvent(ev HubEvent) {
+type mediaStreamCancelPayload struct {
+	StreamID string `json:"stream_id"`
+	SourceID string `json:"source_id"`
+}
+
+var loopbackStreamClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          8,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: 0,
+	},
+}
+
+func (b *Bridge) ensureMediaServer(ctx context.Context) (MediaStreamEndpoint, error) {
+	b.mediaEndpointMu.Lock()
+	defer b.mediaEndpointMu.Unlock()
+	if b.mediaEndpoint != nil {
+		return *b.mediaEndpoint, nil
+	}
+	provider, ok := b.lib.(MediaStreamProvider)
+	if !ok {
+		return MediaStreamEndpoint{}, errors.New("当前手机端不支持原媒体流服务")
+	}
+	ep, err := provider.StartMediaServer(ctx)
+	if err != nil {
+		return MediaStreamEndpoint{}, err
+	}
+	if strings.TrimSpace(ep.BaseURL) == "" || strings.TrimSpace(ep.Token) == "" {
+		return MediaStreamEndpoint{}, errors.New("原生媒体流服务返回了无效地址")
+	}
+	b.mediaEndpoint = &ep
+	return ep, nil
+}
+
+func (b *Bridge) handleMediaStreamRequestEvent(ev HubEvent) {
 	var sse hubSSEPayload
 	if err := json.Unmarshal([]byte(ev.Data), &sse); err != nil {
 		return
 	}
-	var req mediaRequestedPayload
-	_ = json.Unmarshal(sse.Data, &req)
+	var req mediaStreamRequestPayload
+	if err := json.Unmarshal(sse.Data, &req); err != nil {
+		return
+	}
 	sourceID := sse.SourceID
 	if sourceID == "" {
 		sourceID = req.SourceID
 	}
-	// Always read the live config: SourceID is written only on first sync and
-	// does not restart the SSE stream (HubURL/AuthToken are unchanged).
 	cfg := b.Config()
 	if sourceID == "" || sourceID != cfg.SourceID {
 		return
 	}
-	assetID := sse.AssetID
-	if assetID == 0 {
-		assetID = req.AssetID
-	}
-	if assetID == 0 || req.AssetKey == "" {
+	if req.StreamID == "" || req.AssetKey == "" {
 		return
 	}
-	b.mediaUploadsMu.Lock()
-	if b.mediaUploads == nil {
-		b.mediaUploads = map[int64]struct{}{}
+	req.SourceID = sourceID
+	if req.AssetID == 0 {
+		req.AssetID = sse.AssetID
 	}
-	if _, busy := b.mediaUploads[assetID]; busy {
-		b.mediaUploadsMu.Unlock()
-		return
-	}
-	b.mediaUploads[assetID] = struct{}{}
-	b.mediaUploadsMu.Unlock()
 
-	// Snapshot config + request payload for the async upload.
-	uploadCfg := cfg
-	uploadReq := req
-	uploadReq.SourceID = sourceID
-	uploadReq.AssetID = assetID
+	b.streamsMu.Lock()
+	if b.activeStreams == nil {
+		b.activeStreams = map[string]context.CancelFunc{}
+	}
+	if _, exists := b.activeStreams[req.StreamID]; exists {
+		b.streamsMu.Unlock()
+		return
+	}
+	streamCtx, cancel := context.WithCancel(context.Background())
+	b.activeStreams[req.StreamID] = cancel
+	b.streamsMu.Unlock()
+
 	go func() {
 		defer func() {
-			b.mediaUploadsMu.Lock()
-			delete(b.mediaUploads, assetID)
-			b.mediaUploadsMu.Unlock()
+			cancel()
+			b.streamsMu.Lock()
+			delete(b.activeStreams, req.StreamID)
+			b.streamsMu.Unlock()
 		}()
-		b.uploadRequestedMedia(uploadCfg, uploadReq)
+		select {
+		case b.streamSem <- struct{}{}:
+			defer func() { <-b.streamSem }()
+		case <-streamCtx.Done():
+			return
+		}
+		b.runMediaStream(streamCtx, cfg, req)
 	}()
 }
 
-func (b *Bridge) uploadRequestedMedia(cfg Config, req mediaRequestedPayload) {
-	fail := func(msg string) {
-		b.reportMediaError(cfg, req.SourceID, req.AssetID, req.RequestID, msg)
-	}
-	exporter, ok := b.lib.(MediaExporter)
-	if !ok {
-		fail("当前手机端不支持原视频导出")
+func (b *Bridge) handleMediaStreamCancelEvent(ev HubEvent) {
+	var sse hubSSEPayload
+	if err := json.Unmarshal([]byte(ev.Data), &sse); err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	exported, err := exporter.ExportMedia(ctx, ExportMediaRequest{
-		LocalID:   req.AssetKey,
-		MediaType: req.MediaType,
-		MaxBytes:  maxMediaExportBytes,
-	})
-	if err != nil {
-		fail(err.Error())
+	var payload mediaStreamCancelPayload
+	_ = json.Unmarshal(sse.Data, &payload)
+	streamID := payload.StreamID
+	if streamID == "" {
 		return
 	}
-	if exported.Path != "" {
-		defer os.Remove(exported.Path)
-	}
-	if exported.Path == "" {
-		fail("导出文件路径为空")
-		return
-	}
-	if exported.Size > maxMediaExportBytes {
-		fail(fmt.Sprintf("原文件超过 %d MB 上限", maxMediaExportBytes>>20))
-		return
-	}
-	f, err := os.Open(exported.Path)
-	if err != nil {
-		fail(err.Error())
-		return
-	}
-	defer f.Close()
-
-	base := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
-	endpoint := fmt.Sprintf("%s/api/v1/mobile/%s/assets/%d/media", base, url.PathEscape(req.SourceID), req.AssetID)
-	q := url.Values{}
-	if req.RequestID != "" {
-		q.Set("request_id", req.RequestID)
-	}
-	if encoded := q.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, f)
-	if err != nil {
-		fail(err.Error())
-		return
-	}
-	if cfg.AuthToken != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
-	}
-	mimeType := strings.TrimSpace(exported.MimeType)
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	httpReq.Header.Set("Content-Type", mimeType)
-	if exported.Size > 0 {
-		httpReq.ContentLength = exported.Size
-	} else if st, serr := f.Stat(); serr == nil {
-		httpReq.ContentLength = st.Size()
-	}
-	client := &http.Client{Transport: b.currentTransport(), Timeout: 3 * time.Minute}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		fail(err.Error())
-		return
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		fail(fmt.Sprintf("上传原文件失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	b.streamsMu.Lock()
+	cancel := b.activeStreams[streamID]
+	b.streamsMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
-func (b *Bridge) reportMediaError(cfg Config, sourceID string, assetID int64, requestID, message string) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
-	if base == "" {
+func (b *Bridge) cancelAllMediaStreams() {
+	b.streamsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(b.activeStreams))
+	for _, c := range b.activeStreams {
+		cancels = append(cancels, c)
+	}
+	b.streamsMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
+func (b *Bridge) runMediaStream(ctx context.Context, cfg Config, req mediaStreamRequestPayload) {
+	reqCfg := cfg
+	if req.SourceID != "" {
+		reqCfg.SourceID = req.SourceID
+	}
+	fail := func(msg string) {
+		b.pushStreamErrorWithSource(ctx, reqCfg, req.SourceID, req.StreamID, msg)
+	}
+	endpoint, err := b.ensureMediaServer(ctx)
+	if err != nil {
+		fail(err.Error())
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"request_id": requestID, "error": message})
-	endpoint := fmt.Sprintf("%s/api/v1/mobile/%s/assets/%d/media-error", base, url.PathEscape(sourceID), assetID)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	localURL := strings.TrimRight(endpoint.BaseURL, "/") + "/media?localId=" + url.QueryEscape(req.AssetKey)
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method != http.MethodHead {
+		method = http.MethodGet
+	}
+	localReq, err := http.NewRequestWithContext(ctx, method, localURL, nil)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	localReq.Header.Set("X-Stream-Token", endpoint.Token)
+	if req.Range != "" {
+		localReq.Header.Set("Range", req.Range)
+	}
+	localResp, err := loopbackStreamClient.Do(localReq)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	defer localResp.Body.Close()
+
+	status := localResp.StatusCode
+	errMsg := ""
+	noBody := method == http.MethodHead || status >= 400
+	if status >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(localResp.Body, 4096))
+		errMsg = strings.TrimSpace(string(body))
+		if errMsg == "" {
+			errMsg = http.StatusText(status)
+		}
+	}
+	pushURL := fmt.Sprintf("%s/api/v1/mobile/%s/streams/%s",
+		strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/"),
+		url.PathEscape(req.SourceID), url.PathEscape(req.StreamID))
+	var body io.Reader = http.NoBody
+	contentLength := int64(0)
+	if !noBody {
+		body = localResp.Body
+		contentLength = localResp.ContentLength
+	}
+	pushReq, err := http.NewRequestWithContext(ctx, http.MethodPost, pushURL, body)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if cfg.AuthToken != "" {
+		pushReq.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
+	}
+	pushReq.Header.Set("Content-Type", "application/octet-stream")
+	pushReq.Header.Set("X-Stream-Status", strconv.Itoa(status))
+	if ct := localResp.Header.Get("Content-Type"); ct != "" {
+		pushReq.Header.Set("X-Stream-Content-Type", ct)
+	}
+	if cl := localResp.Header.Get("Content-Length"); cl != "" {
+		pushReq.Header.Set("X-Stream-Content-Length", cl)
+	} else if localResp.ContentLength >= 0 {
+		pushReq.Header.Set("X-Stream-Content-Length", strconv.FormatInt(localResp.ContentLength, 10))
+	}
+	if cr := localResp.Header.Get("Content-Range"); cr != "" {
+		pushReq.Header.Set("X-Stream-Content-Range", cr)
+	}
+	if ar := localResp.Header.Get("Accept-Ranges"); ar != "" {
+		pushReq.Header.Set("X-Stream-Accept-Ranges", ar)
+	}
+	if errMsg != "" {
+		pushReq.Header.Set("X-Stream-Error", errMsg)
+	}
+	if noBody {
+		pushReq.Header.Set("X-Stream-No-Body", "1")
+		pushReq.ContentLength = 0
+	} else if contentLength >= 0 {
+		pushReq.ContentLength = contentLength
+	} else {
+		pushReq.ContentLength = -1
+	}
+	client := &http.Client{Transport: b.currentTransport()}
+	resp, err := client.Do(pushReq)
 	if err != nil {
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+}
+
+func (b *Bridge) pushStreamErrorWithSource(ctx context.Context, cfg Config, sourceID, streamID, message string) {
+	if ctx.Err() != nil || strings.TrimSpace(streamID) == "" {
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	target := fmt.Sprintf("%s/api/v1/mobile/%s/streams/%s", base, url.PathEscape(sourceID), url.PathEscape(streamID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, http.NoBody)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
 	if cfg.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.AuthToken)
 	}
-	client := &http.Client{Transport: b.currentTransport(), Timeout: 30 * time.Second}
+	req.Header.Set("X-Stream-Status", "502")
+	req.Header.Set("X-Stream-Error", message)
+	req.Header.Set("X-Stream-No-Body", "1")
+	req.ContentLength = 0
+	client := &http.Client{Transport: b.currentTransport()}
 	resp, err := client.Do(req)
 	if err == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

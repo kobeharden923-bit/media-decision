@@ -1182,179 +1182,292 @@ func TestServerCloseStopsMobileSyncTimers(t *testing.T) {
 	e.srv.Close() // idempotent
 }
 
-func TestMobileMediaCacheRequestUploadRangeAndError(t *testing.T) {
+func setupMobileAsset(t *testing.T, e *testEnv, name, key string, mediaType string, fingerprint string) (protocol.Source, int64) {
+	t.Helper()
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": name, "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 91,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: key, RelPath: "DCIM/" + key, Filename: key,
+			MediaType: mediaType, Size: 1000, Mtime: 1700000000, Fingerprint: fingerprint,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var syncRes mobileSyncResponse
+	decodeJSONBody(t, rec, &syncRes)
+	assetID := syncRes.AssetMap[key].ID
+	if assetID == 0 {
+		t.Fatalf("missing synced asset id: %+v", syncRes)
+	}
+	return src, assetID
+}
+
+func TestMobilePresenceAndStreamAvailability(t *testing.T) {
 	e := newEnv(t, defaultRT(t))
 	ch, unsub := e.broker.Subscribe()
 	defer unsub()
 	col := collectEvents(ch)
+	src, assetID := setupMobileAsset(t, e, "presence-phone", "p.mp4", "video", "fp-presence")
 
-	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "media-phone", "kind": "mobile"}, nil)
-	mustStatus(t, rec, 201)
-	var src protocol.Source
-	decodeJSONBody(t, rec, &src)
-	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
-		SeenGeneration: 77,
-		Assets: []protocol.MobileAsset{{
-			AssetKey: "video.mp4", RelPath: "DCIM/video.mp4", Filename: "video.mp4",
-			MediaType: "video", Size: 16, Mtime: 1700000000,
-		}},
-	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest("GET", "http://example.test/api/v1/events?client=mobile&source_id="+src.ID, nil).WithContext(ctx)
+	req.RemoteAddr = "127.0.0.1:12345"
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		e.handler.ServeHTTP(rec, req)
+		close(done)
+	}()
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		list := eventsOfType(evs, "mobile.presence", src.ID)
+		if len(list) == 0 {
+			return false
+		}
+		data := eventDataObject(t, list[len(list)-1])
+		return data["online"] == true
+	})
+	_ = evs
+	rec = e.do("GET", "/api/v1/sources", nil, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
-	decodeJSONBody(t, rec, &syncRes)
-	assetID := syncRes.AssetMap["video.mp4"].ID
-	if assetID == 0 {
-		t.Fatalf("missing synced asset id: %+v", syncRes)
+	var sources []protocol.Source
+	decodeJSONBody(t, rec, &sources)
+	foundOnline := false
+	for _, s := range sources {
+		if s.ID == src.ID && s.Online {
+			foundOnline = true
+		}
 	}
-
-	// Not cached yet: detail false / media 404 media_not_cached.
+	if !foundOnline {
+		t.Fatalf("source should report online: %+v", sources)
+	}
 	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", assetID), nil, nil)
 	mustStatus(t, rec, 200)
 	var detail protocol.Asset
 	decodeJSONBody(t, rec, &detail)
-	if detail.MediaCached {
-		t.Fatal("new mobile asset should not be media_cached")
-	}
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
-	mustStatus(t, rec, 404)
-	if !strings.Contains(rec.Body.String(), "media_not_cached") {
-		t.Fatalf("404 body: %s", rec.Body.String())
+	if !detail.StreamAvailable {
+		t.Fatal("mobile asset should report stream_available while online")
 	}
 
-	// request-media emits media.requested and returns 202.
-	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", assetID), map[string]any{}, nil)
-	mustStatus(t, rec, 202)
-	var reqRes map[string]any
-	decodeJSONBody(t, rec, &reqRes)
-	if reqRes["status"] != "requested" || reqRes["request_id"] == "" || reqRes["request_id"] == nil {
-		t.Fatalf("request-media response: %+v", reqRes)
+	// Offline after SSE disconnect.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mobile SSE handler did not stop")
 	}
-	requestID := reqRes["request_id"].(string)
-	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
-		return len(eventsOfType(evs, "media.requested", src.ID)) >= 1
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		list := eventsOfType(evs, "mobile.presence", src.ID)
+		if len(list) == 0 {
+			return false
+		}
+		data := eventDataObject(t, list[len(list)-1])
+		return data["online"] == false
 	})
-	reqEv := eventsOfType(evs, "media.requested", src.ID)[0]
-	reqData := eventDataObject(t, reqEv)
-	if reqEv.AssetID != assetID || reqData["request_id"] != requestID || reqData["asset_key"] != "video.mp4" ||
-		reqData["media_type"] != "video" || reqData["filename"] != "video.mp4" {
-		t.Fatalf("media.requested event wrong: ev=%+v data=%+v", reqEv, reqData)
-	}
-
-	// Stream original bytes into mobile media upload endpoint.
-	payload := "0123456789abcdef"
-	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media?request_id=%s", src.ID, assetID, requestID),
-		[]byte(payload), map[string]string{"Content-Type": "video/mp4"})
-	mustStatus(t, rec, 200)
-	var upRes map[string]any
-	decodeJSONBody(t, rec, &upRes)
-	if int64(upRes["size"].(float64)) != int64(len(payload)) || upRes["media_url"] != fmt.Sprintf("/api/v1/assets/%d/media", assetID) {
-		t.Fatalf("media upload response: %+v", upRes)
-	}
-	evs = waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
-		return len(eventsOfType(evs, "media.ready", src.ID)) >= 1
-	})
-	readyData := eventDataObject(t, eventsOfType(evs, "media.ready", src.ID)[0])
-	if readyData["request_id"] != requestID || int(readyData["asset_id"].(float64)) != int(assetID) ||
-		int64(readyData["size"].(float64)) != int64(len(payload)) {
-		t.Fatalf("media.ready data wrong: %+v", readyData)
-	}
-
-	// Detail now reports media_cached and request-media becomes ready.
 	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", assetID), nil, nil)
 	mustStatus(t, rec, 200)
+	detail = protocol.Asset{}
 	decodeJSONBody(t, rec, &detail)
-	if !detail.MediaCached {
-		t.Fatal("asset should be media_cached after upload")
+	if detail.StreamAvailable {
+		t.Fatal("mobile asset should not be stream_available while offline")
 	}
-	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", assetID), map[string]any{}, nil)
-	mustStatus(t, rec, 200)
-	decodeJSONBody(t, rec, &reqRes)
-	if reqRes["status"] != "ready" || reqRes["cached"] != true {
-		t.Fatalf("cached request-media: %+v", reqRes)
-	}
-
-	// Range request is served with 206 and exact bytes.
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, map[string]string{"Range": "bytes=0-3"})
-	mustStatus(t, rec, 206)
-	if rec.Body.String() != "0123" {
-		t.Fatalf("range body=%q", rec.Body.String())
-	}
-	if !strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 0-3/16") {
-		t.Fatalf("content-range=%q", rec.Header().Get("Content-Range"))
-	}
-	if !strings.Contains(rec.Header().Get("Content-Type"), "video/mp4") {
-		t.Fatalf("content-type=%q", rec.Header().Get("Content-Type"))
-	}
-
-	// media-error emits media.failed.
-	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media-error", src.ID, assetID),
-		map[string]any{"request_id": "req-err", "error": "phone export failed"}, nil)
-	mustStatus(t, rec, 200)
-	evs = waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
-		return len(eventsOfType(evs, "media.failed", src.ID)) >= 1
-	})
-	failedData := eventDataObject(t, eventsOfType(evs, "media.failed", src.ID)[0])
-	if failedData["request_id"] != "req-err" || failedData["error"] != "phone export failed" || int(failedData["asset_id"].(float64)) != int(assetID) {
-		t.Fatalf("media.failed data wrong: %+v", failedData)
-	}
-
-	// Local source request-media is immediately ready.
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "photo.jpg"), []byte("local-jpeg"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rec = e.do("POST", "/api/v1/sources", map[string]any{"name": "media-local", "kind": "local", "root_path": root}, nil)
-	mustStatus(t, rec, 201)
-	var localSrc protocol.Source
-	decodeJSONBody(t, rec, &localSrc)
-	rec = e.do("POST", "/api/v1/sources/"+localSrc.ID+"/scan", nil, nil)
-	mustStatus(t, rec, 200)
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&page_size=10", localSrc.ID), nil, nil)
-	mustStatus(t, rec, 200)
-	var page protocol.AssetPage
-	decodeJSONBody(t, rec, &page)
-	if len(page.Items) != 1 {
-		t.Fatalf("local assets=%d", len(page.Items))
-	}
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", page.Items[0].ID), nil, nil)
-	mustStatus(t, rec, 200)
-	var localDetail protocol.Asset
-	decodeJSONBody(t, rec, &localDetail)
-	if !localDetail.MediaCached {
-		t.Fatal("local existing asset should report media_cached")
-	}
-	rec = e.do("POST", fmt.Sprintf("/api/v1/assets/%d/request-media", page.Items[0].ID), map[string]any{}, nil)
-	mustStatus(t, rec, 200)
-	decodeJSONBody(t, rec, &reqRes)
-	if reqRes["status"] != "ready" || reqRes["cached"] != true {
-		t.Fatalf("local request-media: %+v", reqRes)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
+	mustStatus(t, rec, 503)
+	if !strings.Contains(rec.Body.String(), "mobile_offline") {
+		t.Fatalf("offline media body: %s", rec.Body.String())
 	}
 }
 
-func TestMobileMediaUploadTooLarge(t *testing.T) {
+func TestMobileStreamingProxyGETHEADRangeETagAndCancel(t *testing.T) {
 	e := newEnv(t, defaultRT(t))
-	cacheDir := t.TempDir()
-	cache := media.NewMediaCache(cacheDir)
-	cache.MaxFileBytes = 8
-	e.srv.MediaCache = cache
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+	src, assetID := setupMobileAsset(t, e, "stream-phone", "clip.mp4", "video", "fp-stream")
+	payload := make([]byte, 1000)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
 
-	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "small-phone", "kind": "mobile"}, nil)
-	mustStatus(t, rec, 201)
-	var src protocol.Source
-	decodeJSONBody(t, rec, &src)
-	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
-		SeenGeneration: 78,
-		Assets: []protocol.MobileAsset{{
-			AssetKey: "big.mp4", RelPath: "DCIM/big.mp4", Filename: "big.mp4",
-			MediaType: "video", Size: 9, Mtime: 1700000000,
-		}},
-	}, nil)
-	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
-	decodeJSONBody(t, rec, &syncRes)
-	assetID := syncRes.AssetMap["big.mp4"].ID
-	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/media", src.ID, assetID), []byte("123456789"), map[string]string{"Content-Type": "video/mp4"})
-	mustStatus(t, rec, 413)
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
-	mustStatus(t, rec, 404)
+	// Directly register a phone connection for streaming tests.
+	e.srv.registerMobileConn(src.ID)
+	registered := true
+	defer func() {
+		if registered {
+			e.srv.unregisterMobileConn(src.ID)
+		}
+	}()
+	streamReqCount := func() int {
+		return len(eventsOfType(col.snapshot(), "media.stream_request", src.ID))
+	}
+	lastStreamReq := func() (protocol.SSEEvent, map[string]any) {
+		evs := eventsOfType(col.snapshot(), "media.stream_request", src.ID)
+		if len(evs) == 0 {
+			t.Fatal("no media.stream_request event")
+		}
+		ev := evs[len(evs)-1]
+		return ev, eventDataObject(t, ev)
+	}
+
+	// 1) Full GET 200.
+	mediaCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		mediaCh <- e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
+	}()
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.stream_request", src.ID)) >= 1
+	})
+	_, reqData := lastStreamReq()
+	streamID, _ := reqData["stream_id"].(string)
+	if streamID == "" || reqData["asset_key"] != "clip.mp4" || reqData["method"] != "GET" || reqData["range"] != "" {
+		t.Fatalf("stream request payload wrong: %+v", reqData)
+	}
+	pushRec := e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/streams/%s", src.ID, streamID), payload, map[string]string{
+		"Content-Type":            "application/octet-stream",
+		"X-Stream-Status":         "200",
+		"X-Stream-Content-Type":   "video/mp4",
+		"X-Stream-Content-Length": "1000",
+		"X-Stream-Accept-Ranges":  "bytes",
+	})
+	mustStatus(t, pushRec, 200)
+	mediaRec := <-mediaCh
+	mustStatus(t, mediaRec, 200)
+	if !bytes.Equal(mediaRec.Body.Bytes(), payload) {
+		t.Fatalf("full GET body mismatch len=%d", mediaRec.Body.Len())
+	}
+	if mediaRec.Header().Get("Content-Length") != "1000" || mediaRec.Header().Get("Accept-Ranges") != "bytes" ||
+		!strings.Contains(mediaRec.Header().Get("Content-Type"), "video/mp4") ||
+		mediaRec.Header().Get("ETag") == "" || !strings.Contains(mediaRec.Header().Get("Cache-Control"), "max-age=60") {
+		t.Fatalf("full GET headers wrong: %+v", mediaRec.Header())
+	}
+
+	// 2) Range GET 206.
+	go func() {
+		mediaCh <- e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, map[string]string{"Range": "bytes=100-199"})
+	}()
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.stream_request", src.ID)) >= 2
+	})
+	_, reqData = lastStreamReq()
+	if reqData["range"] != "bytes=100-199" || reqData["method"] != "GET" {
+		t.Fatalf("range stream request wrong: %+v", reqData)
+	}
+	streamID, _ = reqData["stream_id"].(string)
+	pushRec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/streams/%s", src.ID, streamID), payload[100:200], map[string]string{
+		"Content-Type":            "application/octet-stream",
+		"X-Stream-Status":         "206",
+		"X-Stream-Content-Type":   "video/mp4",
+		"X-Stream-Content-Length": "100",
+		"X-Stream-Content-Range":  "bytes 100-199/1000",
+		"X-Stream-Accept-Ranges":  "bytes",
+	})
+	mustStatus(t, pushRec, 200)
+	mediaRec = <-mediaCh
+	mustStatus(t, mediaRec, 206)
+	if !bytes.Equal(mediaRec.Body.Bytes(), payload[100:200]) {
+		t.Fatalf("range body mismatch len=%d", mediaRec.Body.Len())
+	}
+	if mediaRec.Header().Get("Content-Range") != "bytes 100-199/1000" || mediaRec.Header().Get("Content-Length") != "100" ||
+		!strings.Contains(mediaRec.Header().Get("Cache-Control"), "max-age=60") {
+		t.Fatalf("range headers wrong: %+v", mediaRec.Header())
+	}
+
+	// 3) HEAD with Range headers only (no body).
+	go func() {
+		mediaCh <- e.do("HEAD", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, map[string]string{"Range": "bytes=10-19"})
+	}()
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.stream_request", src.ID)) >= 3
+	})
+	_, reqData = lastStreamReq()
+	if reqData["method"] != "HEAD" || reqData["range"] != "bytes=10-19" {
+		t.Fatalf("HEAD stream request wrong: %+v", reqData)
+	}
+	streamID, _ = reqData["stream_id"].(string)
+	pushRec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/streams/%s", src.ID, streamID), nil, map[string]string{
+		"X-Stream-Status":         "206",
+		"X-Stream-Content-Type":   "video/mp4",
+		"X-Stream-Content-Length": "10",
+		"X-Stream-Content-Range":  "bytes 10-19/1000",
+		"X-Stream-Accept-Ranges":  "bytes",
+		"X-Stream-No-Body":        "1",
+	})
+	mustStatus(t, pushRec, 200)
+	mediaRec = <-mediaCh
+	mustStatus(t, mediaRec, 206)
+	if mediaRec.Body.Len() != 0 || mediaRec.Header().Get("Content-Range") != "bytes 10-19/1000" || mediaRec.Header().Get("Content-Length") != "10" {
+		t.Fatalf("HEAD response wrong body=%d headers=%+v", mediaRec.Body.Len(), mediaRec.Header())
+	}
+
+	// 4) Non-Range ETag 304 shortcut must not emit media.stream_request.
+	before := streamReqCount()
+	rec := e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, map[string]string{"If-None-Match": `"fp-stream"`})
+	mustStatus(t, rec, 304)
+	if rec.Header().Get("ETag") != `"fp-stream"` || !strings.Contains(rec.Header().Get("Cache-Control"), "max-age=300") {
+		t.Fatalf("304 headers wrong: %+v", rec.Header())
+	}
+	if after := streamReqCount(); after != before {
+		t.Fatalf("ETag 304 woke phone: stream requests %d -> %d", before, after)
+	}
+
+	// 5) Browser abort while waiting -> media.stream_cancel published, stream removed.
+	before = streamReqCount()
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	abortReq := httptest.NewRequest("GET", fmt.Sprintf("http://example.test/api/v1/assets/%d/media", assetID), nil).WithContext(reqCtx)
+	abortReq.RemoteAddr = "127.0.0.1:12345"
+	abortRec := httptest.NewRecorder()
+	abortDone := make(chan struct{})
+	go func() {
+		e.handler.ServeHTTP(abortRec, abortReq)
+		close(abortDone)
+	}()
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.stream_request", src.ID)) >= before+1
+	})
+	_, reqData = lastStreamReq()
+	abortStreamID := reqData["stream_id"].(string)
+	cancelReq()
+	select {
+	case <-abortDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("aborted media handler did not return")
+	}
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		for _, ev := range eventsOfType(evs, "media.stream_cancel", src.ID) {
+			data := eventDataObject(t, ev)
+			if data["stream_id"] == abortStreamID {
+				return true
+			}
+		}
+		return false
+	})
+	_ = evs
+	// Push after cancel is 410 Gone.
+	late := e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/streams/%s", src.ID, abortStreamID), []byte("x"), map[string]string{
+		"Content-Type": "application/octet-stream", "X-Stream-Status": "200", "X-Stream-No-Body": "1",
+	})
+	mustStatus(t, late, 410)
+
+	// 6) Disconnect during pending request fails fast with offline 503.
+	before = streamReqCount()
+	pendingCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		pendingCh <- e.do("GET", fmt.Sprintf("/api/v1/assets/%d/media", assetID), nil, nil)
+	}()
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "media.stream_request", src.ID)) >= before+1
+	})
+	e.srv.unregisterMobileConn(src.ID)
+	registered = false
+	select {
+	case pendingRec := <-pendingCh:
+		mustStatus(t, pendingRec, 503)
+		if !strings.Contains(pendingRec.Body.String(), "mobile_offline") {
+			t.Fatalf("pending offline body: %s", pendingRec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending stream was not failed on offline")
+	}
 }

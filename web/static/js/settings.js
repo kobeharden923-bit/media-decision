@@ -19,8 +19,6 @@ function renderSettingsBody() {
   const body = document.getElementById('settingsBody');
   if (!body) return;
   const s = state.settings || {};
-  const lan = state.lanUrls || [];
-  const token = state.pairingToken || '';
   body.innerHTML = `
     <div class="settings-grid">
       <div class="settings-section-title span-2">决策模型（筛选）</div>
@@ -70,8 +68,27 @@ function renderSettingsBody() {
       <button id="testDecisionBtn" class="btn btn-soft" type="button">测试连接</button>
       <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存配置</button>
     </div>
-    <div id="testConnResult" class="test-result hidden"></div>
-    <div id="pairingSection" class="settings-section-title">手机 App 配对（扫码自动连接）</div>
+    <div id="testConnResult" class="test-result hidden"></div>`;
+}
+
+function renderPairBody() {
+  const body = document.getElementById('pairBody');
+  if (!body) return;
+  const lan = state.lanUrls || [];
+  const token = state.pairingToken || '';
+  const mobiles = (state.sources || []).filter((s) => s.kind === 'mobile');
+  const mobileRows = mobiles.length
+    ? mobiles.map((m) => `<div class="pairing-row">
+        <span style="flex:1;font-size:12px;font-weight:600;color:var(--text)">${escapeHtml(m.name)}</span>
+        <span class="badge ${m.online ? 'badge-kept' : 'badge-muted'}">${m.online ? '在线' : '离线'}</span>
+      </div>`).join('')
+    : '<div class="muted" style="font-size:11px">尚未连接手机源，请在手机 App 或 sim-mobile 中完成首次同步。</div>';
+  body.innerHTML = `
+    <div class="pairing-box">
+      <div style="font-size:11px;font-weight:600;color:var(--text-secondary)">手机端实时在线状态</div>
+      ${mobileRows}
+    </div>
+    <div class="settings-section-title">手机 App 配对（扫码自动连接）</div>
     <div class="pairing-box">
       ${lan.length ? `
         <div class="pairing-qr-wrap">
@@ -139,15 +156,23 @@ export async function loadSettings() {
   }
 }
 
-async function openSettingsModal(scrollToPairing = false) {
+async function openSettingsModal() {
   document.getElementById('settingsModal')?.classList.remove('hidden');
   await loadSettings();
   renderSettingsBody();
-  if (scrollToPairing) {
-    requestAnimationFrame(() => {
-      document.getElementById('pairingSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
+}
+
+async function openPairModal() {
+  document.getElementById('pairModal')?.classList.remove('hidden');
+  await loadSettings();
+  try {
+    const list = await api('/api/v1/sources');
+    state.sources = Array.isArray(list) ? list : [];
+    emit('sources-loaded');
+  } catch (err) {
+    console.error('loadSources for pairing failed', err);
   }
+  renderPairBody();
 }
 
 async function saveSettings() {
@@ -222,15 +247,17 @@ function openTokenModal() {
 }
 
 export function initSettings() {
-  document.getElementById('openSettingsBtn')?.addEventListener('click', () => openSettingsModal(false));
-  document.getElementById('openPairBtn')?.addEventListener('click', () => openSettingsModal(true));
+  document.getElementById('openSettingsBtn')?.addEventListener('click', () => openSettingsModal());
+  document.getElementById('openPairBtn')?.addEventListener('click', () => openPairModal());
   document.getElementById('settingsBody')?.addEventListener('click', (e) => {
     if (e.target.id === 'saveSettingsBtn') return saveSettings();
     if (e.target.id === 'testDecisionBtn') return testDecision();
+  });
+  document.getElementById('pairBody')?.addEventListener('click', (e) => {
     const copyBtn = e.target.closest('[data-copy-value]');
     if (copyBtn) return copyText(copyBtn.dataset.copyValue);
   });
-  document.getElementById('settingsBody')?.addEventListener('change', (e) => {
+  document.getElementById('pairBody')?.addEventListener('change', (e) => {
     if (e.target.id !== 'pairingLanSelect') return;
     const chosen = e.target.value;
     const img = document.getElementById('pairingQrImg');
@@ -251,7 +278,17 @@ export function initSettings() {
   });
   window.addEventListener('decision-hub-auth-required', openTokenModal);
   on('settings-loaded', () => {
-    const modal = document.getElementById('settingsModal');
-    if (modal && !modal.classList.contains('hidden')) renderSettingsBody();
+    const sm = document.getElementById('settingsModal');
+    if (sm && !sm.classList.contains('hidden')) renderSettingsBody();
+    const pm = document.getElementById('pairModal');
+    if (pm && !pm.classList.contains('hidden')) renderPairBody();
+  });
+  on('mobile-presence-changed', () => {
+    const pm = document.getElementById('pairModal');
+    if (pm && !pm.classList.contains('hidden')) renderPairBody();
+  });
+  on('sources-loaded', () => {
+    const pm = document.getElementById('pairModal');
+    if (pm && !pm.classList.contains('hidden')) renderPairBody();
   });
 }

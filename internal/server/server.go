@@ -36,8 +36,6 @@ type Server struct {
 	HTTPClient  *http.Client
 
 	RequireAuthOnLocalhost bool
-	MediaCache             *media.MediaCache
-	mediaCacheMu           sync.Mutex
 
 	// Mobile sync aggregation windows (zero values use defaults).
 	MobileSyncIdleDelay        time.Duration
@@ -48,6 +46,12 @@ type Server struct {
 	mobileSyncClosed bool
 	mobileSync       map[string]*mobileSyncState
 	mobileSyncWG     sync.WaitGroup
+
+	mobileConnMu sync.Mutex
+	mobileConns  map[string]int
+
+	streamsMu sync.Mutex
+	streams   map[string]*pendingStream
 }
 
 type mobileSyncState struct {
@@ -82,6 +86,16 @@ func (s *Server) Close() {
 	}
 	s.mobileSyncMu.Unlock()
 	s.mobileSyncWG.Wait()
+	s.streamsMu.Lock()
+	pending := make([]*pendingStream, 0, len(s.streams))
+	for id, ps := range s.streams {
+		pending = append(pending, ps)
+		delete(s.streams, id)
+	}
+	s.streamsMu.Unlock()
+	for _, ps := range pending {
+		ps.markOffline()
+	}
 }
 
 func (s *Server) client() *http.Client {
@@ -89,21 +103,6 @@ func (s *Server) client() *http.Client {
 		return s.HTTPClient
 	}
 	return &http.Client{Timeout: 180 * time.Second}
-}
-
-func (s *Server) mediaCache() *media.MediaCache {
-	if s.MediaCache != nil {
-		return s.MediaCache
-	}
-	if s.Previewer == nil || s.Previewer.Dir == "" {
-		return nil
-	}
-	s.mediaCacheMu.Lock()
-	defer s.mediaCacheMu.Unlock()
-	if s.MediaCache == nil {
-		s.MediaCache = media.NewMediaCache(filepath.Join(s.Previewer.Dir, "media_cache"))
-	}
-	return s.MediaCache
 }
 
 // Handler returns the fully wired HTTP handler including CORS and auth.
@@ -150,7 +149,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/assets/{id}/thumb", s.handleAssetThumb)
 	mux.HandleFunc("GET /api/v1/assets/{id}/frames", s.handleAssetFrames)
 	mux.HandleFunc("GET /api/v1/assets/{id}/media", s.handleAssetMedia)
-	mux.HandleFunc("POST /api/v1/assets/{id}/request-media", s.handleRequestMedia)
 
 	// Rule sets
 	mux.HandleFunc("GET /api/v1/rulesets", s.handleListRuleSets)
@@ -173,8 +171,7 @@ func (s *Server) Handler() http.Handler {
 	// Mobile
 	mux.HandleFunc("POST /api/v1/mobile/{source_id}/sync", s.handleMobileSync)
 	mux.HandleFunc("POST /api/v1/mobile/{source_id}/assets/{asset_id}/frames", s.handleMobileFrames)
-	mux.HandleFunc("POST /api/v1/mobile/{source_id}/assets/{asset_id}/media", s.handleMobileMediaUpload)
-	mux.HandleFunc("POST /api/v1/mobile/{source_id}/assets/{asset_id}/media-error", s.handleMobileMediaError)
+	mux.HandleFunc("POST /api/v1/mobile/{source_id}/streams/{stream_id}", s.handleMobileStreamPush)
 	mux.HandleFunc("GET /api/v1/mobile/{source_id}/delete-intents", s.handleListDeleteIntents)
 	mux.HandleFunc("POST /api/v1/mobile/{source_id}/delete-intents/ack", s.handleMobileAck)
 

@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
 	"os"
@@ -143,16 +142,11 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 		case protocol.SourceKindLocal:
 			if asset.AbsPath != "" {
 				if st, err := os.Stat(asset.AbsPath); err == nil && !st.IsDir() {
-					asset.MediaCached = true
+					asset.StreamAvailable = true
 				}
 			}
 		case protocol.SourceKindMobile:
-			if cache := s.mediaCache(); cache != nil {
-				key := media.MediaCacheKey(asset.SourceID, asset.AssetKey, asset.Fingerprint)
-				if _, _, ok := cache.Get(key); ok {
-					asset.MediaCached = true
-				}
-			}
+			asset.StreamAvailable = s.IsMobileOnline(asset.SourceID)
 		}
 	}
 	writeJSON(w, http.StatusOK, asset)

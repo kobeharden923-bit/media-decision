@@ -79,6 +79,7 @@ type Source struct {
 	RootPath      string         `json:"root_path"`
 	ExcludeDirs   []string       `json:"exclude_dirs"`
 	DeviceInfo    map[string]any `json:"device_info,omitempty"`
+	Online        bool           `json:"online,omitempty"`
 	LastScannedAt *string        `json:"last_scanned_at,omitempty"`
 	CreatedAt     string         `json:"created_at"`
 	UpdatedAt     string         `json:"updated_at"`
@@ -154,7 +155,7 @@ type Asset struct {
 	SHA1Hash          string  `json:"sha1_hash,omitempty"`
 	PreviewKey        string  `json:"preview_key,omitempty"`
 	PreviewFrameCount int     `json:"preview_frame_count"`
-	MediaCached       bool    `json:"media_cached,omitempty"`
+	StreamAvailable   bool    `json:"stream_available,omitempty"`
 	State             string  `json:"state"`
 	SeenGeneration    int64   `json:"seen_generation"`
 	CreatedAt         string  `json:"created_at"`

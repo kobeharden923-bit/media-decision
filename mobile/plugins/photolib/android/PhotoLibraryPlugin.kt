@@ -7,6 +7,7 @@ import android.app.Fragment
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -20,9 +21,16 @@ import android.util.Base64
 import android.util.Size
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -42,7 +50,15 @@ class PhotoLibraryPlugin : MyGoPlugin {
         private const val COL_DURATION = "duration"
         private const val MAX_TRASH_BATCH = 200
         private val nextRequestCode = AtomicInteger(1)
+        private val streamLock = Any()
     }
+
+    @Volatile
+    private var mediaServerSocket: ServerSocket? = null
+
+    @Volatile
+    private var mediaServerEndpoint: JSONObject? = null
+    private val mediaStreamExecutor = Executors.newFixedThreadPool(8)
 
     private data class AssetMeta(
         val localId: String,
@@ -88,7 +104,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
             "listAlbums" -> listAlbums(reply)
             "scanAssets" -> scanAssets(args, reply)
             "getFrames" -> getFrames(args, reply)
-            "exportMedia" -> exportMedia(args, reply)
+            "startMediaServer" -> startMediaServer(reply)
             "trashAssets" -> trashAssets(args, reply)
             else -> reply.failure(PluginFailure("NoMethod", method))
         }
@@ -471,97 +487,244 @@ class PhotoLibraryPlugin : MyGoPlugin {
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
-    // MARK: - Export original media (stream to cache temp file, never base64)
+    // MARK: - Local loopback original media streaming server
 
-    private fun exportMedia(args: JSONObject, reply: PluginReply) {
-        val localId = args.optString("localId")
-        val maxBytes = args.optLong("maxBytes", 256L * 1024L * 1024L)
-        Thread {
-            var tmp: File? = null
+    private fun startMediaServer(reply: PluginReply) {
+        synchronized(streamLock) {
+            mediaServerEndpoint?.let {
+                reply.success(it)
+                return
+            }
             try {
-                val ctx = PluginHost.context
-                val parsed = parseLocalId(localId) ?: throw IllegalArgumentException("invalid localId: $localId")
-                val uri = contentUri(parsed.first, parsed.second)
-                val resolver = ctx.contentResolver
+                val server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+                val tokenBytes = ByteArray(16)
+                SecureRandom().nextBytes(tokenBytes)
+                val token = tokenBytes.joinToString("") { "%02x".format(it) }
+                val endpoint = JSONObject()
+                    .put("baseUrl", "http://127.0.0.1:${server.localPort}")
+                    .put("token", token)
+                mediaServerSocket = server
+                mediaServerEndpoint = endpoint
+                Thread {
+                    while (!server.isClosed) {
+                        try {
+                            val socket = server.accept()
+                            mediaStreamExecutor.execute { handleMediaStreamSocket(socket, token) }
+                        } catch (e: Exception) {
+                            if (server.isClosed) break
+                        }
+                    }
+                }.start()
+                reply.success(endpoint)
+            } catch (e: Exception) {
+                reply.failure(PluginFailure("MediaServerFailed", e.message ?: e.toString()))
+            }
+        }
+    }
 
-                var displayName = ""
+    private fun handleMediaStreamSocket(socket: Socket, token: String) {
+        try {
+            socket.soTimeout = 15000
+            socket.use { sock ->
+                val input = BufferedInputStream(sock.getInputStream())
+                val output = BufferedOutputStream(sock.getOutputStream())
+                val requestLine = readHttpLine(input)
+                if (requestLine.isNullOrBlank()) {
+                    writeEmptyResponse(output, 400, "Bad Request")
+                    return
+                }
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) {
+                    writeEmptyResponse(output, 400, "Bad Request")
+                    return
+                }
+                val method = parts[0].uppercase()
+                val target = parts[1]
+                val headers = HashMap<String, String>()
+                while (true) {
+                    val line = readHttpLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val idx = line.indexOf(':')
+                    if (idx > 0) {
+                        headers[line.substring(0, idx).trim().lowercase()] =
+                            line.substring(idx + 1).trim()
+                    }
+                }
+                if ((headers["x-stream-token"] ?: "") != token) {
+                    writeEmptyResponse(output, 403, "Forbidden")
+                    return
+                }
+                if (method != "GET" && method != "HEAD") {
+                    writeEmptyResponse(output, 405, "Method Not Allowed")
+                    return
+                }
+                val uri = Uri.parse("http://127.0.0.1$target")
+                if (uri.path != "/media") {
+                    writeEmptyResponse(output, 404, "Not Found")
+                    return
+                }
+                val localId = uri.getQueryParameter("localId") ?: ""
+                val parsed = parseLocalId(localId)
+                if (parsed == null) {
+                    writeEmptyResponse(output, 400, "Invalid localId")
+                    return
+                }
+                val contentUri = contentUri(parsed.first, parsed.second)
+                val resolver = PluginHost.context.contentResolver
                 var mimeType = if (parsed.first) "image/jpeg" else "video/mp4"
-                var knownSize = -1L
+                var querySize = -1L
                 resolver.query(
-                    uri,
+                    contentUri,
                     arrayOf(COL_NAME, "mime_type", COL_SIZE),
                     null, null, null,
                 )?.use { c ->
                     if (c.moveToFirst()) {
-                        val iName = c.getColumnIndex(COL_NAME)
-                        if (iName >= 0 && !c.isNull(iName)) displayName = c.getString(iName) ?: ""
                         val iMime = c.getColumnIndex("mime_type")
                         if (iMime >= 0 && !c.isNull(iMime)) {
                             val v = c.getString(iMime)
                             if (!v.isNullOrBlank()) mimeType = v
                         }
                         val iSize = c.getColumnIndex(COL_SIZE)
-                        if (iSize >= 0 && !c.isNull(iSize)) knownSize = c.getLong(iSize)
+                        if (iSize >= 0 && !c.isNull(iSize)) querySize = c.getLong(iSize)
                     }
                 }
-                if (knownSize > 0 && maxBytes > 0 && knownSize > maxBytes) {
-                    throw IllegalArgumentException("media size $knownSize exceeds max bytes $maxBytes")
+                val afd: AssetFileDescriptor? = resolver.openAssetFileDescriptor(contentUri, "r")
+                if (afd == null) {
+                    writeEmptyResponse(output, 404, "Not Found")
+                    return
                 }
-
-                val dir = File(ctx.cacheDir, "md-export")
-                if (!dir.exists()) dir.mkdirs()
-                val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
-                dir.listFiles()?.forEach { f ->
-                    if (f.isFile && f.lastModified() < cutoff) f.delete()
-                }
-
-                val rawExt = if (displayName.contains('.')) {
-                    displayName.substringAfterLast('.').lowercase().filter { it.isLetterOrDigit() }
-                } else {
-                    ""
-                }
-                val ext = if (rawExt.length in 1..10) {
-                    ".$rawExt"
-                } else if (mimeType.startsWith("video/")) {
-                    ".mp4"
-                } else {
-                    ".jpg"
-                }
-                val file = File.createTempFile("media-", ext, dir)
-                tmp = file
-                val input = resolver.openInputStream(uri)
-                    ?: throw IllegalStateException("cannot open input stream")
-                var total = 0L
-                val buf = ByteArray(64 * 1024)
-                FileOutputStream(file).use { output ->
-                    input.use { inp ->
-                        while (true) {
-                            val n = inp.read(buf)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            total += n
-                            if (maxBytes > 0 && total > maxBytes) {
-                                throw IllegalArgumentException("media size $total exceeds max bytes $maxBytes")
-                            }
-                            output.write(buf, 0, n)
+                try {
+                    var totalSize = -1L
+                    if (afd.length >= 0) {
+                        totalSize = afd.length
+                    } else if (afd.parcelFileDescriptor.statSize >= 0) {
+                        totalSize = afd.parcelFileDescriptor.statSize
+                    } else if (querySize >= 0) {
+                        totalSize = querySize
+                    }
+                    if (totalSize < 0) totalSize = 0
+                    var status = 200
+                    var start = 0L
+                    var end = if (totalSize > 0) totalSize - 1 else 0L
+                    var contentRange = ""
+                    val rangeHeader = headers["range"]
+                    if (!rangeHeader.isNullOrBlank()) {
+                        val range = parseRangeHeader(rangeHeader, totalSize)
+                        if (range == null) {
+                            val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                                "Content-Range: bytes */$totalSize\r\n" +
+                                "Connection: close\r\n\r\n"
+                            output.write(resp.toByteArray())
+                            output.flush()
+                            return
                         }
-                        output.flush()
+                        status = 206
+                        start = range.first
+                        end = range.second
+                        contentRange = "bytes $start-$end/$totalSize"
                     }
+                    val contentLen = if (totalSize <= 0) 0L else (end - start + 1)
+                    val sb = StringBuilder()
+                    sb.append("HTTP/1.1 ")
+                    sb.append(if (status == 206) "206 Partial Content" else "200 OK")
+                    sb.append("\r\n")
+                    sb.append("Content-Type: $mimeType\r\n")
+                    sb.append("Accept-Ranges: bytes\r\n")
+                    sb.append("Content-Length: $contentLen\r\n")
+                    if (contentRange.isNotEmpty()) sb.append("Content-Range: $contentRange\r\n")
+                    sb.append("Connection: close\r\n\r\n")
+                    output.write(sb.toString().toByteArray())
+                    output.flush()
+                    if (method == "HEAD" || contentLen <= 0) return
+                    val fis = afd.createInputStream()
+                    try {
+                        val targetPos = afd.startOffset + start
+                        try {
+                            fis.channel.position(targetPos)
+                        } catch (e: Exception) {
+                            var remaining = start
+                            val discard = ByteArray(64 * 1024)
+                            while (remaining > 0) {
+                                val skipped = fis.skip(remaining)
+                                if (skipped > 0) {
+                                    remaining -= skipped
+                                    continue
+                                }
+                                val want = minOf(discard.size.toLong(), remaining).toInt()
+                                val n = fis.read(discard, 0, want)
+                                if (n < 0) break
+                                if (n > 0) remaining -= n.toLong()
+                            }
+                        }
+                        val buf = ByteArray(64 * 1024)
+                        var remaining = contentLen
+                        while (remaining > 0) {
+                            val want = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = fis.read(buf, 0, want)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            output.flush()
+                            remaining -= n.toLong()
+                        }
+                    } finally {
+                        runCatching { fis.close() }
+                    }
+                } finally {
+                    runCatching { afd.close() }
                 }
-
-                val filename = if (displayName.isNotBlank()) displayName else file.name
-                reply.success(
-                    JSONObject()
-                        .put("path", file.absolutePath)
-                        .put("mimeType", mimeType)
-                        .put("size", total)
-                        .put("filename", filename),
-                )
-            } catch (e: Exception) {
-                runCatching { tmp?.delete() }
-                reply.failure(PluginFailure("ExportFailed", e.message ?: e.toString()))
             }
-        }.start()
+        } catch (e: Exception) {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun parseRangeHeader(header: String, totalSize: Long): Pair<Long, Long>? {
+        val h = header.trim()
+        if (!h.startsWith("bytes=") || totalSize <= 0) return null
+        val spec = h.substring(6).trim()
+        if (spec.contains(',')) return null
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startPart = spec.substring(0, dash).trim()
+        val endPart = spec.substring(dash + 1).trim()
+        var start: Long
+        var end: Long
+        if (startPart.isEmpty()) {
+            if (endPart.isEmpty()) return null
+            val suffix = endPart.toLongOrNull() ?: return null
+            if (suffix <= 0) return null
+            start = maxOf(0L, totalSize - suffix)
+            end = totalSize - 1
+        } else {
+            start = startPart.toLongOrNull() ?: return null
+            if (start < 0 || start >= totalSize) return null
+            end = if (endPart.isEmpty()) totalSize - 1 else (endPart.toLongOrNull() ?: return null)
+            if (end < start) return null
+            if (end >= totalSize) end = totalSize - 1
+        }
+        return Pair(start, end)
+    }
+
+    private fun readHttpLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        var prev = -1
+        while (true) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (prev == '\r'.code && sb.isNotEmpty()) sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+            prev = b
+            if (sb.length > 8192) return sb.toString()
+        }
+    }
+
+    private fun writeEmptyResponse(output: OutputStream, status: Int, reason: String) {
+        val resp = "HTTP/1.1 $status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        output.write(resp.toByteArray())
+        output.flush()
     }
 
     // MARK: - Move to system Trash

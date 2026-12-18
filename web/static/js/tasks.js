@@ -251,16 +251,15 @@ export function connectSSE() {
     scheduleRefresh(200);
     emit('cleanup-refresh');
   });
-  sse.addEventListener('media.ready', (e) => {
+  sse.addEventListener('mobile.presence', (e) => {
     try {
       const evt = JSON.parse(e.data);
-      emit('asset-media-ready', evt);
-    } catch { /* ignore malformed event */ }
-  });
-  sse.addEventListener('media.failed', (e) => {
-    try {
-      const evt = JSON.parse(e.data);
-      emit('asset-media-failed', evt);
+      const payload = ssePayload(evt);
+      const sourceId = evt?.source_id || payload.source_id;
+      const online = Boolean(payload.online ?? evt?.online);
+      const src = state.sources.find((s) => s.id === sourceId);
+      if (src) src.online = online;
+      emit('mobile-presence-changed', { source_id: sourceId, online });
     } catch { /* ignore malformed event */ }
   });
   sse.onerror = () => {

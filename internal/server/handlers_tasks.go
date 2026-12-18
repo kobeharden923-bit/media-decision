@@ -161,6 +161,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "broker unavailable", "internal_error")
 		return
 	}
+	client := r.URL.Query().Get("client")
+	sourceID := strings.TrimSpace(r.URL.Query().Get("source_id"))
+	if client == "mobile" && sourceID != "" {
+		s.registerMobileConn(sourceID)
+		defer s.unregisterMobileConn(sourceID)
+	}
 	ch, unsubscribe := s.Broker.Subscribe()
 	defer unsubscribe()
 	h := w.Header()
@@ -171,7 +177,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = writeSSE(w, protocol.SSEEvent{Type: "connected", TS: protocol.NowISO()})
 	flusher.Flush()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

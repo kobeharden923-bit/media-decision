@@ -13,7 +13,7 @@ type Broker struct {
 
 func NewBroker() *Broker { return &Broker{subs: map[chan protocol.SSEEvent]struct{}{}} }
 func (b *Broker) Subscribe() (<-chan protocol.SSEEvent, func()) {
-	c := make(chan protocol.SSEEvent, 32)
+	c := make(chan protocol.SSEEvent, 128)
 	b.mu.Lock()
 	b.subs[c] = struct{}{}
 	b.mu.Unlock()

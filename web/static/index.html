@@ -263,13 +263,23 @@
     </div>
   </div>
 
-  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="模型配置">
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="系统设置">
     <div class="modal-card">
       <div class="modal-head">
-        <h2>模型配置与局域网配对</h2>
+        <h2>系统设置</h2>
         <button class="icon-btn modal-close" data-close="settingsModal" type="button">✕</button>
       </div>
       <div id="settingsBody" class="modal-body settings-body"></div>
+    </div>
+  </div>
+
+  <div id="pairModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="手机配对">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>手机配对</h2>
+        <button class="icon-btn modal-close" data-close="pairModal" type="button">✕</button>
+      </div>
+      <div id="pairBody" class="modal-body settings-body"></div>
     </div>
   </div>
 
@@ -309,6 +319,7 @@
     <button class="icon-btn lightbox-close" data-close="imageLightboxModal" type="button" aria-label="关闭">✕</button>
     <button id="imageLightboxPrev" class="lightbox-nav lightbox-prev" type="button" aria-label="上一帧">‹</button>
     <img id="imageLightboxImg" src="" alt="">
+    <video id="imageLightboxVideo" class="hidden" controls playsinline></video>
     <button id="imageLightboxNext" class="lightbox-nav lightbox-next" type="button" aria-label="下一帧">›</button>
     <div class="lightbox-caption">
       <strong id="imageLightboxTitle"></strong>

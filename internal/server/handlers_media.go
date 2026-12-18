@@ -1,10 +1,7 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"mime"
 	"net/http"
@@ -182,36 +179,7 @@ func (s *Server) handleAssetMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if src.Kind == protocol.SourceKindMobile {
-		cache := s.mediaCache()
-		if cache == nil {
-			writeError(w, http.StatusNotFound, "media_not_cached", "media_not_cached")
-			return
-		}
-		key := media.MediaCacheKey(asset.SourceID, asset.AssetKey, asset.Fingerprint)
-		path, mimeType, ok := cache.Get(key)
-		if !ok {
-			writeError(w, http.StatusNotFound, "media_not_cached", "media_not_cached")
-			return
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			writeError(w, http.StatusNotFound, "media_not_cached", "media_not_cached")
-			return
-		}
-		defer f.Close()
-		st, err := f.Stat()
-		if err != nil {
-			writeError(w, http.StatusNotFound, "media_not_cached", "media_not_cached")
-			return
-		}
-		if mimeType == "" {
-			mimeType = mime.TypeByExtension(filepath.Ext(path))
-		}
-		if mimeType == "" {
-			mimeType = "application/octet-stream"
-		}
-		w.Header().Set("Content-Type", mimeType)
-		http.ServeContent(w, r, asset.Filename, st.ModTime(), f)
+		s.proxyMobileMediaStream(w, r, asset)
 		return
 	}
 	if src.Kind != protocol.SourceKindLocal {
@@ -253,48 +221,4 @@ func (s *Server) handleAssetMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ctype)
 	http.ServeContent(w, r, asset.Filename, st.ModTime(), f)
-}
-
-func (s *Server) handleRequestMedia(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(w, r.PathValue("id"))
-	if !ok {
-		return
-	}
-	asset, err := s.Store.GetAsset(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	src, err := s.Store.GetSource(r.Context(), asset.SourceID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	mediaURL := fmt.Sprintf("/api/v1/assets/%d/media", asset.ID)
-	if src.Kind == protocol.SourceKindLocal {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "cached": true, "media_url": mediaURL})
-		return
-	}
-	if src.Kind == protocol.SourceKindMobile {
-		key := media.MediaCacheKey(asset.SourceID, asset.AssetKey, asset.Fingerprint)
-		if cache := s.mediaCache(); cache != nil {
-			if _, _, ok := cache.Get(key); ok {
-				writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "cached": true, "media_url": mediaURL})
-				return
-			}
-		}
-		requestID := protocol.NewHexID()
-		data, _ := json.Marshal(map[string]any{
-			"source_id":  asset.SourceID,
-			"request_id": requestID,
-			"asset_id":   asset.ID,
-			"asset_key":  asset.AssetKey,
-			"media_type": asset.MediaType,
-			"filename":   asset.Filename,
-		})
-		s.publish(protocol.SSEEvent{Type: "media.requested", SourceID: asset.SourceID, AssetID: asset.ID, Data: data})
-		writeJSON(w, http.StatusAccepted, map[string]any{"status": "requested", "request_id": requestID})
-		return
-	}
-	writeError(w, http.StatusBadRequest, "unsupported source kind for media request", "invalid_argument")
 }
