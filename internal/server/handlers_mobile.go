@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -258,6 +259,119 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
 	writeJSON(w, http.StatusOK, resp)
+	s.recordMobileSyncActivity(sourceID, resp.Upserted, 0, resp.MissingMarked, len(resp.MissingPreviewAssetIDs) > 0)
+}
+
+func (s *Server) recordMobileSyncActivity(sourceID string, upserted, uploadedFrames int, missingMarked int64, pendingFrames bool) {
+	if s == nil || sourceID == "" {
+		return
+	}
+	idle := s.MobileSyncIdleDelay
+	if idle <= 0 {
+		idle = defaultMobileSyncIdleDelay
+	}
+	quick := s.MobileSyncQuickDelay
+	if quick <= 0 {
+		quick = defaultMobileSyncQuickDelay
+	}
+	throttle := s.MobileSyncProgressThrottle
+	if throttle <= 0 {
+		throttle = defaultMobileSyncProgressThrottle
+	}
+	now := time.Now()
+	s.mobileSyncMu.Lock()
+	if s.mobileSyncClosed {
+		s.mobileSyncMu.Unlock()
+		return
+	}
+	if s.mobileSync == nil {
+		s.mobileSync = map[string]*mobileSyncState{}
+	}
+	st := s.mobileSync[sourceID]
+	first := false
+	if st == nil {
+		st = &mobileSyncState{}
+		s.mobileSync[sourceID] = st
+		first = true
+	}
+	st.upserted += upserted
+	st.uploadedFrames += uploadedFrames
+	st.missingMarked += missingMarked
+	if pendingFrames {
+		st.pendingFrames = true
+	}
+	emitProgress := first || st.lastProgress.IsZero() || now.Sub(st.lastProgress) >= throttle
+	if emitProgress {
+		st.lastProgress = now
+	}
+	delay := quick
+	if st.pendingFrames {
+		delay = idle
+	}
+	st.seq++
+	mySeq := st.seq
+	if st.timer != nil {
+		st.timer.Stop()
+	}
+	st.timer = time.AfterFunc(delay, func() {
+		s.finishMobileSync(sourceID, mySeq)
+	})
+	var progressData []byte
+	if emitProgress {
+		progressData, _ = json.Marshal(map[string]any{
+			"source_id":       sourceID,
+			"upserted":        st.upserted,
+			"uploaded_frames": st.uploadedFrames,
+		})
+	}
+	s.mobileSyncMu.Unlock()
+	if emitProgress {
+		s.publish(protocol.SSEEvent{Type: "mobile.syncing", SourceID: sourceID, Data: progressData})
+	}
+}
+
+func (s *Server) finishMobileSync(sourceID string, mySeq uint64) {
+	s.mobileSyncMu.Lock()
+	if s.mobileSyncClosed {
+		s.mobileSyncMu.Unlock()
+		return
+	}
+	st := s.mobileSync[sourceID]
+	if st == nil || st.seq != mySeq {
+		s.mobileSyncMu.Unlock()
+		return
+	}
+	upserted := st.upserted
+	uploadedFrames := st.uploadedFrames
+	missingMarked := st.missingMarked
+	delete(s.mobileSync, sourceID)
+	s.mobileSyncWG.Add(1)
+	s.mobileSyncMu.Unlock()
+	defer s.mobileSyncWG.Done()
+
+	total := 0
+	if s.Store != nil {
+		_ = s.Store.ReadDB().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&total)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"source_id":       sourceID,
+		"upserted":        upserted,
+		"uploaded_frames": uploadedFrames,
+		"missing_marked":  missingMarked,
+		"total":           total,
+	})
+	s.publish(protocol.SSEEvent{Type: "mobile.synced", SourceID: sourceID, Data: data})
+}
+
+func (s *Server) cancelMobileSync(sourceID string) {
+	s.mobileSyncMu.Lock()
+	if st := s.mobileSync[sourceID]; st != nil {
+		if st.timer != nil {
+			st.timer.Stop()
+		}
+		delete(s.mobileSync, sourceID)
+	}
+	s.mobileSyncMu.Unlock()
 }
 
 func (s *Server) handleMobileFrames(w http.ResponseWriter, r *http.Request) {
@@ -381,6 +495,7 @@ func (s *Server) handleMobileFrames(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "asset_id": asset.ID, "preview_key": key,
 		"preview_frame_count": len(frames), "duration": asset.Duration,
 	})
+	s.recordMobileSyncActivity(sourceID, 0, 1, 0, true)
 }
 
 func (s *Server) handleMobileAck(w http.ResponseWriter, r *http.Request) {

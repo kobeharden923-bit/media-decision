@@ -113,5 +113,6 @@ func main() {
 		}
 	}
 	_ = httpSrv.Shutdown(shutdownCtx)
+	srv.Close()
 	fmt.Println("Decision Hub stopped.")
 }

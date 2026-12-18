@@ -136,6 +136,7 @@ func newEnv(t *testing.T, rt rtFunc) *testEnv {
 	}
 	e := &testEnv{t: t, srv: srv, st: st, broker: broker, client: client, rt: rt}
 	e.handler = srv.Handler()
+	t.Cleanup(func() { srv.Close() })
 	return e
 }
 
@@ -942,4 +943,235 @@ func TestPairingQRCode(t *testing.T) {
 	}
 	bad := e.do("GET", "/api/v1/settings/pairing-qr?url=javascript:alert(1)", nil, nil)
 	mustStatus(t, bad, 400)
+}
+
+func waitForEvents(t *testing.T, col *eventCollector, timeout time.Duration, pred func([]protocol.SSEEvent) bool) []protocol.SSEEvent {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		evs := col.snapshot()
+		if pred(evs) {
+			return evs
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for SSE events; got %+v", evs)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func eventDataObject(t *testing.T, ev protocol.SSEEvent) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(ev.Data, &m); err != nil {
+		t.Fatalf("decode SSE data %q: %v", string(ev.Data), err)
+	}
+	return m
+}
+
+func eventsOfType(evs []protocol.SSEEvent, typ, sourceID string) []protocol.SSEEvent {
+	out := []protocol.SSEEvent{}
+	for _, ev := range evs {
+		if ev.Type == typ && (sourceID == "" || ev.SourceID == sourceID) {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func TestMobileSyncAggregatesProgressAndEmitsSingleSynced(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	e.srv.MobileSyncIdleDelay = 120 * time.Millisecond
+	e.srv.MobileSyncQuickDelay = 40 * time.Millisecond
+	e.srv.MobileSyncProgressThrottle = 30 * time.Millisecond
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "agg-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	syncOne := func(key string) int64 {
+		rec := e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+			SeenGeneration: 42,
+			Assets: []protocol.MobileAsset{{
+				AssetKey: key, RelPath: "DCIM/" + key, Filename: key,
+				MediaType: "image", Size: 100, Mtime: 1700000000,
+			}},
+		}, nil)
+		mustStatus(t, rec, 200)
+		var resp mobileSyncResponse
+		decodeJSONBody(t, rec, &resp)
+		if resp.Upserted != 1 || len(resp.MissingPreviewAssetIDs) != 1 {
+			t.Fatalf("sync response: %+v", resp)
+		}
+		return resp.MissingPreviewAssetIDs[0]
+	}
+	uploadFrame := func(assetID int64) {
+		rec := e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/assets/%d/frames", src.ID, assetID), map[string]any{
+			"frames": []string{"data:image/jpeg;base64,AA=="}, "duration": 1,
+		}, nil)
+		mustStatus(t, rec, 200)
+	}
+
+	// Two sync batches + two frame uploads, all inside one aggregation round.
+	id1 := syncOne("A.JPG")
+	uploadFrame(id1)
+	id2 := syncOne("B.JPG")
+	uploadFrame(id2)
+
+	// No mobile.synced may fire while activity is still happening.
+	time.Sleep(30 * time.Millisecond)
+	if n := len(eventsOfType(col.snapshot(), "mobile.synced", src.ID)); n != 0 {
+		t.Fatalf("premature mobile.synced while active: %d", n)
+	}
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "mobile.synced", src.ID)) == 1
+	})
+	if n := len(eventsOfType(evs, "mobile.syncing", src.ID)); n < 1 {
+		t.Fatalf("expected mobile.syncing progress events, got %d", n)
+	}
+	// Wait a bit longer to ensure no duplicate synced event is emitted.
+	time.Sleep(140 * time.Millisecond)
+	evs = col.snapshot()
+	synced := eventsOfType(evs, "mobile.synced", src.ID)
+	if len(synced) != 1 {
+		t.Fatalf("expected exactly 1 mobile.synced, got %d: %+v", len(synced), synced)
+	}
+	data := eventDataObject(t, synced[0])
+	if data["source_id"] != src.ID || int(data["upserted"].(float64)) != 2 ||
+		int(data["uploaded_frames"].(float64)) != 2 || int64(data["missing_marked"].(float64)) != 0 ||
+		int(data["total"].(float64)) != 2 {
+		t.Fatalf("mobile.synced payload wrong: %+v", data)
+	}
+}
+
+func TestMobileSyncQuickDelayWhenNoMissingFrames(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	e.srv.MobileSyncIdleDelay = 600 * time.Millisecond
+	e.srv.MobileSyncQuickDelay = 40 * time.Millisecond
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "fast-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	if err := e.srv.Previewer.SaveUploadedFrames("existing-preview", [][]byte{[]byte("jpeg")}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 43,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "fast.jpg", RelPath: "DCIM/fast.jpg", Filename: "fast.jpg",
+			MediaType: "image", Size: 100, Mtime: 1700000001,
+			PreviewKey: "existing-preview", PreviewFrameCount: 1,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var resp mobileSyncResponse
+	decodeJSONBody(t, rec, &resp)
+	if len(resp.MissingPreviewAssetIDs) != 0 {
+		t.Fatalf("expected no missing previews, got %+v", resp)
+	}
+	evs := waitForEvents(t, col, 300*time.Millisecond, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "mobile.synced", src.ID)) == 1
+	})
+	elapsed := time.Since(start)
+	if elapsed >= 400*time.Millisecond {
+		t.Fatalf("quick synced took too long (%v); should use QuickDelay not IdleDelay", elapsed)
+	}
+	synced := eventsOfType(evs, "mobile.synced", src.ID)
+	data := eventDataObject(t, synced[0])
+	if int(data["upserted"].(float64)) != 1 || int(data["uploaded_frames"].(float64)) != 0 || int(data["total"].(float64)) != 1 {
+		t.Fatalf("quick synced payload wrong: %+v", data)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(eventsOfType(col.snapshot(), "mobile.synced", src.ID)); n != 1 {
+		t.Fatalf("expected exactly 1 mobile.synced, got %d", n)
+	}
+}
+
+func TestSourcesChangedEventsAndDeleteCancelsSyncTimer(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	e.srv.MobileSyncIdleDelay = 150 * time.Millisecond
+	e.srv.MobileSyncQuickDelay = 40 * time.Millisecond
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "evt-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "sources.changed", src.ID)) >= 1
+	})
+	createdEv := eventsOfType(evs, "sources.changed", src.ID)[0]
+	createdData := eventDataObject(t, createdEv)
+	if createdData["action"] != "created" || createdData["kind"] != "mobile" || createdData["name"] != "evt-phone" {
+		t.Fatalf("sources.changed created payload wrong: %+v", createdData)
+	}
+
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 44,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "gone.jpg", RelPath: "DCIM/gone.jpg", Filename: "gone.jpg",
+			MediaType: "image", Size: 100, Mtime: 1700000002,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	rec = e.do("DELETE", "/api/v1/sources/"+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	evs = waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "sources.changed", src.ID)) >= 2
+	})
+	changed := eventsOfType(evs, "sources.changed", src.ID)
+	deletedEv := changed[len(changed)-1]
+	deletedData := eventDataObject(t, deletedEv)
+	if deletedData["action"] != "deleted" || deletedData["source_id"] != src.ID {
+		t.Fatalf("sources.changed deleted payload wrong: %+v", deletedData)
+	}
+	// The in-flight aggregation timer must have been canceled by delete.
+	time.Sleep(220 * time.Millisecond)
+	if n := len(eventsOfType(col.snapshot(), "mobile.synced", src.ID)); n != 0 {
+		t.Fatalf("deleted source emitted mobile.synced after timer cancel: %d", n)
+	}
+}
+
+func TestServerCloseStopsMobileSyncTimers(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	e.srv.MobileSyncIdleDelay = 80 * time.Millisecond
+	e.srv.MobileSyncQuickDelay = 40 * time.Millisecond
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "close-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 45,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "close.jpg", RelPath: "DCIM/close.jpg", Filename: "close.jpg",
+			MediaType: "image", Size: 100, Mtime: 1700000003,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	e.srv.Close()
+	if err := e.st.Close(); err != nil {
+		t.Fatalf("close store after server Close: %v", err)
+	}
+	time.Sleep(160 * time.Millisecond)
+	if n := len(eventsOfType(col.snapshot(), "mobile.synced", src.ID)); n != 0 {
+		t.Fatalf("Close did not stop in-flight timer: got %d mobile.synced", n)
+	}
+	e.srv.Close() // idempotent
 }

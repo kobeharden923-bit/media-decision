@@ -135,6 +135,14 @@ async function taskAction(action) {
   }
 }
 
+function ssePayload(evt) {
+  let data = evt?.data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { data = null; }
+  }
+  return data && typeof data === 'object' ? data : {};
+}
+
 function onTaskEvent(evt) {
   const task = evt?.task;
   if (!task) return;
@@ -202,6 +210,42 @@ export function connectSSE() {
   });
   sse.addEventListener('ruleset.rerouted', () => {
     scheduleRefresh(200);
+  });
+  sse.addEventListener('sources.changed', (e) => {
+    try {
+      emit('sources-changed', JSON.parse(e.data));
+    } catch { /* ignore malformed event */ }
+  });
+  sse.addEventListener('mobile.syncing', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      const payload = ssePayload(evt);
+      const sourceId = evt?.source_id || payload.source_id;
+      if (!sourceId || sourceId !== state.currentSourceId) return;
+      state.mobileSyncing = {
+        sourceId,
+        upserted: Number(payload.upserted ?? evt.upserted ?? 0),
+        uploadedFrames: Number(payload.uploaded_frames ?? payload.uploadedFrames ?? evt.uploaded_frames ?? 0),
+      };
+      emit('render-sources');
+    } catch { /* ignore malformed event */ }
+  });
+  sse.addEventListener('mobile.synced', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      const payload = ssePayload(evt);
+      const sourceId = evt?.source_id || payload.source_id;
+      if (state.mobileSyncing?.sourceId === sourceId) {
+        state.mobileSyncing = null;
+        emit('render-sources');
+      }
+      if (!sourceId || sourceId !== state.currentSourceId) return;
+      const upserted = Number(payload.upserted ?? evt.upserted ?? 0);
+      const uploaded = Number(payload.uploaded_frames ?? payload.uploadedFrames ?? evt.uploaded_frames ?? 0);
+      emit('folders-changed');
+      scheduleRefresh(150);
+      toast(`手机同步完成（更新 ${upserted} 项，上传 ${uploaded} 帧），已刷新列表`, 'success');
+    } catch { /* ignore malformed event */ }
   });
   sse.addEventListener('mobile.ack', () => {
     scheduleRefresh(200);

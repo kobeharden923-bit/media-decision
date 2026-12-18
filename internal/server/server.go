@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +36,50 @@ type Server struct {
 	HTTPClient  *http.Client
 
 	RequireAuthOnLocalhost bool
+
+	// Mobile sync aggregation windows (zero values use defaults).
+	MobileSyncIdleDelay        time.Duration
+	MobileSyncQuickDelay       time.Duration
+	MobileSyncProgressThrottle time.Duration
+
+	mobileSyncMu     sync.Mutex
+	mobileSyncClosed bool
+	mobileSync       map[string]*mobileSyncState
+	mobileSyncWG     sync.WaitGroup
+}
+
+type mobileSyncState struct {
+	upserted       int
+	uploadedFrames int
+	missingMarked  int64
+	pendingFrames  bool
+	lastProgress   time.Time
+	timer          *time.Timer
+	seq            uint64
+}
+
+const (
+	defaultMobileSyncIdleDelay        = 1500 * time.Millisecond
+	defaultMobileSyncQuickDelay       = 400 * time.Millisecond
+	defaultMobileSyncProgressThrottle = 500 * time.Millisecond
+)
+
+// Close stops all in-flight mobile sync aggregation timers and prevents any
+// later timer callback from touching the store. Call it before closing the DB.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.mobileSyncMu.Lock()
+	s.mobileSyncClosed = true
+	for id, st := range s.mobileSync {
+		if st != nil && st.timer != nil {
+			st.timer.Stop()
+		}
+		delete(s.mobileSync, id)
+	}
+	s.mobileSyncMu.Unlock()
+	s.mobileSyncWG.Wait()
 }
 
 func (s *Server) client() *http.Client {

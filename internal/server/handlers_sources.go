@@ -65,6 +65,10 @@ func (s *Server) handleCreateSource(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	data, _ := json.Marshal(map[string]any{
+		"source_id": src.ID, "action": "created", "kind": src.Kind, "name": src.Name,
+	})
+	s.publish(protocol.SSEEvent{Type: "sources.changed", SourceID: src.ID, Data: data})
 	writeJSON(w, http.StatusCreated, src)
 }
 
@@ -78,10 +82,14 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
-	if err := s.Store.DeleteSource(r.Context(), r.PathValue("id")); err != nil {
+	id := r.PathValue("id")
+	if err := s.Store.DeleteSource(r.Context(), id); err != nil {
 		writeStoreError(w, err)
 		return
 	}
+	s.cancelMobileSync(id)
+	data, _ := json.Marshal(map[string]any{"source_id": id, "action": "deleted"})
+	s.publish(protocol.SSEEvent{Type: "sources.changed", SourceID: id, Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

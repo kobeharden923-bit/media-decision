@@ -91,7 +91,7 @@ function renderGalleryGrid() {
     grid.innerHTML = items.map((a) => {
       const selected = state.selected.has(a.id);
       const active = state.currentAssetId === a.id;
-      const thumb = withToken(`/api/v1/assets/${a.id}/thumb`);
+      const thumb = withToken(`/api/v1/assets/${a.id}/thumb${a.preview_key ? `?v=${encodeURIComponent(a.preview_key)}` : ''}`);
       const score = a.match_score === null || a.match_score === undefined ? '—' : String(a.match_score);
       const reason = a.reason_tag || a.error_msg || (a.status === 'pending' ? '尚未评估' : '');
       const typeLabel = a.media_type === 'video' ? '▶ 视频' : '▧ 图片';

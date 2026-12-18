@@ -53,7 +53,13 @@ export function renderSources() {
   const src = currentSource();
   const line = document.getElementById('sourceBadgeLine');
   if (line) {
-    line.textContent = src ? `${src.name} · ${src.kind === 'mobile' ? '手机同步源' : src.kind === 'nas_agent' ? 'NAS 代理' : '本地目录'}` : '本地素材决策工作台';
+    if (src && state.mobileSyncing && state.mobileSyncing.sourceId === src.id) {
+      const up = Number(state.mobileSyncing.upserted || 0);
+      const frames = Number(state.mobileSyncing.uploadedFrames || 0);
+      line.textContent = `${src.name} · 手机同步中（已接收 ${up} 项 / ${frames} 帧）…`;
+    } else {
+      line.textContent = src ? `${src.name} · ${src.kind === 'mobile' ? '手机同步源' : src.kind === 'nas_agent' ? 'NAS 代理' : '本地目录'}` : '本地素材决策工作台';
+    }
   }
   const actions = document.getElementById('sourceManageActions');
   if (actions) {
@@ -171,6 +177,36 @@ async function deleteCurrent() {
   }
 }
 
+async function refreshSourcesSilently() {
+  let list;
+  try {
+    list = await api('/api/v1/sources');
+  } catch (err) {
+    return;
+  }
+  const next = Array.isArray(list) ? list : [];
+  const prevId = state.currentSourceId;
+  const stillExists = !!prevId && next.some((s) => s.id === prevId);
+  state.sources = next;
+  if (stillExists) {
+    // Keep the selected source and do not emit source-changed / reload gallery.
+    renderSources();
+    return;
+  }
+  // Either there was no selected source (first mobile source arrived) or the
+  // selected source was deleted: switch selection and load the new context.
+  const nextId = next[0]?.id || '';
+  if (!prevId && !nextId) {
+    renderSources();
+    return;
+  }
+  state.currentSourceId = nextId;
+  persistenceSet('source', nextId);
+  renderSources();
+  await loadFolders();
+  emit('source-changed');
+}
+
 function bindScopeInput(id, handler, eventName = 'change') {
   const el = document.getElementById(id);
   if (!el) return;
@@ -219,6 +255,9 @@ export function initSources() {
   });
 
   on('render-sources', renderSources);
+  on('sources-changed', () => {
+    refreshSourcesSilently().catch(() => {});
+  });
   on('folders-changed', loadFolders);
   on('scope-changed', () => {
     renderScopeControls();

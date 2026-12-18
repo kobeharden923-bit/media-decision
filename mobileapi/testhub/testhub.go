@@ -94,6 +94,7 @@ func New(opts Options) (*Env, error) {
 	return &Env{
 		Handler: srv.Handler(),
 		closeFn: func() error {
+			srv.Close()
 			if tempDir != "" {
 				_ = os.RemoveAll(tempDir)
 			}
