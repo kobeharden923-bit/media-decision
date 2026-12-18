@@ -17,8 +17,6 @@ const state = {
   qrStream: null,
   qrTimer: null,
   qrDecoding: false,
-  barcodeDetector: null,
-  barcodeDetectorDisabled: false,
   nativeEventBound: false,
 };
 
@@ -691,42 +689,13 @@ async function scanQrFrame() {
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, w, h);
 
-    if (!state.barcodeDetectorDisabled && 'BarcodeDetector' in window) {
-      try {
-        if (!state.barcodeDetector) {
-          const BD = window.BarcodeDetector;
-          if (typeof BD.getSupportedFormats === 'function') {
-            const formats = await BD.getSupportedFormats();
-            if (!Array.isArray(formats) || !formats.includes('qr_code')) {
-              state.barcodeDetectorDisabled = true;
-            } else {
-              state.barcodeDetector = new BD({ formats: ['qr_code'] });
-            }
-          } else {
-            state.barcodeDetector = new BD({ formats: ['qr_code'] });
-          }
-        }
-        if (!state.barcodeDetectorDisabled && state.barcodeDetector) {
-          const codes = await state.barcodeDetector.detect(canvas);
-          if (codes && codes.length > 0 && codes[0].rawValue) {
-            const parsed = await api('/_mobile/pair/parse', {
-              method: 'POST',
-              body: { text: codes[0].rawValue },
-            });
-            await applyPairingInfo(parsed);
-            return;
-          }
-        }
-      } catch {
-        // Mark disabled once so unsupported/not-operational detectors do not
-        // spam logs every 320ms; fall back to pure-Go ZXing below.
-        state.barcodeDetectorDisabled = true;
-        state.barcodeDetector = null;
-      }
-    }
-
+    // Decode directly via the in-process pure-Go ZXing decoder instead of
+    // Chromium's GMS-dependent BarcodeDetector (which logs native errors and
+    // silently resolves [] on devices without Play Services vision modules).
     const blob = await canvasToJpegBlob(canvas, 0.76);
+    if (!state.qrStream) return;
     const res = await decodeImageBlobViaBridge(blob);
+    if (!state.qrStream) return;
     if (res?.found && res.hub_url) {
       await applyPairingInfo(res);
     }
