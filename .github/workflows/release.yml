@@ -23,11 +23,30 @@ on:
         required: false
         type: boolean
         default: false
-      build_ios:
-        description: 'Also build unsigned iOS IPA on macOS runner (disabled by default)'
+      build_android:
+        description: 'Build Android APK'
         required: false
         type: boolean
-        default: false
+        default: true
+      build_hub:
+        description: 'Build Decision Hub binaries (macOS/Linux)'
+        required: false
+        type: boolean
+        default: true
+      build_ios:
+        description: 'Build unsigned iOS IPA on macOS runner'
+        required: false
+        type: boolean
+        default: true
+      ios_runner:
+        description: 'macOS runner label for iOS IPA build'
+        required: false
+        type: choice
+        default: 'macos-15-intel'
+        options:
+          - 'macos-15-intel'
+          - 'macos-15'
+          - 'macos-latest'
 
 concurrency:
   group: release-${{ github.ref }}
@@ -45,7 +64,10 @@ jobs:
       tag: ${{ steps.calc.outputs.tag }}
       should_release: ${{ steps.calc.outputs.should_release }}
       android_platform: ${{ steps.calc.outputs.android_platform }}
+      build_android: ${{ steps.calc.outputs.build_android }}
+      build_hub: ${{ steps.calc.outputs.build_hub }}
       build_ios: ${{ steps.calc.outputs.build_ios }}
+      ios_runner: ${{ steps.calc.outputs.ios_runner }}
     steps:
       - name: Resolve version and targets
         id: calc
@@ -54,7 +76,10 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
             SHOULD_RELEASE="true"
             ANDROID_PLATFORM="android/arm64"
-            BUILD_IOS="false"
+            BUILD_ANDROID="true"
+            BUILD_HUB="true"
+            BUILD_IOS="true"
+            IOS_RUNNER="macos-15-intel"
           else
             RAW_VER="${{ inputs.version }}"
             VERSION="${RAW_VER#v}"
@@ -66,9 +91,21 @@ jobs:
             if [[ -z "$ANDROID_PLATFORM" ]]; then
               ANDROID_PLATFORM="android/arm64"
             fi
+            BUILD_ANDROID="${{ inputs.build_android }}"
+            if [[ -z "$BUILD_ANDROID" ]]; then
+              BUILD_ANDROID="true"
+            fi
+            BUILD_HUB="${{ inputs.build_hub }}"
+            if [[ -z "$BUILD_HUB" ]]; then
+              BUILD_HUB="true"
+            fi
             BUILD_IOS="${{ inputs.build_ios }}"
             if [[ -z "$BUILD_IOS" ]]; then
-              BUILD_IOS="false"
+              BUILD_IOS="true"
+            fi
+            IOS_RUNNER="${{ inputs.ios_runner }}"
+            if [[ -z "$IOS_RUNNER" ]]; then
+              IOS_RUNNER="macos-15-intel"
             fi
           fi
 
@@ -82,13 +119,17 @@ jobs:
             echo "tag=v$VERSION"
             echo "should_release=$SHOULD_RELEASE"
             echo "android_platform=$ANDROID_PLATFORM"
+            echo "build_android=$BUILD_ANDROID"
+            echo "build_hub=$BUILD_HUB"
             echo "build_ios=$BUILD_IOS"
+            echo "ios_runner=$IOS_RUNNER"
           } >> "$GITHUB_OUTPUT"
 
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
     needs: meta
+    if: needs.meta.outputs.build_android == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -189,7 +230,7 @@ jobs:
 
   build-ios-unsigned:
     name: Build iOS Unsigned IPA
-    runs-on: macos-latest
+    runs-on: ${{ needs.meta.outputs.ios_runner }}
     needs: meta
     if: needs.meta.outputs.build_ios == 'true'
     steps:
@@ -205,7 +246,10 @@ jobs:
             mobile/go.sum
 
       - name: Show Xcode toolchain
-        run: xcodebuild -version
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
 
       - name: Build unsigned iOS IPA
         run: ./scripts/ci/build-ios-unsigned.sh "${{ needs.meta.outputs.version }}"
@@ -221,6 +265,7 @@ jobs:
     name: Build Decision Hub Binaries
     runs-on: ubuntu-latest
     needs: meta
+    if: needs.meta.outputs.build_hub == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -259,7 +304,7 @@ jobs:
       - build-android
       - build-ios-unsigned
       - build-hub
-    if: ${{ always() && needs.meta.outputs.should_release == 'true' && needs.build-android.result == 'success' && needs.build-hub.result == 'success' && (needs.build-ios-unsigned.result == 'success' || needs.build-ios-unsigned.result == 'skipped') }}
+    if: ${{ always() && needs.meta.outputs.should_release == 'true' && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') && (needs.build-hub.result == 'success' || needs.build-hub.result == 'skipped') && (needs.build-ios-unsigned.result == 'success' || needs.build-ios-unsigned.result == 'skipped') && (needs.build-android.result == 'success' || needs.build-hub.result == 'success' || needs.build-ios-unsigned.result == 'success') }}
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -284,4 +329,4 @@ jobs:
             ### 产物说明
             - **Android**：下载 `decision-studio-*-android-*.apk` 直接安装（`相册` / `待删` / `连接` 独立轻端，支持勾选相册同步与扫码自动配对）。
             - **Decision Hub（Mac / NAS / Linux）**：下载对应平台的 `decision-hub-*.tar.gz` 解压运行，在电脑端完成 AI 筛选、复检和生成配对二维码。
-            - **iOS（可选）**：默认关闭以加快发版；如需未签名 `.ipa`，在手动触发时勾选 `build_ios=true` 即可。
+            - **iOS（未签名 `.ipa`）**：下载 `decision-studio-*-ios-unsigned.ipa`，使用 AltStore / SideStore / Sideloadly / Xcode 等自签工具签名后安装到 iPhone。
