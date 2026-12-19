@@ -359,6 +359,51 @@ func newHarness(t *testing.T, cfg Config, assets []NativeAsset, wrap func(*handl
 	return &harness{b: b, lib: lib, ht: ht, env: env, store: store, proxy: proxy, handler: proxy, previewDir: previewDir}
 }
 
+func newSharedTestHub(t *testing.T) (*testhub.Env, *handlerTransport) {
+	t.Helper()
+	env, err := testhub.New(testhub.Options{
+		AuthToken:              "secret-token",
+		PreviewDir:             t.TempDir(),
+		Transport:              decisionRT(t),
+		RequireAuthOnLocalhost: true,
+	})
+	if err != nil {
+		t.Fatalf("testhub.New: %v", err)
+	}
+	t.Cleanup(func() { _ = env.Close() })
+	return env, &handlerTransport{handler: env.Handler}
+}
+
+func newHarnessWithLib(t *testing.T, env *testhub.Env, ht *handlerTransport, cfg Config, lib *MockPhotoLibrary, rt http.RoundTripper) *harness {
+	t.Helper()
+	if lib == nil {
+		lib = NewMockPhotoLibrary()
+	}
+	store, err := NewConfigStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+	cfg.HubURL = "http://hub.test"
+	if cfg.AuthToken == "" {
+		cfg.AuthToken = "secret-token"
+	}
+	if err := store.Set(cfg); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	b := NewBridge(store, lib)
+	if rt == nil {
+		rt = ht
+	}
+	b.SetHTTPTransport(rt)
+	proxy := NewHubProxy(b, ui.StaticFS())
+	return &harness{b: b, lib: lib, ht: ht, env: env, store: store, proxy: proxy, handler: proxy}
+}
+
+func newHarnessWithHub(t *testing.T, env *testhub.Env, ht *handlerTransport, cfg Config, assets []NativeAsset, rt http.RoundTripper) *harness {
+	t.Helper()
+	return newHarnessWithLib(t, env, ht, cfg, NewMockPhotoLibrary(assets...), rt)
+}
+
 func TestConfigPersistenceAndAtomicUpdate(t *testing.T) {
 	dir := t.TempDir()
 	st, err := NewConfigStore(dir)
@@ -1963,5 +2008,432 @@ func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
 	}
 	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 2 {
 		t.Fatalf("short video looped after target change: calls=%d", calls)
+	}
+}
+
+func checkHex32(t *testing.T, id string) {
+	t.Helper()
+	if len(id) != 32 {
+		t.Fatalf("device id length=%d want 32: %q", len(id), id)
+	}
+	for _, r := range id {
+		if !strings.ContainsRune("0123456789abcdef", r) {
+			t.Fatalf("device id is not lowercase hex: %q", id)
+		}
+	}
+}
+
+func TestConfigDeviceIDPersistUpgradeAndImmutable(t *testing.T) {
+	// Fresh install generates and persists a 32-char hex device id.
+	freshDir := t.TempDir()
+	fresh, err := NewConfigStore(freshDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshID := fresh.Get().DeviceID
+	checkHex32(t, freshID)
+	raw, err := os.ReadFile(fresh.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk Config
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.DeviceID != freshID {
+		t.Fatalf("device_id not persisted immediately: %q vs %q", onDisk.DeviceID, freshID)
+	}
+
+	// Existing old install without device_id is upgraded atomically.
+	legacyDir := t.TempDir()
+	legacyPath := filepath.Join(legacyDir, "mobile_config.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"device_name":"老手机","hub_url":"http://old.test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := NewConfigStore(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgradedID := upgraded.Get().DeviceID
+	checkHex32(t, upgradedID)
+	raw, err = os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onDisk = Config{}
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.DeviceID != upgradedID || onDisk.DeviceName != "老手机" {
+		t.Fatalf("legacy upgrade config mismatch: %+v", onDisk)
+	}
+	reopened, err := NewConfigStore(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Get().DeviceID != upgradedID {
+		t.Fatalf("device_id changed after reopen: %q vs %q", reopened.Get().DeviceID, upgradedID)
+	}
+	if err := reopened.Update(func(c *Config) error {
+		c.HubURL = "http://new.test"
+		c.DeviceID = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Get().DeviceID; got != upgradedID {
+		t.Fatalf("config update cleared device_id: %q want %q", got, upgradedID)
+	}
+}
+
+func TestTwoSameDefaultNamePhonesIndependentSourcesAndOnline(t *testing.T) {
+	env, ht := newSharedTestHub(t)
+	now := time.Now().Unix()
+	a := newHarnessWithHub(t, env, ht, DefaultConfig(), []NativeAsset{{
+		LocalID: "two-a-1", Filename: "a.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10,
+	}}, nil)
+	b := newHarnessWithHub(t, env, ht, DefaultConfig(), []NativeAsset{{
+		LocalID: "two-b-1", Filename: "b.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20,
+	}}, nil)
+	if a.b.Config().DeviceName != defaultDevice || b.b.Config().DeviceName != defaultDevice {
+		t.Fatalf("test setup must use default device name: a=%q b=%q", a.b.Config().DeviceName, b.b.Config().DeviceName)
+	}
+	if a.b.Config().DeviceID == b.b.Config().DeviceID {
+		t.Fatalf("two fresh stores generated the same device_id: %q", a.b.Config().DeviceID)
+	}
+	ctx := context.Background()
+	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("phone A sync: %v", err)
+	}
+	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("phone B sync: %v", err)
+	}
+	aID := a.b.Config().SourceID
+	bID := b.b.Config().SourceID
+	if aID == "" || bID == "" || aID == bID {
+		t.Fatalf("same-name phones must get independent sources: a=%q b=%q", aID, bID)
+	}
+	listSources := func() []mp.Source {
+		rec := callHub(t, env.Handler, http.MethodGet, "/api/v1/sources", nil, "secret-token")
+		if rec.Code != 200 {
+			t.Fatalf("list sources status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var list []mp.Source
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		return list
+	}
+	sources := listSources()
+	if len(sources) != 2 {
+		t.Fatalf("sources count=%d want 2: %+v", len(sources), sources)
+	}
+	for _, src := range sources {
+		if src.Kind != mp.SourceKindMobile || src.Name != defaultDevice || src.DeviceInfo == nil {
+			t.Fatalf("unexpected shared-name source: %+v", src)
+		}
+	}
+	if sourceDeviceID(sources[0]) == sourceDeviceID(sources[1]) {
+		t.Fatalf("sources share device_id: %+v", sources)
+	}
+	activeAssets := func(sourceID string) []mp.Asset {
+		rec := callHub(t, env.Handler, http.MethodGet, "/api/v1/assets?source_id="+sourceID+"&state=active&page_size=50", nil, "secret-token")
+		if rec.Code != 200 {
+			t.Fatalf("assets query source=%s code=%d body=%s", sourceID, rec.Code, rec.Body.String())
+		}
+		var page mp.AssetPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Items
+	}
+	aAssets := activeAssets(aID)
+	bAssets := activeAssets(bID)
+	if len(aAssets) != 1 || aAssets[0].Filename != "a.jpg" {
+		t.Fatalf("phone A assets wrong: %+v", aAssets)
+	}
+	if len(bAssets) != 1 || bAssets[0].Filename != "b.jpg" {
+		t.Fatalf("phone B assets wrong: %+v", bAssets)
+	}
+
+	// Both native event loops can stay connected and both sources report online.
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.b.StartEventLoop(runCtx)
+	b.b.StartEventLoop(runCtx)
+	waitFor(t, 4*time.Second, func() bool {
+		list := listSources()
+		online := map[string]bool{}
+		for _, src := range list {
+			online[src.ID] = src.Online
+		}
+		return online[aID] && online[bID]
+	}, "both same-name phone sources online")
+	cancel()
+	for _, br := range []*Bridge{a.b, b.b} {
+		br.eventMu.Lock()
+		done := br.eventDone
+		br.eventMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("event loop did not stop after cancel")
+		}
+	}
+}
+
+func TestOldSourceConflictSplitsPhoneSources(t *testing.T) {
+	env, ht := newSharedTestHub(t)
+	now := time.Now().Unix()
+	rec := callHub(t, env.Handler, http.MethodPost, "/api/v1/sources", map[string]any{
+		"name": defaultDevice, "kind": mp.SourceKindMobile,
+	}, "secret-token")
+	if rec.Code != 201 {
+		t.Fatalf("create old source: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var oldSrc mp.Source
+	if err := json.Unmarshal(rec.Body.Bytes(), &oldSrc); err != nil {
+		t.Fatal(err)
+	}
+	aCfg := DefaultConfig()
+	aCfg.SourceID = oldSrc.ID
+	aCfg.DeviceID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	bCfg := DefaultConfig()
+	bCfg.SourceID = oldSrc.ID
+	bCfg.DeviceID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	a := newHarnessWithHub(t, env, ht, aCfg, []NativeAsset{{
+		LocalID: "split-a-1", Filename: "a-old.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10,
+	}}, nil)
+	b := newHarnessWithHub(t, env, ht, bCfg, []NativeAsset{{
+		LocalID: "split-b-1", Filename: "b-old.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20,
+	}}, nil)
+	ctx := context.Background()
+	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("phone A sync old source: %v", err)
+	}
+	if a.b.Config().SourceID != oldSrc.ID {
+		t.Fatalf("phone A should claim old source: got %q want %q", a.b.Config().SourceID, oldSrc.ID)
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+oldSrc.ID, nil, "secret-token")
+	var claimed mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &claimed) != nil || sourceDeviceID(claimed) != aCfg.DeviceID {
+		t.Fatalf("old source was not bound to phone A: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("phone B sync should split to an independent source: %v", err)
+	}
+	bID := b.b.Config().SourceID
+	if bID == "" || bID == oldSrc.ID {
+		t.Fatalf("phone B did not create an independent source: old=%q new=%q", oldSrc.ID, bID)
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+bID, nil, "secret-token")
+	var split mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &split) != nil {
+		t.Fatalf("get split source: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if split.Kind != mp.SourceKindMobile || sourceDeviceID(split) != bCfg.DeviceID {
+		t.Fatalf("split source metadata wrong: %+v", split)
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+oldSrc.ID, nil, "secret-token")
+	claimed = mp.Source{}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &claimed) != nil || sourceDeviceID(claimed) != aCfg.DeviceID {
+		t.Fatalf("old source ownership changed after split: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources", nil, "secret-token")
+	var allSources []mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &allSources) != nil || len(allSources) != 2 {
+		t.Fatalf("expected 2 independent sources: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	activeAssets := func(sourceID, wantFilename string) {
+		rec := callHub(t, env.Handler, http.MethodGet, "/api/v1/assets?source_id="+sourceID+"&state=active&page_size=50", nil, "secret-token")
+		if rec.Code != 200 {
+			t.Fatalf("assets query source=%s code=%d body=%s", sourceID, rec.Code, rec.Body.String())
+		}
+		var page mp.AssetPage
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 1 || page.Items[0].Filename != wantFilename {
+			t.Fatalf("source %s assets=%+v want only %s", sourceID, page.Items, wantFilename)
+		}
+	}
+	activeAssets(oldSrc.ID, "a-old.jpg")
+	activeAssets(bID, "b-old.jpg")
+}
+
+func TestSyncRetriesOnServerSourceDeviceMismatch409(t *testing.T) {
+	env, ht := newSharedTestHub(t)
+	now := time.Now().Unix()
+	rec := callHub(t, env.Handler, http.MethodPost, "/api/v1/sources", map[string]any{
+		"name": "旧源", "kind": mp.SourceKindMobile,
+	}, "secret-token")
+	if rec.Code != 201 {
+		t.Fatalf("create old source: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var oldSrc mp.Source
+	if err := json.Unmarshal(rec.Body.Bytes(), &oldSrc); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	intercepted := false
+	rt := rtFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/sync") {
+			mu.Lock()
+			if !intercepted {
+				intercepted = true
+				mu.Unlock()
+				if r.Body != nil {
+					_, _ = io.Copy(io.Discard, r.Body)
+					_ = r.Body.Close()
+				}
+				return jsonHTTPResponse(http.StatusConflict, []byte(`{"error":{"type":"source_device_mismatch","message":"该手机源已绑定到其他设备，请重新同步以创建独立手机源"}}`)), nil
+			}
+			mu.Unlock()
+		}
+		return ht.RoundTrip(r)
+	})
+	cfg := DefaultConfig()
+	cfg.SourceID = oldSrc.ID
+	cfg.DeviceID = "cccccccccccccccccccccccccccccccc"
+	h := newHarnessWithHub(t, env, ht, cfg, []NativeAsset{{
+		LocalID: "retry-1", Filename: "retry.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 5,
+	}}, rt)
+	st, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)})
+	if err != nil {
+		t.Fatalf("sync after 409 mismatch retry: %v", err)
+	}
+	if st.Phase != "done" || st.Scanned != 1 {
+		t.Fatalf("unexpected retry sync status: %+v", st)
+	}
+	mu.Lock()
+	gotIntercepted := intercepted
+	mu.Unlock()
+	if !gotIntercepted {
+		t.Fatal("test transport did not intercept the first sync request")
+	}
+	newID := h.b.Config().SourceID
+	if newID == "" || newID == oldSrc.ID {
+		t.Fatalf("bridge did not create a new independent source after 409: old=%q new=%q", oldSrc.ID, newID)
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+newID, nil, "secret-token")
+	var newSrc mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &newSrc) != nil || newSrc.Kind != mp.SourceKindMobile || sourceDeviceID(newSrc) != cfg.DeviceID {
+		t.Fatalf("retry source metadata wrong: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/assets?source_id="+oldSrc.ID+"&state=active&page_size=50", nil, "secret-token")
+	var oldPage mp.AssetPage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &oldPage) != nil || len(oldPage.Items) != 0 {
+		t.Fatalf("old source should remain empty: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/assets?source_id="+newID+"&state=active&page_size=50", nil, "secret-token")
+	var newPage mp.AssetPage
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &newPage) != nil || len(newPage.Items) != 1 || newPage.Items[0].Filename != "retry.jpg" {
+		t.Fatalf("new source assets wrong: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNativeDeviceInfoDefaultNameAndCustomNamePreserved(t *testing.T) {
+	env, ht := newSharedTestHub(t)
+	now := time.Now().Unix()
+	info := NativeDeviceInfo{Name: "OPPO PGBM10", Model: "PGBM10", Manufacturer: "OPPO", Platform: "android"}
+
+	// Default placeholder name is filled from native info via Status().
+	libDefault := NewMockPhotoLibrary(NativeAsset{
+		LocalID: "native-1", Filename: "native.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10,
+	})
+	libDefault.SetDeviceInfo(info)
+	h := newHarnessWithLib(t, env, ht, DefaultConfig(), libDefault, nil)
+	st := h.b.Status(context.Background())
+	if st.DeviceName != "OPPO PGBM10" {
+		t.Fatalf("Status device_name=%q want OPPO PGBM10", st.DeviceName)
+	}
+	if st.DeviceID == "" {
+		t.Fatal("Status device_id is empty")
+	}
+	checkHex32(t, st.DeviceID)
+	cfg := h.b.Config()
+	if cfg.DeviceName != "OPPO PGBM10" || cfg.DeviceID != st.DeviceID {
+		t.Fatalf("persisted config mismatch: %+v status=%+v", cfg, st)
+	}
+	if libDefault.DeviceInfoCalls() != 1 {
+		t.Fatalf("DeviceInfo calls=%d want 1", libDefault.DeviceInfoCalls())
+	}
+	st2 := h.b.Status(context.Background())
+	if st2.DeviceName != "OPPO PGBM10" || libDefault.DeviceInfoCalls() != 1 {
+		t.Fatalf("DeviceInfo should be cached: status=%+v calls=%d", st2, libDefault.DeviceInfoCalls())
+	}
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("default-name sync: %v", err)
+	}
+	if libDefault.DeviceInfoCalls() != 1 {
+		t.Fatalf("DeviceInfo calls after sync=%d want 1", libDefault.DeviceInfoCalls())
+	}
+	defaultSrcID := h.b.Config().SourceID
+	rec := callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+defaultSrcID, nil, "secret-token")
+	var defaultSrc mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &defaultSrc) != nil {
+		t.Fatalf("get default source: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if defaultSrc.Name != "OPPO PGBM10" || defaultSrc.DeviceInfo == nil ||
+		defaultSrc.DeviceInfo["model"] != "PGBM10" || defaultSrc.DeviceInfo["device_id"] != cfg.DeviceID ||
+		defaultSrc.DeviceInfo["platform"] != "android" {
+		t.Fatalf("default source device info mismatch: %+v", defaultSrc)
+	}
+	reopened, err := NewConfigStore(h.store.DataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Get().DeviceName != "OPPO PGBM10" {
+		t.Fatalf("default device name not persisted: %+v", reopened.Get())
+	}
+
+	// User-customized name is kept over the native model name.
+	libCustom := NewMockPhotoLibrary(NativeAsset{
+		LocalID: "native-2", Filename: "native2.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20,
+	})
+	libCustom.SetDeviceInfo(info)
+	customCfg := DefaultConfig()
+	customCfg.DeviceName = "oppn"
+	h2 := newHarnessWithLib(t, env, ht, customCfg, libCustom, nil)
+	if got := h2.b.Status(context.Background()); got.DeviceName != "oppn" {
+		t.Fatalf("custom device_name overwritten in Status: %+v", got)
+	}
+	if _, err := h2.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("custom-name sync: %v", err)
+	}
+	if got := h2.b.Config().DeviceName; got != "oppn" {
+		t.Fatalf("custom device_name overwritten: %q", got)
+	}
+	customSrcID := h2.b.Config().SourceID
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+customSrcID, nil, "secret-token")
+	var customSrc mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &customSrc) != nil {
+		t.Fatalf("get custom source: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if customSrc.Name != "oppn" || customSrc.DeviceInfo == nil || customSrc.DeviceInfo["model"] != "PGBM10" {
+		t.Fatalf("custom source mismatch: %+v", customSrc)
+	}
+	if libCustom.DeviceInfoCalls() != 1 {
+		t.Fatalf("custom DeviceInfo calls=%d want 1", libCustom.DeviceInfoCalls())
+	}
+
+	// Syncing directly without Status() also fills the default name.
+	libDirect := NewMockPhotoLibrary(NativeAsset{
+		LocalID: "native-3", Filename: "native3.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 30,
+	})
+	libDirect.SetDeviceInfo(info)
+	h3 := newHarnessWithLib(t, env, ht, DefaultConfig(), libDirect, nil)
+	if _, err := h3.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("direct default-name sync: %v", err)
+	}
+	if got := h3.b.Config().DeviceName; got != "OPPO PGBM10" {
+		t.Fatalf("direct sync device_name=%q want OPPO PGBM10", got)
+	}
+	directSrcID := h3.b.Config().SourceID
+	rec = callHub(t, env.Handler, http.MethodGet, "/api/v1/sources/"+directSrcID, nil, "secret-token")
+	var directSrc mp.Source
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &directSrc) != nil || directSrc.Name != "OPPO PGBM10" {
+		t.Fatalf("direct sync source name mismatch: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

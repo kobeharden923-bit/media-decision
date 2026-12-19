@@ -43,7 +43,10 @@ export function renderSources() {
       const kind = String(s.kind || 'local');
       const badgeCls = kind === 'mobile' ? 'badge-mobile' : kind === 'nas_agent' ? 'badge-nas' : 'badge-local';
       const kindLabel = kind === 'mobile' ? 'MOBILE' : kind === 'nas_agent' ? 'NAS' : 'LOCAL';
-      const sub = s.root_path || s.device_info?.name || s.id;
+      const model = String(s.device_info?.model || '').trim();
+      const sub = kind === 'mobile'
+        ? (model && model !== s.name ? model : String(s.id || '').slice(0, 8))
+        : (s.root_path || s.device_info?.name || s.id);
       const presence = kind === 'mobile'
         ? `<span class="badge ${s.online ? 'badge-kept' : 'badge-muted'}">${s.online ? '在线' : '离线'}</span>`
         : '';

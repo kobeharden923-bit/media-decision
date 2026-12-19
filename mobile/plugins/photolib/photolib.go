@@ -34,6 +34,7 @@ type Library struct {
 var _ bridge.PhotoLibrary = (*Library)(nil)
 var _ bridge.AlbumLister = (*Library)(nil)
 var _ bridge.MediaStreamProvider = (*Library)(nil)
+var _ bridge.DeviceInfoProvider = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -129,6 +130,14 @@ type TrashResponse struct {
 type StartMediaServerResponse struct {
 	BaseURL string `json:"baseUrl"`
 	Token   string `json:"token"`
+}
+
+// DeviceInfoResponse is the native reply for getDeviceInfo.
+type DeviceInfoResponse struct {
+	Name         string `json:"name"`
+	Model        string `json:"model"`
+	Manufacturer string `json:"manufacturer"`
+	Platform     string `json:"platform"`
 }
 
 // RequestPermission asks the native plugin for photo library permission.
@@ -282,6 +291,24 @@ func (l *Library) TrashAssets(ctx context.Context, localIDs []string) ([]bridge.
 		out = append(out, bridge.TrashOutcome{LocalID: it.LocalID, Status: status, Error: errMsg})
 	}
 	return out, nil
+}
+
+// DeviceInfo asks the native plugin for the phone's real model name.
+func (l *Library) DeviceInfo(ctx context.Context) (bridge.NativeDeviceInfo, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.NativeDeviceInfo{}, err
+	}
+	var resp DeviceInfoResponse
+	if err := caller.Call(ctx, "getDeviceInfo", RequestArgs{}, &resp); err != nil {
+		return bridge.NativeDeviceInfo{}, err
+	}
+	return bridge.NativeDeviceInfo{
+		Name:         resp.Name,
+		Model:        resp.Model,
+		Manufacturer: resp.Manufacturer,
+		Platform:     resp.Platform,
+	}, nil
 }
 
 // StartMediaServer asks the native plugin to start (or reuse) its local

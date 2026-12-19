@@ -1182,6 +1182,137 @@ func TestServerCloseStopsMobileSyncTimers(t *testing.T) {
 	e.srv.Close() // idempotent
 }
 
+func TestMobileSyncDeviceMismatchRejectsSourceAndKeepsAssets(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "old-phone", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	// First phone binds the previously unowned source to device-a.
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 101,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "a.jpg", RelPath: "DCIM/a.jpg", Filename: "a.jpg",
+			MediaType: "image", Size: 100, Mtime: 1700000001,
+		}},
+		DeviceInfo: map[string]any{"name": "old-phone", "device_id": "device-aaaa"},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	rec = e.do("GET", "/api/v1/sources/"+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var bound protocol.Source
+	decodeJSONBody(t, rec, &bound)
+	if deviceIDFromInfo(bound.DeviceInfo) != "device-aaaa" {
+		t.Fatalf("source was not bound to first device: %+v", bound.DeviceInfo)
+	}
+
+	// A second phone trying the same source must get 409 before any asset
+	// upsert or MarkMissing runs.
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 102,
+		Complete:       true,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "b.jpg", RelPath: "DCIM/b.jpg", Filename: "b.jpg",
+			MediaType: "image", Size: 200, Mtime: 1700000002,
+		}},
+		DeviceInfo: map[string]any{"name": "other-phone", "device_id": "device-bbbb"},
+	}, nil)
+	mustStatus(t, rec, 409)
+	var env protocol.ErrorEnvelope
+	decodeJSONBody(t, rec, &env)
+	if env.Error.Type != "source_device_mismatch" || env.Error.Message != "该手机源已绑定到其他设备，请重新同步以创建独立手机源" {
+		t.Fatalf("unexpected mismatch error: %+v", env.Error)
+	}
+
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&state=active&page_size=100", nil, nil)
+	mustStatus(t, rec, 200)
+	var active protocol.AssetPage
+	decodeJSONBody(t, rec, &active)
+	if active.Total != 1 || len(active.Items) != 1 || active.Items[0].Filename != "a.jpg" {
+		t.Fatalf("first phone asset should remain active and second phone asset must not be written: %+v", active)
+	}
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&state=missing&page_size=100", nil, nil)
+	mustStatus(t, rec, 200)
+	var missing protocol.AssetPage
+	decodeJSONBody(t, rec, &missing)
+	if missing.Total != 0 {
+		t.Fatalf("conflicting complete sync must not mark assets missing: %+v", missing)
+	}
+
+	rec = e.do("GET", "/api/v1/sources/"+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var after protocol.Source
+	decodeJSONBody(t, rec, &after)
+	if after.Name != "old-phone" || deviceIDFromInfo(after.DeviceInfo) != "device-aaaa" {
+		t.Fatalf("conflicting sync mutated source metadata: %+v", after)
+	}
+}
+
+func TestMobileSyncRenamesSourcePublishesSSEAndPreservesDeviceID(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "initial-name", "kind": "mobile"}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	// First sync binds device_id without renaming the source.
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 201,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "rename.jpg", RelPath: "DCIM/rename.jpg", Filename: "rename.jpg",
+			MediaType: "image", Size: 100, Mtime: 1700000010,
+		}},
+		DeviceInfo: map[string]any{"name": "initial-name", "device_id": "device-aaaa"},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	// Old-style request without device_id sends a new name: rename must sync
+	// and broadcast sources.changed, while the existing device_id stays intact.
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 202,
+		DeviceInfo:     map[string]any{"name": "  新手机名  "},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	rec = e.do("GET", "/api/v1/sources/"+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var renamed protocol.Source
+	decodeJSONBody(t, rec, &renamed)
+	if renamed.Name != "新手机名" {
+		t.Fatalf("source name=%q want 新手机名", renamed.Name)
+	}
+	if deviceIDFromInfo(renamed.DeviceInfo) != "device-aaaa" {
+		t.Fatalf("old client without device_id erased existing device_id: %+v", renamed.DeviceInfo)
+	}
+
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		for _, ev := range eventsOfType(evs, "sources.changed", src.ID) {
+			var data map[string]any
+			if json.Unmarshal(ev.Data, &data) == nil && data["action"] == "updated" && data["name"] == "新手机名" {
+				return true
+			}
+		}
+		return false
+	})
+	var updated map[string]any
+	for _, ev := range eventsOfType(evs, "sources.changed", src.ID) {
+		var data map[string]any
+		if json.Unmarshal(ev.Data, &data) == nil && data["action"] == "updated" {
+			updated = data
+			break
+		}
+	}
+	if updated["source_id"] != src.ID || updated["action"] != "updated" || updated["kind"] != "mobile" || updated["name"] != "新手机名" {
+		t.Fatalf("sources.changed updated payload wrong: %+v", updated)
+	}
+}
+
 func setupMobileAsset(t *testing.T, e *testEnv, name, key string, mediaType string, fingerprint string) (protocol.Source, int64) {
 	t.Helper()
 	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": name, "kind": "mobile"}, nil)

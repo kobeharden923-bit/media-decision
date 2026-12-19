@@ -234,6 +234,9 @@ func TestErrorPassThrough(t *testing.T) {
 	if _, err := lib.StartMediaServer(ctx); err != sentinel {
 		t.Fatalf("StartMediaServer error not passed through: %v", err)
 	}
+	if _, err := lib.DeviceInfo(ctx); err != sentinel {
+		t.Fatalf("DeviceInfo error not passed through: %v", err)
+	}
 }
 
 func TestStartMediaServerCallMapping(t *testing.T) {
@@ -298,5 +301,29 @@ func TestListAlbumsAndScanAlbumsFilter(t *testing.T) {
 	gotAlbums, ok := mc.calls[1].Args["albums"].([]any)
 	if !ok || len(gotAlbums) != 2 || gotAlbums[0] != "Camera" || gotAlbums[1] != "Screenshots" {
 		t.Fatalf("albums arg mismatch: %+v", mc.calls[1].Args)
+	}
+}
+
+func TestGetDeviceInfoCallMapping(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"getDeviceInfo": map[string]any{
+			"name": "OPPO PGBM10", "model": "PGBM10",
+			"manufacturer": "OPPO", "platform": "android",
+		},
+	}}
+	lib := NewWithCaller(mc)
+	got, err := lib.DeviceInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bridge.NativeDeviceInfo{
+		Name: "OPPO PGBM10", Model: "PGBM10",
+		Manufacturer: "OPPO", Platform: "android",
+	}
+	if got != want {
+		t.Fatalf("getDeviceInfo result mismatch: got=%+v want=%+v", got, want)
+	}
+	if len(mc.calls) != 1 || mc.calls[0].Method != "getDeviceInfo" || len(mc.calls[0].Args) != 0 {
+		t.Fatalf("unexpected getDeviceInfo calls: %+v", mc.calls)
 	}
 }

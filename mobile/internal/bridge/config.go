@@ -1,6 +1,8 @@
 package bridge
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ type Config struct {
 	HubURL           string   `json:"hub_url"`
 	AuthToken        string   `json:"auth_token,omitempty"`
 	DeviceName       string   `json:"device_name"`
+	DeviceID         string   `json:"device_id,omitempty"`
 	SourceID         string   `json:"source_id,omitempty"`
 	LastSyncAt       string   `json:"last_sync_at,omitempty"`
 	DefaultSinceDays int      `json:"default_since_days"`
@@ -53,6 +56,7 @@ func (c *Config) Normalize() {
 	c.HubURL = strings.TrimSpace(c.HubURL)
 	c.AuthToken = strings.TrimSpace(c.AuthToken)
 	c.DeviceName = strings.TrimSpace(c.DeviceName)
+	c.DeviceID = strings.TrimSpace(c.DeviceID)
 	c.SourceID = strings.TrimSpace(c.SourceID)
 	c.LastSyncAt = strings.TrimSpace(c.LastSyncAt)
 	if c.DeviceName == "" {
@@ -148,6 +152,14 @@ func (s *ConfigStore) setOnChange(fn func(old, next Config)) {
 	s.mu.Unlock()
 }
 
+func newDeviceID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
 // NewConfigStore opens or creates the config file in dataDir.
 func NewConfigStore(dataDir string) (*ConfigStore, error) {
 	if strings.TrimSpace(dataDir) == "" {
@@ -163,6 +175,11 @@ func NewConfigStore(dataDir string) (*ConfigStore, error) {
 	}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
+		id, err := newDeviceID()
+		if err != nil {
+			return nil, fmt.Errorf("generate device id: %w", err)
+		}
+		s.cfg.DeviceID = id
 		if err := s.writeLocked(s.cfg); err != nil {
 			return nil, err
 		}
@@ -176,6 +193,18 @@ func NewConfigStore(dataDir string) (*ConfigStore, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	cfg.Normalize()
+	if cfg.DeviceID == "" {
+		id, err := newDeviceID()
+		if err != nil {
+			return nil, fmt.Errorf("generate device id: %w", err)
+		}
+		cfg.DeviceID = id
+		s.cfg = cfg.Clone()
+		if err := s.writeLocked(s.cfg); err != nil {
+			return nil, fmt.Errorf("persist device id: %w", err)
+		}
+		return s, nil
+	}
 	s.cfg = cfg.Clone()
 	return s, nil
 }
@@ -199,6 +228,9 @@ func (s *ConfigStore) Set(cfg Config) error {
 	cfg.Normalize()
 	s.mu.Lock()
 	old := s.cfg.Clone()
+	if cfg.DeviceID == "" && old.DeviceID != "" {
+		cfg.DeviceID = old.DeviceID
+	}
 	if err := s.writeLocked(cfg); err != nil {
 		s.mu.Unlock()
 		return err
@@ -224,6 +256,9 @@ func (s *ConfigStore) Update(fn func(*Config) error) error {
 		return err
 	}
 	next.Normalize()
+	if old.DeviceID != "" {
+		next.DeviceID = old.DeviceID
+	}
 	if err := s.writeLocked(next); err != nil {
 		s.mu.Unlock()
 		return err

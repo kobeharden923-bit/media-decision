@@ -106,6 +106,21 @@ type MediaStreamProvider interface {
 	StartMediaServer(ctx context.Context) (MediaStreamEndpoint, error)
 }
 
+// NativeDeviceInfo describes the phone's native model identity.
+type NativeDeviceInfo struct {
+	Name         string `json:"name"`
+	Model        string `json:"model"`
+	Manufacturer string `json:"manufacturer"`
+	Platform     string `json:"platform"`
+}
+
+// DeviceInfoProvider is an optional PhotoLibrary extension that reports the
+// native device model information used for the default mobile source name and
+// device_info payload.
+type DeviceInfoProvider interface {
+	DeviceInfo(ctx context.Context) (NativeDeviceInfo, error)
+}
+
 // PhotoLibrary abstracts iOS Photos / Android MediaStore access.
 type PhotoLibrary interface {
 	RequestPermission(ctx context.Context) (PermissionStatus, error)
@@ -140,10 +155,15 @@ type MockPhotoLibrary struct {
 	streamEndpoint *MediaStreamEndpoint
 	streamServer   *http.Server
 	streamListener net.Listener
+
+	deviceInfo      NativeDeviceInfo
+	deviceInfoErr   error
+	deviceInfoCalls int
 }
 
 var _ AlbumLister = (*MockPhotoLibrary)(nil)
 var _ MediaStreamProvider = (*MockPhotoLibrary)(nil)
+var _ DeviceInfoProvider = (*MockPhotoLibrary)(nil)
 
 // NewMockPhotoLibrary creates a mock library with authorized permission.
 func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
@@ -160,6 +180,21 @@ func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
 	}
 	m.assets = append(m.assets, assets...)
 	return m
+}
+
+func (m *MockPhotoLibrary) DeviceInfo(ctx context.Context) (NativeDeviceInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return NativeDeviceInfo{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deviceInfoCalls++
+	if m.deviceInfoErr != nil {
+		return NativeDeviceInfo{}, m.deviceInfoErr
+	}
+	return m.deviceInfo, nil
 }
 
 func (m *MockPhotoLibrary) RequestPermission(ctx context.Context) (PermissionStatus, error) {
@@ -372,6 +407,24 @@ func (m *MockPhotoLibrary) TrashAssets(ctx context.Context, localIDs []string) (
 }
 
 // --- test / desktop helpers ---
+
+func (m *MockPhotoLibrary) SetDeviceInfo(info NativeDeviceInfo) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deviceInfo = info
+}
+
+func (m *MockPhotoLibrary) SetDeviceInfoError(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deviceInfoErr = err
+}
+
+func (m *MockPhotoLibrary) DeviceInfoCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.deviceInfoCalls
+}
 
 func (m *MockPhotoLibrary) SetPermission(p PermissionStatus) {
 	m.mu.Lock()

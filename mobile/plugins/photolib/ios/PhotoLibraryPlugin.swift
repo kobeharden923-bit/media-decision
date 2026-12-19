@@ -33,6 +33,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         switch method {
         case "requestPermission":
             requestPermission(reply)
+        case "getDeviceInfo":
+            getDeviceInfo(reply)
         case "listAlbums":
             listAlbums(reply)
         case "scanAssets":
@@ -60,6 +62,17 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             }
             reply(.success(["status": mapped]))
         }
+    }
+
+    // MARK: - Device info
+
+    private func getDeviceInfo(_ reply: @escaping PluginReply) {
+        reply(.success([
+            "name": UIDevice.current.name,
+            "model": UIDevice.current.model,
+            "manufacturer": "Apple",
+            "platform": "ios",
+        ]))
     }
 
     // MARK: - Albums & metadata

@@ -65,6 +65,11 @@ type Bridge struct {
 	streamsMu     sync.Mutex
 	activeStreams map[string]context.CancelFunc
 	streamSem     chan struct{}
+
+	deviceInfoMu     sync.Mutex
+	deviceInfoLoaded bool
+	deviceInfo       NativeDeviceInfo
+	deviceInfoErr    error
 }
 
 func defaultTransport() *http.Transport {
@@ -156,7 +161,11 @@ func (b *Bridge) UpdateConfig(patch ConfigPatch) (Config, error) {
 	hubChanged := false
 	err := b.cfgStore.Update(func(c *Config) error {
 		oldURL := strings.TrimRight(strings.TrimSpace(c.HubURL), "/")
+		oldDeviceID := c.DeviceID
 		patch.Apply(c)
+		if oldDeviceID != "" {
+			c.DeviceID = oldDeviceID
+		}
 		newURL := strings.TrimRight(strings.TrimSpace(c.HubURL), "/")
 		if patch.HubURL != nil && oldURL != newURL {
 			hubChanged = true
@@ -183,6 +192,7 @@ type StatusResponse struct {
 	AuthTokenSet        bool       `json:"auth_token_set"`
 	AuthTokenMasked     string     `json:"auth_token_masked,omitempty"`
 	DeviceName          string     `json:"device_name"`
+	DeviceID            string     `json:"device_id"`
 	SourceID            string     `json:"source_id"`
 	LastSyncAt          string     `json:"last_sync_at,omitempty"`
 	DefaultSinceDays    int        `json:"default_since_days"`
@@ -203,11 +213,73 @@ func maskToken(token string) string {
 	return "••••" + token[len(token)-4:]
 }
 
-// Status builds the sanitized status payload for the mobile UI.
-func (b *Bridge) Status(ctx context.Context) StatusResponse {
-	cfg := b.cfgStore.Get()
+func isDefaultDeviceName(name string) bool {
+	n := strings.TrimSpace(name)
+	return n == "" || n == defaultDevice
+}
+
+// nativeDeviceInfo caches the optional native device-info provider result so
+// the native plugin is queried at most once per Bridge instance.
+func (b *Bridge) nativeDeviceInfo(ctx context.Context) (NativeDeviceInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	b.deviceInfoMu.Lock()
+	defer b.deviceInfoMu.Unlock()
+	if b.deviceInfoLoaded {
+		return b.deviceInfo, b.deviceInfoErr
+	}
+	b.deviceInfoLoaded = true
+	provider, ok := b.lib.(DeviceInfoProvider)
+	if !ok || provider == nil {
+		return NativeDeviceInfo{}, nil
+	}
+	info, err := provider.DeviceInfo(ctx)
+	b.deviceInfo = info
+	b.deviceInfoErr = err
+	return info, err
+}
+
+// ensureDefaultDeviceName fills the default placeholder device name with the
+// real native model name once and persists it. Custom user names are kept.
+func (b *Bridge) ensureDefaultDeviceName(ctx context.Context, cfg Config) (Config, error) {
+	if !isDefaultDeviceName(cfg.DeviceName) {
+		return cfg, nil
+	}
+	info, err := b.nativeDeviceInfo(ctx)
+	if err != nil {
+		return cfg, nil
+	}
+	name := strings.TrimSpace(info.Name)
+	if name == "" || strings.TrimSpace(cfg.DeviceName) == name {
+		return cfg, nil
+	}
+	return b.UpdateConfig(ConfigPatch{DeviceName: &name})
+}
+
+func (b *Bridge) deviceInfoPayload(ctx context.Context, cfg Config) map[string]any {
+	info, _ := b.nativeDeviceInfo(ctx)
+	platform := strings.TrimSpace(info.Platform)
+	if platform == "" {
+		platform = "mobile"
+	}
+	return map[string]any{
+		"app":       "decision-studio",
+		"platform":  platform,
+		"name":      cfg.DeviceName,
+		"model":     info.Model,
+		"device_id": cfg.DeviceID,
+	}
+}
+
+// Status builds the sanitized status payload for the mobile UI.
+func (b *Bridge) Status(ctx context.Context) StatusResponse {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := b.cfgStore.Get()
+	if updated, err := b.ensureDefaultDeviceName(ctx, cfg); err == nil {
+		cfg = updated
 	}
 	selectedAlbums := make([]string, len(cfg.SelectedAlbums))
 	copy(selectedAlbums, cfg.SelectedAlbums)
@@ -217,6 +289,7 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 		AuthTokenSet:     cfg.AuthToken != "",
 		AuthTokenMasked:  maskToken(cfg.AuthToken),
 		DeviceName:       cfg.DeviceName,
+		DeviceID:         cfg.DeviceID,
 		SourceID:         cfg.SourceID,
 		LastSyncAt:       cfg.LastSyncAt,
 		DefaultSinceDays: cfg.DefaultSinceDays,
@@ -337,6 +410,23 @@ func hubErrorMessage(data []byte, fallback string) string {
 	return fallback
 }
 
+type hubHTTPError struct {
+	Method  string
+	Path    string
+	Status  int
+	Type    string
+	Message string
+}
+
+func (e *hubHTTPError) Error() string {
+	return fmt.Sprintf("Hub %s %s -> HTTP %d: %s", e.Method, e.Path, e.Status, e.Message)
+}
+
+func isSourceDeviceMismatchError(err error) bool {
+	var he *hubHTTPError
+	return errors.As(err, &he) && he.Status == http.StatusConflict && he.Type == "source_device_mismatch"
+}
+
 func (b *Bridge) hubRequestBytes(ctx context.Context, cfg Config, method, path string, body []byte, contentType string, out any) error {
 	resp, err := b.hubRequest(ctx, cfg, method, path, body, contentType)
 	if err != nil {
@@ -349,7 +439,15 @@ func (b *Bridge) hubRequestBytes(ctx context.Context, cfg Config, method, path s
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := hubErrorMessage(data, http.StatusText(resp.StatusCode))
-		return fmt.Errorf("Hub %s %s -> HTTP %d: %s", method, path, resp.StatusCode, msg)
+		var env mp.ErrorEnvelope
+		typ := ""
+		if json.Unmarshal(data, &env) == nil {
+			if env.Error.Message != "" {
+				msg = env.Error.Message
+			}
+			typ = strings.TrimSpace(env.Error.Type)
+		}
+		return &hubHTTPError{Method: method, Path: path, Status: resp.StatusCode, Type: typ, Message: msg}
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {

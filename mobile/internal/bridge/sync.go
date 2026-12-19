@@ -183,18 +183,55 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 		return fmt.Errorf("照片库访问权限不足: %s", perm)
 	}
 
-	sourceID, err := b.ensureSource(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	cfg = b.cfgStore.Get()
-	if cfg.SourceID != sourceID {
-		if _, err := b.UpdateConfig(ConfigPatch{SourceID: &sourceID}); err != nil {
+	retryMismatch := true
+	for {
+		cfg = b.cfgStore.Get()
+		cfg, err = b.ensureDefaultDeviceName(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		sourceID, err := b.ensureSource(ctx, cfg)
+		if err != nil {
 			return err
 		}
 		cfg = b.cfgStore.Get()
-	}
+		if cfg.SourceID != sourceID {
+			if _, err := b.UpdateConfig(ConfigPatch{SourceID: &sourceID}); err != nil {
+				return err
+			}
+			cfg = b.cfgStore.Get()
+		}
 
+		err = b.runSyncPass(ctx, cfg, sourceID, opts, days)
+		if err == nil {
+			now := time.Now().Format(time.RFC3339)
+			_ = b.cfgStore.Update(func(c *Config) error {
+				c.LastSyncAt = now
+				return nil
+			})
+			return nil
+		}
+		if isSourceDeviceMismatchError(err) && retryMismatch {
+			retryMismatch = false
+			empty := ""
+			if _, uerr := b.UpdateConfig(ConfigPatch{SourceID: &empty}); uerr != nil {
+				return uerr
+			}
+			b.updateStatus(func(s *SyncStatus) {
+				s.Phase = "scanning"
+				s.Scanned = 0
+				s.MissingFramesTotal = 0
+				s.UploadedFrames = 0
+				s.Failed = 0
+				s.LastError = ""
+			})
+			continue
+		}
+		return err
+	}
+}
+
+func (b *Bridge) runSyncPass(ctx context.Context, cfg Config, sourceID string, opts SyncOptions, days int) error {
 	fullScan := days <= 0
 	var cutoff int64
 	if !fullScan {
@@ -374,11 +411,6 @@ func (b *Bridge) runSync(ctx context.Context, opts SyncOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	now := time.Now().Format(time.RFC3339)
-	_ = b.cfgStore.Update(func(c *Config) error {
-		c.LastSyncAt = now
-		return nil
-	})
 	return nil
 }
 
@@ -473,11 +505,7 @@ func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, gen
 		Assets:         make([]mp.MobileAsset, 0, len(assets)),
 		SeenGeneration: generation,
 		Complete:       complete,
-		DeviceInfo: map[string]any{
-			"name":     cfg.DeviceName,
-			"platform": "mobile",
-			"app":      "decision-studio",
-		},
+		DeviceInfo:     b.deviceInfoPayload(ctx, cfg),
 	}
 	for _, a := range assets {
 		req.Assets = append(req.Assets, b.buildMobileAsset(cfg, sourceID, a))
@@ -643,15 +671,51 @@ func (b *Bridge) uploadFrames(ctx context.Context, cfg Config, sourceID string, 
 	return up, nil
 }
 
+func sourceDeviceID(s mp.Source) string {
+	if s.DeviceInfo == nil {
+		return ""
+	}
+	id, ok := s.DeviceInfo["device_id"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(id)
+}
+
 func (b *Bridge) ensureSource(ctx context.Context, cfg Config) (string, error) {
+	updated, err := b.ensureDefaultDeviceName(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
+	cfg = updated
 	var sources []mp.Source
 	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodGet, "/api/v1/sources", nil, &sources); err != nil {
 		return "", err
 	}
 	if cfg.SourceID != "" {
 		for _, s := range sources {
-			if s.ID == cfg.SourceID && s.Kind == mp.SourceKindMobile {
+			if s.ID != cfg.SourceID || s.Kind != mp.SourceKindMobile {
+				continue
+			}
+			owner := sourceDeviceID(s)
+			if owner == "" || owner == cfg.DeviceID {
 				return s.ID, nil
+			}
+			// Conflict: another phone has already claimed this old source.
+			// Never reuse it; look for our own source or create one below.
+			break
+		}
+	}
+	if cfg.DeviceID != "" {
+		for _, s := range sources {
+			if s.Kind == mp.SourceKindMobile && sourceDeviceID(s) == cfg.DeviceID {
+				sourceID := s.ID
+				if cfg.SourceID != sourceID {
+					if _, err := b.UpdateConfig(ConfigPatch{SourceID: &sourceID}); err != nil {
+						return "", err
+					}
+				}
+				return sourceID, nil
 			}
 		}
 	}
@@ -659,19 +723,12 @@ func (b *Bridge) ensureSource(ctx context.Context, cfg Config) (string, error) {
 	if name == "" {
 		name = defaultDevice
 	}
-	for _, s := range sources {
-		if s.Kind == mp.SourceKindMobile && s.Name == name {
-			sourceID := s.ID
-			if cfg.SourceID != sourceID {
-				if _, err := b.UpdateConfig(ConfigPatch{SourceID: &sourceID}); err != nil {
-					return "", err
-				}
-			}
-			return sourceID, nil
-		}
-	}
 	var created mp.Source
-	body := map[string]any{"name": name, "kind": mp.SourceKindMobile}
+	body := map[string]any{
+		"name":        name,
+		"kind":        mp.SourceKindMobile,
+		"device_info": b.deviceInfoPayload(ctx, cfg),
+	}
 	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodPost, "/api/v1/sources", body, &created); err != nil {
 		return "", err
 	}
@@ -694,12 +751,11 @@ func (b *Bridge) findSourceID(ctx context.Context, cfg Config) (string, error) {
 	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodGet, "/api/v1/sources", nil, &sources); err != nil {
 		return "", err
 	}
-	name := strings.TrimSpace(cfg.DeviceName)
-	if name == "" {
-		name = defaultDevice
+	if cfg.DeviceID == "" {
+		return "", nil
 	}
 	for _, s := range sources {
-		if s.Kind == mp.SourceKindMobile && s.Name == name {
+		if s.Kind == mp.SourceKindMobile && sourceDeviceID(s) == cfg.DeviceID {
 			sourceID := s.ID
 			_, _ = b.UpdateConfig(ConfigPatch{SourceID: &sourceID})
 			return sourceID, nil

@@ -147,6 +147,17 @@ type mobileSyncResponse struct {
 	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
 }
 
+func deviceIDFromInfo(info map[string]any) string {
+	if info == nil {
+		return ""
+	}
+	id, ok := info["device_id"].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(id)
+}
+
 func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("source_id")
 	src, err := s.Store.GetSource(r.Context(), sourceID)
@@ -161,6 +172,12 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	var req protocol.MobileSyncRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	existingDevID := deviceIDFromInfo(src.DeviceInfo)
+	incomingDevID := deviceIDFromInfo(req.DeviceInfo)
+	if existingDevID != "" && incomingDevID != "" && existingDevID != incomingDevID {
+		writeError(w, http.StatusConflict, "该手机源已绑定到其他设备，请重新同步以创建独立手机源", "source_device_mismatch")
 		return
 	}
 	gen := req.SeenGeneration
@@ -250,14 +267,43 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		resp.MissingMarked = n
 		resp.Missing = int(n)
 	}
+	renamed := false
 	if req.DeviceInfo != nil || len(req.ExcludeDirs) > 0 {
 		if req.ExcludeDirs != nil {
 			src.ExcludeDirs = req.ExcludeDirs
 		}
 		if req.DeviceInfo != nil {
-			src.DeviceInfo = req.DeviceInfo
+			merged := make(map[string]any, len(src.DeviceInfo)+len(req.DeviceInfo))
+			for k, v := range src.DeviceInfo {
+				merged[k] = v
+			}
+			for k, v := range req.DeviceInfo {
+				merged[k] = v
+			}
+			if incomingDevID != "" {
+				merged["device_id"] = incomingDevID
+			} else if existingDevID != "" {
+				merged["device_id"] = existingDevID
+			}
+			if rawName, ok := req.DeviceInfo["name"]; ok {
+				if name, ok := rawName.(string); ok {
+					if trimmed := strings.TrimSpace(name); trimmed != "" {
+						merged["name"] = trimmed
+						if trimmed != src.Name {
+							src.Name = trimmed
+							renamed = true
+						}
+					}
+				}
+			}
+			src.DeviceInfo = merged
 		}
-		_ = s.Store.UpdateSource(r.Context(), src)
+		if err := s.Store.UpdateSource(r.Context(), src); err == nil && renamed {
+			data, _ := json.Marshal(map[string]any{
+				"source_id": src.ID, "action": "updated", "kind": src.Kind, "name": src.Name,
+			})
+			s.publish(protocol.SSEEvent{Type: "sources.changed", SourceID: src.ID, Data: data})
+		}
 	}
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
 	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {

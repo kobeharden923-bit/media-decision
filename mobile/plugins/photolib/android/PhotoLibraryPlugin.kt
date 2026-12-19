@@ -101,6 +101,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
             "requestPermission" -> requestPermission(reply)
+            "getDeviceInfo" -> getDeviceInfo(reply)
             "listAlbums" -> listAlbums(reply)
             "scanAssets" -> scanAssets(args, reply)
             "getFrames" -> getFrames(args, reply)
@@ -150,6 +151,31 @@ class PhotoLibraryPlugin : MyGoPlugin {
         PluginHost.requestPermissions(requiredPermissions()) { _ ->
             reply.success(JSONObject().put("status", permissionStatus()))
         }
+    }
+
+    // MARK: - Device info
+
+    private fun getDeviceInfo(reply: PluginReply) {
+        val model = Build.MODEL.orEmpty().trim()
+        val manufacturer = Build.MANUFACTURER.orEmpty().trim()
+        val brand = Build.BRAND.orEmpty().trim()
+        val preferred = brand.ifEmpty { manufacturer }
+        val startsWithKnownPrefix =
+            (brand.isNotEmpty() && model.startsWith(brand, ignoreCase = true)) ||
+                (manufacturer.isNotEmpty() && model.startsWith(manufacturer, ignoreCase = true))
+        val combined = listOf(preferred, model).filter { it.isNotEmpty() }.joinToString(" ")
+        val name = when {
+            model.isNotEmpty() && startsWithKnownPrefix -> model
+            combined.isNotEmpty() -> combined
+            else -> "Android 手机"
+        }
+        reply.success(
+            JSONObject()
+                .put("name", name)
+                .put("model", model)
+                .put("manufacturer", manufacturer)
+                .put("platform", "android")
+        )
     }
 
     // MARK: - Albums & metadata
