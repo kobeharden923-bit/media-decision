@@ -13,6 +13,8 @@ const state = {
   syncTimer: null,
   sse: null,
   sseTimer: null,
+  deletePollTimer: null,
+  legacyVisibilityBound: false,
   finishingSync: false,
   qrStream: null,
   qrTimer: null,
@@ -576,6 +578,10 @@ async function saveAndTestConnection(override = null) {
 }
 
 function connectSSE() {
+  if (state.deletePollTimer) {
+    clearInterval(state.deletePollTimer);
+    state.deletePollTimer = null;
+  }
   if (typeof window.mygo?.on === 'function') {
     // Native channel mode: Android WebView buffers proxied SSE responses, so
     // events arrive through the Go event loop via mygo.on("hub:event").
@@ -600,6 +606,33 @@ function connectSSE() {
         }
       });
     }
+    return;
+  }
+  if (typeof window.mygoAndroid !== 'undefined') {
+    // Old Android WebView without document-start scripts: proxied EventSource
+    // SSE responses are buffered by WebResourceResponse, so poll the pending
+    // delete queue while visible instead of opening EventSource.
+    if (state.sse) {
+      try { state.sse.close(); } catch { /* ignore */ }
+      state.sse = null;
+    }
+    if (state.sseTimer) {
+      clearTimeout(state.sseTimer);
+      state.sseTimer = null;
+    }
+    if (!state.legacyVisibilityBound) {
+      state.legacyVisibilityBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.status?.configured) {
+          loadPendingDeletes().catch(() => {});
+        }
+      });
+    }
+    state.deletePollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && state.status?.configured) {
+        loadPendingDeletes().catch(() => {});
+      }
+    }, 6000);
     return;
   }
   if (state.sse) {

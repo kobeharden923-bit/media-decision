@@ -1035,6 +1035,52 @@ func TestHubProxyRoutesAuthSSEAndStatic(t *testing.T) {
 	}
 }
 
+func TestEmbeddedAndroidBodyPolyfillAndIndexOrder(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+	proxy := h.proxy
+
+	// The old-WebView body polyfill is embedded and served as a static asset.
+	req := httptest.NewRequest(http.MethodGet, "http://mobile.local/android_body_polyfill.js", nil)
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("android_body_polyfill.js code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	polyfill := rec.Body.String()
+	for _, want := range []string{"window.mygoAndroid", "window.__mygoBodies", "X-MyGo-Body", "putBody"} {
+		if !strings.Contains(polyfill, want) {
+			t.Fatalf("android_body_polyfill.js missing %q", want)
+		}
+	}
+
+	// index.html loads the polyfill synchronously in <head>, before app.js.
+	req = httptest.NewRequest(http.MethodGet, "http://mobile.local/", nil)
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("index code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	index := rec.Body.String()
+	polyTag := `<script src="/android_body_polyfill.js"></script>`
+	appTag := `<script type="module" src="/app.js"></script>`
+	polyIdx := strings.Index(index, polyTag)
+	appIdx := strings.Index(index, appTag)
+	headStart := strings.Index(index, "<head>")
+	headEnd := strings.Index(index, "</head>")
+	if polyIdx < 0 {
+		t.Fatalf("index.html missing %s", polyTag)
+	}
+	if appIdx < 0 {
+		t.Fatalf("index.html missing %s", appTag)
+	}
+	if polyIdx >= appIdx {
+		t.Fatalf("android_body_polyfill.js must be loaded before app.js: poly=%d app=%d", polyIdx, appIdx)
+	}
+	if headStart < 0 || headEnd < 0 || polyIdx < headStart || polyIdx > headEnd {
+		t.Fatalf("android_body_polyfill.js must be inside <head>: head=(%d,%d) poly=%d", headStart, headEnd, polyIdx)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, pred func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
