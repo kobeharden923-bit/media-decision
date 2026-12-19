@@ -198,7 +198,8 @@
               <option value="status">分流状态</option>
             </select>
             <button id="toggleCheckFilterBtn" class="btn btn-mini" type="button" aria-expanded="false">检测项筛查 ▾</button>
-            <button id="selectPageBtn" class="btn btn-mini" type="button">全选本页</button>
+            <button id="batchModeBtn" class="btn btn-mini" type="button">批量选择</button>
+            <button id="selectLoadedBtn" class="btn btn-mini" type="button">全选已加载</button>
           </div>
           <div id="checkFilterRow" class="toolbar-row check-filter-row hidden">
             <select id="checkFilterName" title="按检测项筛查">
@@ -208,48 +209,40 @@
             <button id="applyCheckFilterBtn" class="btn btn-mini btn-primary" type="button">应用</button>
             <button id="clearCheckFilterBtn" class="btn btn-mini" type="button">清除</button>
           </div>
-          <div id="batchRow" class="toolbar-row batch-row hidden">
-            <span id="selectionSummary" class="selection-summary">已选 0 项</span>
-            <button id="batchSelectPageBtn" class="btn btn-mini" type="button">全选本页</button>
-            <button id="clearSelectionBtn" class="btn btn-mini" type="button">取消选择</button>
-            <span class="spacer"></span>
-            <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">批量移入隔离区</button>
-            <button id="batchIntentBtn" class="btn btn-mini btn-soft" type="button">加入手机待删队列</button>
-          </div>
         </div>
 
         <div id="galleryArea" class="gallery-area">
           <div id="galleryGrid" class="gallery-grid"></div>
           <div id="galleryEmpty" class="empty-state hidden">当前筛选条件下没有素材</div>
+          <div id="galleryStreamStatus" class="gallery-stream-status">
+            <span id="galleryStreamText"></span>
+            <button id="galleryRetryBtn" class="btn btn-mini hidden" type="button">重试</button>
+          </div>
+          <div id="gallerySentinel" class="gallery-sentinel" aria-hidden="true"></div>
         </div>
 
-        <footer class="pagination-bar">
-          <button id="prevPageBtn" class="btn btn-mini" type="button">← 上一页</button>
-          <span id="pageInfo" class="page-info">第 1 / 1 页 · 共 0 项</span>
-          <button id="nextPageBtn" class="btn btn-mini" type="button">下一页 →</button>
-          <select id="pageSizeSelect" title="每页条数">
-            <option value="24">24 / 页</option>
-            <option value="48" selected>48 / 页</option>
-            <option value="96">96 / 页</option>
-          </select>
-        </footer>
+        <div id="batchActionBar" class="batch-action-bar hidden">
+          <div class="batch-bar-left">
+            <span id="selectionSummary" class="selection-summary">已选 0 项</span>
+            <button id="batchSelectLoadedBtn" class="btn btn-mini" type="button">全选已加载 (0)</button>
+            <button id="batchInvertBtn" class="btn btn-mini" type="button">反选</button>
+            <button id="clearSelectionBtn" class="btn btn-mini" type="button">清空</button>
+          </div>
+          <div class="batch-bar-right">
+            <button id="batchKeepBtn" class="btn btn-mini" type="button">批量保留</button>
+            <button id="batchReviewBtn" class="btn btn-mini" type="button">批量复核</button>
+            <button id="batchFilterBtn" class="btn btn-mini" type="button">批量过滤</button>
+            <button id="batchRescreenBtn" class="btn btn-mini btn-soft" type="button">重筛已选</button>
+            <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">移入隔离区</button>
+            <button id="batchIntentBtn" class="btn btn-mini btn-soft" type="button">加入手机待删队列</button>
+          </div>
+        </div>
       </section>
-
-      <aside id="rightPanel" class="panel right-panel inspector-panel">
-        <div class="section-head inspector-head">
-          <h2>详情检查器</h2>
-          <span id="inspectorStatusBadge" class="badge badge-muted">未选择</span>
-        </div>
-        <div id="inspectorBody" class="inspector-body">
-          <div class="empty-state">点击中间网格中的素材查看详情<br><small>快捷键：方向键切图 · 1 保留 · 2 复核 · 3 过滤</small></div>
-        </div>
-      </aside>
     </main>
 
     <nav id="mobileTabs" class="mobile-tabs" aria-label="移动端导航">
       <button data-tab="sources" type="button"><span>⚙</span><small>源与规则</small></button>
       <button data-tab="browse" type="button" class="active"><span>▦</span><small>浏览</small></button>
-      <button data-tab="inspector" type="button"><span>◉</span><small>详情</small></button>
       <button data-tab="cleanup" type="button"><span>🧹</span><small>清理</small></button>
     </nav>
   </div>
@@ -325,6 +318,46 @@
     </div>
   </div>
 
+  <div id="previewModal" class="modal preview-modal hidden" role="dialog" aria-modal="true" aria-label="预览与筛选">
+    <div class="preview-shell">
+      <header class="preview-header">
+        <div class="preview-header-left">
+          <span id="previewCounter" class="preview-counter">0 / 0</span>
+          <strong id="previewFilename" class="preview-filename"></strong>
+          <span id="previewStatusBadge" class="badge badge-muted">未选择</span>
+        </div>
+        <div class="preview-header-right">
+          <label class="preview-select-label"><input id="previewSelectCheck" type="checkbox"> 选择</label>
+          <button id="previewToggleSidebarBtn" class="btn btn-mini" type="button" title="收起/展开详情 (i)">收起详情</button>
+          <button id="previewCloseBtn" class="icon-btn" type="button" aria-label="关闭">✕</button>
+        </div>
+      </header>
+      <div id="previewLayout" class="preview-layout">
+        <section class="preview-stage">
+          <button id="previewPrevBtn" class="preview-nav preview-prev" type="button" aria-label="上一张">‹</button>
+          <div id="previewMediaViewport" class="preview-media-viewport"></div>
+          <button id="previewNextBtn" class="preview-nav preview-next" type="button" aria-label="下一张">›</button>
+          <div id="previewFrames" class="preview-frames"></div>
+          <div class="preview-dock">
+            <div class="preview-dock-actions">
+              <button class="btn btn-mini" data-override="kept" type="button">1 · 保留</button>
+              <button class="btn btn-mini" data-override="review" type="button">2 · 复核</button>
+              <button class="btn btn-mini" data-override="filtered" type="button">3 · 过滤</button>
+            </div>
+            <label class="preview-auto-next"><input id="previewAutoNext" type="checkbox" checked> 标注后自动下一张</label>
+            <div class="preview-dock-extra">
+              <button id="previewTrashBtn" class="btn btn-mini danger-text" type="button">移入隔离区</button>
+              <button id="previewIntentBtn" class="btn btn-mini btn-soft" type="button">加入待删队列</button>
+            </div>
+          </div>
+        </section>
+        <aside id="previewSidebar" class="preview-sidebar">
+          <div id="previewSidebarBody" class="preview-sidebar-body"></div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
   <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-narrow">
       <div class="modal-head">
@@ -337,18 +370,6 @@
           <button id="confirmOkBtn" class="btn btn-danger" type="button">确认</button>
         </div>
       </div>
-    </div>
-  </div>
-
-  <div id="imageLightboxModal" class="modal lightbox-modal hidden" role="dialog" aria-modal="true" aria-label="图片放大预览">
-    <button class="icon-btn lightbox-close" data-close="imageLightboxModal" type="button" aria-label="关闭">✕</button>
-    <button id="imageLightboxPrev" class="lightbox-nav lightbox-prev" type="button" aria-label="上一帧">‹</button>
-    <img id="imageLightboxImg" src="" alt="">
-    <video id="imageLightboxVideo" class="hidden" controls playsinline></video>
-    <button id="imageLightboxNext" class="lightbox-nav lightbox-next" type="button" aria-label="下一帧">›</button>
-    <div class="lightbox-caption">
-      <strong id="imageLightboxTitle"></strong>
-      <span id="imageLightboxMeta"></span>
     </div>
   </div>
 

@@ -1945,3 +1945,205 @@ func TestCreateTaskRejectsStaleRuleSignature(t *testing.T) {
 	}
 	_ = waitTask(t, e, task.ID, protocol.TaskStatusDone)
 }
+
+func createLocalSourceWithFiles(t *testing.T, e *testEnv, names ...string) protocol.Source {
+	t.Helper()
+	root := t.TempDir()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("content-"+name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "batch-local", "kind": "local", "root_path": root}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/scan", nil, nil)
+	mustStatus(t, rec, 200)
+	return src
+}
+
+func TestBatchOverrideAssetsEndpointAndCountsSSE(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	src := createLocalSourceWithFiles(t, e, "a.jpg", "b.jpg", "c.jpg")
+
+	rec := e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active protocol.RuleSet
+	decodeJSONBody(t, rec, &active)
+
+	// Evaluate all assets first so AI scores/match_score/raw_response exist.
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active.Signature,
+		"scope": map[string]any{"concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tk protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tk)
+	done := waitTask(t, e, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 3 || done.ErrorCount != 0 {
+		t.Fatalf("initial task stats: %+v", done)
+	}
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=10", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if len(page.Items) != 3 {
+		t.Fatalf("initial assets=%d want 3", len(page.Items))
+	}
+	id1, id2, id3 := page.Items[0].ID, page.Items[1].ID, page.Items[2].ID
+
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec = e.do("POST", "/api/v1/assets/batch-override", map[string]any{
+		"asset_ids":   []int64{id1, id2, id1, 0, -5, 999999},
+		"status":      protocol.StatusFiltered,
+		"reason":      "",
+		"rule_set_id": active.ID,
+	}, nil)
+	mustStatus(t, rec, 200)
+	var res struct {
+		OK       bool                 `json:"ok"`
+		Updated  int                  `json:"updated"`
+		AssetIDs []int64              `json:"asset_ids"`
+		Status   string               `json:"status"`
+		Counts   protocol.AssetCounts `json:"counts"`
+	}
+	decodeJSONBody(t, rec, &res)
+	if !res.OK || res.Updated != 2 || len(res.AssetIDs) != 2 || res.AssetIDs[0] != id1 || res.AssetIDs[1] != id2 ||
+		res.Status != protocol.StatusFiltered {
+		t.Fatalf("batch override response mismatch: %+v", res)
+	}
+	if res.Counts.All != 3 || res.Counts.Kept != 1 || res.Counts.Filtered != 2 || res.Counts.Review != 0 || res.Counts.Pending != 0 {
+		t.Fatalf("batch override counts mismatch: %+v", res.Counts)
+	}
+
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "decisions.batch_updated", src.ID)) >= 1
+	})
+	ev := eventsOfType(evs, "decisions.batch_updated", src.ID)[0]
+	data := eventDataObject(t, ev)
+	if data["source_id"] != src.ID || data["status"] != protocol.StatusFiltered || data["rule_signature"] != active.Signature {
+		t.Fatalf("batch SSE payload mismatch: %+v", data)
+	}
+	rawIDs, ok := data["asset_ids"].([]any)
+	if !ok || len(rawIDs) != 2 || int64(rawIDs[0].(float64)) != id1 || int64(rawIDs[1].(float64)) != id2 {
+		t.Fatalf("batch SSE asset_ids mismatch: %+v", data["asset_ids"])
+	}
+
+	// AI scores, match_score and raw response must be preserved by the UPSERT.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id1), nil, nil)
+	mustStatus(t, rec, 200)
+	var detail protocol.Asset
+	decodeJSONBody(t, rec, &detail)
+	if detail.Status != protocol.StatusFiltered || !detail.ManualOverride || detail.ReasonTag != "manual_batch" ||
+		detail.MatchScore == nil || *detail.MatchScore != 85 || detail.Scores["matches_brief"] != 85 ||
+		detail.Decision == nil || len(detail.Decision.RawResponse) == 0 || !detail.Decision.ManualOverride {
+		t.Fatalf("batch override lost AI fields or manual flag: %+v", detail)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id3), nil, nil)
+	mustStatus(t, rec, 200)
+	var untouched protocol.Asset
+	decodeJSONBody(t, rec, &untouched)
+	if untouched.Status != protocol.StatusKept || untouched.ManualOverride {
+		t.Fatalf("unselected asset must remain untouched: %+v", untouched)
+	}
+
+	// Validation failures.
+	rec = e.do("POST", "/api/v1/assets/batch-override", map[string]any{"asset_ids": []int64{0, -1}, "status": protocol.StatusKept}, nil)
+	mustStatus(t, rec, 400)
+	rec = e.do("POST", "/api/v1/assets/batch-override", map[string]any{"asset_ids": []int64{id1}, "status": "bogus"}, nil)
+	mustStatus(t, rec, 400)
+
+	// Omitting rule_set_id falls back to the active rule.
+	rec = e.do("POST", "/api/v1/assets/batch-override", map[string]any{
+		"asset_ids": []int64{id3}, "status": protocol.StatusReview, "reason": "manual_batch",
+	}, nil)
+	mustStatus(t, rec, 200)
+	var res2 struct {
+		Updated int                  `json:"updated"`
+		Counts  protocol.AssetCounts `json:"counts"`
+	}
+	decodeJSONBody(t, rec, &res2)
+	if res2.Updated != 1 || res2.Counts.All != 3 || res2.Counts.Review != 1 || res2.Counts.Filtered != 2 || res2.Counts.Kept != 0 {
+		t.Fatalf("active-rule fallback batch response mismatch: %+v", res2)
+	}
+}
+
+func TestCreateTaskScopeAssetIDsForceOnlyRescreensSelectedAssets(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	src := createLocalSourceWithFiles(t, e, "one.jpg", "two.jpg", "three.jpg")
+
+	rec := e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active1 protocol.RuleSet
+	decodeJSONBody(t, rec, &active1)
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active1.Signature,
+		"scope": map[string]any{"concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tk1 protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tk1)
+	done1 := waitTask(t, e, tk1.ID, protocol.TaskStatusDone)
+	if done1.DoneCount != 3 || done1.ErrorCount != 0 {
+		t.Fatalf("initial task stats: %+v", done1)
+	}
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=10", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if len(page.Items) != 3 {
+		t.Fatalf("assets=%d want 3", len(page.Items))
+	}
+	selected := []int64{page.Items[0].ID, page.Items[1].ID}
+	unselected := page.Items[2].ID
+
+	// Apply a new active rule so unselected assets would be pending under the
+	// new signature; the scoped force task must only evaluate selected assets.
+	next := active1
+	next.Brief = "只重筛选中素材"
+	rec = e.do("PUT", "/api/v1/active-rule", next, nil)
+	mustStatus(t, rec, 200)
+	var active2 protocol.RuleSet
+	decodeJSONBody(t, rec, &active2)
+	if active2.Signature == active1.Signature {
+		t.Fatal("active rule signature did not change")
+	}
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active2.Signature,
+		"scope": map[string]any{"asset_ids": selected, "force": true, "concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tk2 protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tk2)
+	done2 := waitTask(t, e, tk2.ID, protocol.TaskStatusDone)
+	if done2.DoneCount != 2 || done2.TotalCount != 2 || done2.ErrorCount != 0 || done2.RuleSignature != active2.Signature {
+		t.Fatalf("scoped rescreen task stats wrong: %+v", done2)
+	}
+	for _, id := range selected {
+		rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id), nil, nil)
+		mustStatus(t, rec, 200)
+		var detail protocol.Asset
+		decodeJSONBody(t, rec, &detail)
+		if detail.Decision == nil || detail.Decision.RuleSignature != active2.Signature || detail.Status == protocol.StatusPending {
+			t.Fatalf("selected asset %d not re-evaluated: %+v", id, detail)
+		}
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", unselected), nil, nil)
+	mustStatus(t, rec, 200)
+	var untouched protocol.Asset
+	decodeJSONBody(t, rec, &untouched)
+	if untouched.Decision != nil || untouched.Status != protocol.StatusPending {
+		t.Fatalf("unselected asset must not be evaluated under new rule: %+v", untouched)
+	}
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_signature=%s", unselected, active1.Signature), nil, nil)
+	mustStatus(t, rec, 200)
+	var oldDetail protocol.Asset
+	decodeJSONBody(t, rec, &oldDetail)
+	if oldDetail.Decision == nil || oldDetail.Decision.RuleSignature != active1.Signature {
+		t.Fatalf("unselected asset old decision should remain intact: %+v", oldDetail)
+	}
+}

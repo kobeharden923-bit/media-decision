@@ -95,10 +95,30 @@ export async function loadTasks() {
   }
 }
 
-async function startTask() {
-  if (startingTask) return;
+function hasActiveTask() {
+  const active = (s) => Boolean(s && ['running', 'queued', 'paused'].includes(s.status));
+  if (state.task && (!state.task.source_id || state.task.source_id === state.currentSourceId) && active(state.task)) return true;
+  return (state.taskList || []).some((t) => t && t.source_id === state.currentSourceId && active(t));
+}
+
+async function runTaskStart({ assetIDs = null } = {}) {
+  if (startingTask) return false;
   const src = currentSource();
-  if (!src) return toast('请先选择或创建一个媒体源', 'warn');
+  if (!src) {
+    toast('请先选择或创建一个媒体源', 'warn');
+    return false;
+  }
+  const ids = assetIDs
+    ? [...new Set(assetIDs.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0))]
+    : null;
+  if (assetIDs && (!ids || !ids.length)) {
+    toast('请先选择要重筛的素材', 'warn');
+    return false;
+  }
+  if (hasActiveTask()) {
+    toast('当前已有运行中 / 排队中 / 已暂停的筛选任务，请先等待或取消', 'warn');
+    return false;
+  }
   startingTask = true;
   renderTaskUI();
   try {
@@ -107,22 +127,31 @@ async function startTask() {
     if (state.workingDirty || state.thresholdDirty || !state.activeRule?.signature) {
       needApply = true;
       const applied = await applyWorkingRule({ silent: true });
-      if (!applied) return; // validation/API failure: abort, never fall back to stale rule
+      if (!applied) return false; // validation/API failure: abort, never fall back to stale rule
     }
     const rs = currentRuleSet();
     if (!rs || !rs.id || !rs.signature) {
-      return toast('当前筛选规则尚未生效，请先应用当前检测项', 'warn');
+      toast('当前筛选规则尚未生效，请先应用当前检测项', 'warn');
+      return false;
     }
     const cfg = state.settings || {};
-    const scope = {
-      since_days: scopeDays() || undefined,
-      folder: state.scope.folder || undefined,
-      media_type: state.scope.mediaType || undefined,
-      force: !state.scope.unprocessedOnly,
-      concurrency: cfg.concurrency || undefined,
-      frame_count: cfg.frame_count || undefined,
-      max_width: cfg.max_width || undefined,
-    };
+    const scope = ids
+      ? {
+        asset_ids: ids,
+        force: true,
+        concurrency: cfg.concurrency || undefined,
+        frame_count: cfg.frame_count || undefined,
+        max_width: cfg.max_width || undefined,
+      }
+      : {
+        since_days: scopeDays() || undefined,
+        folder: state.scope.folder || undefined,
+        media_type: state.scope.mediaType || undefined,
+        force: !state.scope.unprocessedOnly,
+        concurrency: cfg.concurrency || undefined,
+        frame_count: cfg.frame_count || undefined,
+        max_width: cfg.max_width || undefined,
+      };
     const task = await api('/api/v1/tasks', {
       method: 'POST',
       body: {
@@ -133,13 +162,27 @@ async function startTask() {
       },
     });
     state.task = task;
-    toast(needApply ? '已应用最新检测项并启动筛选' : '筛选任务已启动', 'success');
+    if (ids) {
+      toast(needApply ? `已应用最新检测项并启动重筛（${ids.length} 项）` : `已启动重筛（${ids.length} 项）`, 'success');
+    } else {
+      toast(needApply ? '已应用最新检测项并启动筛选' : '筛选任务已启动', 'success');
+    }
+    return true;
   } catch (err) {
     toast(`启动筛选失败: ${err.message}`, 'error');
+    return false;
   } finally {
     startingTask = false;
     renderTaskUI();
   }
+}
+
+async function startTask() {
+  return runTaskStart({});
+}
+
+export async function startTaskForAssets(ids) {
+  return runTaskStart({ assetIDs: Array.isArray(ids) ? ids : [] });
 }
 
 async function taskAction(action) {
@@ -148,6 +191,8 @@ async function taskAction(action) {
   try {
     const task = await api(`/api/v1/tasks/${encodeURIComponent(state.task.id)}/${action}`, { method: 'POST' });
     state.task = task;
+    const idx = (state.taskList || []).findIndex((t) => t && t.id === task.id);
+    if (idx >= 0) state.taskList[idx] = task;
     renderTaskUI();
     toast(`已${labels[action]}任务`, 'success');
     if (action === 'cancel' || action === 'resume') scheduleRefresh(300);
@@ -168,6 +213,8 @@ function ssePayload(evt) {
 function onTaskEvent(evt) {
   const task = evt?.task;
   if (!task) return;
+  const listIdx = (state.taskList || []).findIndex((t) => t && t.id === task.id);
+  if (listIdx >= 0) state.taskList[listIdx] = task;
   if (state.task && state.task.id === task.id) {
     state.task = task;
     renderTaskUI();
@@ -218,7 +265,6 @@ export function connectSSE() {
       const evt = JSON.parse(e.data);
       if (evt.source_id && evt.source_id !== state.currentSourceId) return;
       emit('sse-decision', evt);
-      scheduleRefresh(800);
     } catch { /* ignore */ }
   });
   sse.addEventListener('source.scanned', (e) => {
@@ -232,6 +278,14 @@ export function connectSSE() {
   });
   sse.addEventListener('ruleset.rerouted', () => {
     scheduleRefresh(200);
+  });
+  sse.addEventListener('decisions.batch_updated', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      const payload = ssePayload(evt);
+      if (!payload.source_id && evt?.source_id) payload.source_id = evt.source_id;
+      emit('decisions-batch-updated', payload);
+    } catch { /* ignore malformed event */ }
   });
   sse.addEventListener('active_rule.updated', (e) => {
     try {

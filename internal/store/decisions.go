@@ -60,6 +60,62 @@ func (s *Store) OverrideDecision(ctx context.Context, assetID int64, sourceID, r
 	_, e := s.writeDB.ExecContext(ctx, `INSERT INTO decisions(asset_id,source_id,rule_set_id,rule_signature,asset_fingerprint,status,reason_tag,scores_json,manual_override,updated_at) VALUES(?,?,?,?,?,?,?,'{}',1,?) ON CONFLICT(asset_id,rule_signature) DO UPDATE SET status=excluded.status,reason_tag=excluded.reason_tag,manual_override=1,asset_fingerprint=excluded.asset_fingerprint,updated_at=excluded.updated_at`, assetID, sourceID, ruleSetID, sig, fingerprint, status, reason, now)
 	return e
 }
+
+// BatchOverrideDecisions applies a manual override to multiple assets in one
+// write transaction. Duplicate/non-positive IDs are ignored; missing assets are
+// skipped. Existing AI scores/match_score/raw_response_json are preserved on
+// conflict by the UPSERT update clause. It returns the updated asset IDs and the
+// common source ID when all updated assets belong to the same source.
+func (s *Store) BatchOverrideDecisions(ctx context.Context, assetIDs []int64, ruleSetID, sig, status, reason string) ([]int64, string, error) {
+	seen := make(map[int64]bool, len(assetIDs))
+	ids := make([]int64, 0, len(assetIDs))
+	for _, id := range assetIDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	updated := make([]int64, 0, len(ids))
+	if len(ids) == 0 {
+		return updated, "", nil
+	}
+	tx, e := s.writeDB.BeginTx(ctx, nil)
+	if e != nil {
+		return nil, "", e
+	}
+	defer tx.Rollback()
+	stmt, e := tx.PrepareContext(ctx, `INSERT INTO decisions(asset_id,source_id,rule_set_id,rule_signature,asset_fingerprint,status,reason_tag,scores_json,manual_override,updated_at) VALUES(?,?,?,?,?,?,?,'{}',1,?) ON CONFLICT(asset_id,rule_signature) DO UPDATE SET status=excluded.status,reason_tag=excluded.reason_tag,manual_override=1,asset_fingerprint=excluded.asset_fingerprint,updated_at=excluded.updated_at`)
+	if e != nil {
+		return nil, "", e
+	}
+	defer stmt.Close()
+	now := protocol.NowISO()
+	commonSource := ""
+	for _, id := range ids {
+		var sourceID, fingerprint string
+		e = tx.QueryRowContext(ctx, `SELECT source_id, fingerprint FROM assets WHERE id=?`, id).Scan(&sourceID, &fingerprint)
+		if e == sql.ErrNoRows {
+			continue
+		}
+		if e != nil {
+			return nil, "", e
+		}
+		if _, e = stmt.ExecContext(ctx, id, sourceID, ruleSetID, sig, fingerprint, status, reason, now); e != nil {
+			return nil, "", e
+		}
+		if len(updated) == 0 {
+			commonSource = sourceID
+		} else if sourceID != commonSource {
+			commonSource = ""
+		}
+		updated = append(updated, id)
+	}
+	if e = tx.Commit(); e != nil {
+		return nil, "", e
+	}
+	return updated, commonSource, nil
+}
 func (s *Store) RerouteByRuleSet(ctx context.Context, oldSig string, rs protocol.RuleSet) error {
 	if oldSig == "" {
 		oldSig = rs.Signature

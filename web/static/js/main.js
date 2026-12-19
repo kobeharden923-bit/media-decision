@@ -2,7 +2,7 @@ import { state, on, emit, resolveConfirm, toast } from './state.js';
 import { initSources, loadSources } from './sources.js';
 import { initRulesets, loadRuleSets, loadActiveRule, renderRulesets } from './rulesets.js';
 import { initGallery, loadAssets, updateCheckFilterOptions } from './gallery.js';
-import { initInspector, closeImageLightbox } from './inspector.js';
+import { initInspector, closePreview } from './inspector.js';
 import { initTasks, loadTasks, renderTaskUI, connectSSE } from './tasks.js';
 import { initCleanup, openCleanupModal } from './cleanup.js';
 import { initSettings, loadSettings } from './settings.js';
@@ -11,8 +11,7 @@ function bindModals() {
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.dataset.close;
-      if (id === 'imageLightboxModal') closeImageLightbox();
-      else document.getElementById(id)?.classList.add('hidden');
+      document.getElementById(id)?.classList.add('hidden');
     });
   });
   document.getElementById('confirmCancelBtn')?.addEventListener('click', () => resolveConfirm(false));
@@ -20,7 +19,7 @@ function bindModals() {
   document.querySelectorAll('.modal').forEach((modal) => {
     modal.addEventListener('mousedown', (e) => {
       if (e.target === modal && modal.id !== 'tokenModal') {
-        if (modal.id === 'imageLightboxModal') closeImageLightbox();
+        if (modal.id === 'previewModal') closePreview();
         else modal.classList.add('hidden');
         if (modal.id === 'confirmModal') resolveConfirm(false);
       }
@@ -28,10 +27,10 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    for (const id of ['imageLightboxModal', 'cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'confirmModal']) {
+    for (const id of ['cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'confirmModal', 'previewModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {
-        if (id === 'imageLightboxModal') closeImageLightbox();
+        if (id === 'previewModal') closePreview();
         else modal.classList.add('hidden');
         if (id === 'confirmModal') resolveConfirm(false);
         break;
@@ -51,7 +50,7 @@ function bindMobileTabs() {
       openCleanupModal('pending');
       return;
     }
-    document.body.classList.remove('mobile-tab-sources', 'mobile-tab-browse', 'mobile-tab-inspector');
+    document.body.classList.remove('mobile-tab-sources', 'mobile-tab-browse');
     document.body.classList.add(`mobile-tab-${tab}`);
     nav.querySelectorAll('button[data-tab]').forEach((b) => b.classList.toggle('active', b === btn));
   });

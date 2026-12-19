@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"media-decision/internal/protocol"
+	"strings"
 	"testing"
 )
 
@@ -126,5 +128,97 @@ func TestRerouteByRuleSetOnlyMigratesOldSignatureAndHandlesUniqueConflict(t *tes
 	}
 	if _, sc, _ := route(scoreTypeRS, map[string]float64{"quality": 3.22}); sc != 81 {
 		t.Fatalf("score rounding score=%d want 81", sc)
+	}
+}
+
+func TestBatchOverrideDecisions(t *testing.T) {
+	s, e := Open(":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if e = s.CreateSource(ctx, &protocol.Source{ID: "s1", Name: "one", Kind: protocol.SourceKindLocal}); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.CreateSource(ctx, &protocol.Source{ID: "s2", Name: "two", Kind: protocol.SourceKindLocal}); e != nil {
+		t.Fatal(e)
+	}
+	seedAsset := func(source, key string) int64 {
+		t.Helper()
+		id, err := s.UpsertAsset(ctx, source, protocol.AssetInput{AssetKey: key, RelPath: key, Filename: key, MediaType: "image", Size: 1, Fingerprint: "fp-" + key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a1 := seedAsset("s1", "a1.jpg")
+	a2 := seedAsset("s1", "a2.jpg")
+	a3 := seedAsset("s1", "a3.jpg")
+	b1 := seedAsset("s2", "b1.jpg")
+	const sig = "active-sig"
+	mk := func(assetID int64, sourceID, status string, score int, scores map[string]float64, raw string) {
+		t.Helper()
+		if err := s.UpsertDecision(ctx, &protocol.Decision{
+			AssetID: assetID, SourceID: sourceID, RuleSetID: "__workspace__", RuleSignature: sig,
+			AssetFingerprint: "fp", Status: status, MatchScore: intp(score), Scores: scores,
+			RawResponse: json.RawMessage(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(a1, "s1", protocol.StatusKept, 88, map[string]float64{"matches_brief": 88, "ui_legibility": 3}, `{"answers":{"matches_brief":88}}`)
+	mk(a2, "s1", protocol.StatusReview, 55, map[string]float64{"matches_brief": 55}, `{"answers":{"matches_brief":55}}`)
+	mk(b1, "s2", protocol.StatusKept, 91, map[string]float64{"matches_brief": 91}, `{"answers":{"matches_brief":91}}`)
+
+	updated, sourceID, err := s.BatchOverrideDecisions(ctx, []int64{a1, a1, 0, -1, a2, 999999}, "__workspace__", sig, protocol.StatusFiltered, "manual_batch")
+	if err != nil {
+		t.Fatalf("BatchOverrideDecisions: %v", err)
+	}
+	if sourceID != "s1" || len(updated) != 2 || updated[0] != a1 || updated[1] != a2 {
+		t.Fatalf("batch result mismatch: ids=%v source=%q", updated, sourceID)
+	}
+	d1, err := s.GetDecision(ctx, a1, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1.Status != protocol.StatusFiltered || d1.ReasonTag != "manual_batch" || !d1.ManualOverride ||
+		d1.MatchScore == nil || *d1.MatchScore != 88 || d1.Scores["matches_brief"] != 88 ||
+		d1.Scores["ui_legibility"] != 3 || !strings.Contains(string(d1.RawResponse), `"matches_brief":88`) {
+		t.Fatalf("existing AI fields not preserved for a1: %+v", d1)
+	}
+	d2, err := s.GetDecision(ctx, a2, sig)
+	if err != nil || d2.Status != protocol.StatusFiltered || d2.MatchScore == nil || *d2.MatchScore != 55 || !d2.ManualOverride {
+		t.Fatalf("a2 override mismatch: %+v err=%v", d2, err)
+	}
+
+	// Cross-source batch returns empty common sourceID; existing scores survive.
+	updated, sourceID, err = s.BatchOverrideDecisions(ctx, []int64{a2, b1}, "__workspace__", sig, protocol.StatusKept, "manual_batch_cross")
+	if err != nil {
+		t.Fatalf("cross-source batch: %v", err)
+	}
+	if sourceID != "" || len(updated) != 2 {
+		t.Fatalf("cross-source result mismatch: ids=%v source=%q", updated, sourceID)
+	}
+	db1, err := s.GetDecision(ctx, b1, sig)
+	if err != nil || db1.Status != protocol.StatusKept || db1.ReasonTag != "manual_batch_cross" ||
+		db1.MatchScore == nil || *db1.MatchScore != 91 || db1.Scores["matches_brief"] != 91 || !db1.ManualOverride {
+		t.Fatalf("b1 override mismatch: %+v err=%v", db1, err)
+	}
+
+	// Asset without existing decision gets a new manual override row.
+	updated, sourceID, err = s.BatchOverrideDecisions(ctx, []int64{a3}, "__workspace__", sig, protocol.StatusReview, "manual_new")
+	if err != nil || sourceID != "s1" || len(updated) != 1 || updated[0] != a3 {
+		t.Fatalf("new decision batch result: ids=%v source=%q err=%v", updated, sourceID, err)
+	}
+	d3, err := s.GetDecision(ctx, a3, sig)
+	if err != nil || d3.Status != protocol.StatusReview || d3.ReasonTag != "manual_new" || !d3.ManualOverride {
+		t.Fatalf("a3 new override mismatch: %+v err=%v", d3, err)
+	}
+
+	// Empty/invalid IDs is a no-op.
+	updated, sourceID, err = s.BatchOverrideDecisions(ctx, []int64{0, -3}, "__workspace__", sig, protocol.StatusFiltered, "x")
+	if err != nil || len(updated) != 0 || sourceID != "" {
+		t.Fatalf("invalid ids should be no-op: ids=%v source=%q err=%v", updated, sourceID, err)
 	}
 }

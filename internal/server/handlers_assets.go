@@ -200,3 +200,67 @@ func (s *Server) handleOverrideAsset(w http.ResponseWriter, r *http.Request) {
 	data, _ := json.Marshal(d)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "decision": d, "data": json.RawMessage(data)})
 }
+
+func (s *Server) handleBatchOverrideAssets(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AssetIDs  []int64 `json:"asset_ids"`
+		Status    string  `json:"status"`
+		Reason    string  `json:"reason"`
+		RuleSetID string  `json:"rule_set_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	validIDs := make([]int64, 0, len(req.AssetIDs))
+	for _, id := range req.AssetIDs {
+		if id > 0 {
+			validIDs = append(validIDs, id)
+		}
+	}
+	if len(validIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "asset_ids must contain at least one positive id", "invalid_argument")
+		return
+	}
+	switch req.Status {
+	case protocol.StatusKept, protocol.StatusReview, protocol.StatusFiltered:
+	default:
+		writeError(w, http.StatusBadRequest, "status must be kept|review|filtered", "invalid_argument")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "manual_batch"
+	}
+	var rs *protocol.RuleSet
+	var err error
+	if strings.TrimSpace(req.RuleSetID) != "" {
+		rs, err = s.Store.GetRuleSet(r.Context(), strings.TrimSpace(req.RuleSetID))
+	} else {
+		rs, err = s.Store.GetActiveRule(r.Context())
+	}
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	updated, sourceID, err := s.Store.BatchOverrideDecisions(r.Context(), validIDs, rs.ID, rs.Signature, req.Status, reason)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	counts := protocol.AssetCounts{}
+	if sourceID != "" {
+		counts, err = s.Store.AssetCounts(r.Context(), sourceID, rs.Signature)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+	}
+	data, _ := json.Marshal(map[string]any{
+		"source_id": sourceID, "asset_ids": updated, "status": req.Status, "rule_signature": rs.Signature,
+	})
+	s.publish(protocol.SSEEvent{Type: "decisions.batch_updated", SourceID: sourceID, Data: data})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "updated": len(updated), "asset_ids": updated, "status": req.Status, "counts": counts,
+	})
+}

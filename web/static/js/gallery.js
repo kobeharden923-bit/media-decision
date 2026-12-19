@@ -1,10 +1,27 @@
 import { api, qs, withToken, escapeHtml, formatBytes } from './api.js';
 import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast, confirmAction } from './state.js';
+import { startTaskForAssets } from './tasks.js';
 
-let loading = false;
-let pendingReload = false;
+let loadSeq = 0;
 let searchTimer = null;
 let checkFilterOpen = false;
+let sentinelObserver = null;
+
+function normalizeCounts(raw) {
+  const c = raw || {};
+  return {
+    all: Number(c.all || 0),
+    kept: Number(c.kept || 0),
+    review: Number(c.review || 0),
+    filtered: Number(c.filtered || 0),
+    pending: Number(c.pending || 0),
+    error: Number(c.error || 0),
+  };
+}
+
+function statusText(status) {
+  return ({ kept: '已保留', review: '待复核', filtered: '已过滤', pending: '待处理', error: '错误' })[status] || status || '待处理';
+}
 
 function renderCheckFilterState() {
   const row = document.getElementById('checkFilterRow');
@@ -77,100 +94,155 @@ function renderBatchButtons() {
   if (intentBtn) intentBtn.classList.toggle('hidden', isLocal);
 }
 
+function renderStreamStatus() {
+  const text = document.getElementById('galleryStreamText');
+  const retry = document.getElementById('galleryRetryBtn');
+  if (!text) return;
+  const g = state.gallery;
+  if (g.error) {
+    text.textContent = `加载失败：${g.error}`;
+  } else if (g.loading || g.loadingMore) {
+    text.textContent = '正在加载更多…';
+  } else if (!state.currentSourceId) {
+    text.textContent = '';
+  } else if (g.hasMore) {
+    text.textContent = `已加载 ${g.items.length} / ${g.total} 项`;
+  } else if (g.total > 0 || g.items.length > 0) {
+    text.textContent = `已全部加载 · 共 ${g.total} 项`;
+  } else {
+    text.textContent = '已加载 0 / 0 项';
+  }
+  if (retry) retry.classList.toggle('hidden', !g.error);
+}
+
 function renderSelectionState() {
   const count = state.selected.size;
   const summary = document.getElementById('selectionSummary');
   if (summary) summary.textContent = `已选 ${count} 项`;
-  const batchRow = document.getElementById('batchRow');
-  if (batchRow) batchRow.classList.toggle('hidden', count === 0);
-  const selectPageBtn = document.getElementById('selectPageBtn');
-  if (selectPageBtn) selectPageBtn.classList.toggle('hidden', count > 0);
+  const showBatch = count > 0 || state.batchMode;
+  const bar = document.getElementById('batchActionBar');
+  if (bar) bar.classList.toggle('hidden', !showBatch);
+  const centerPanel = document.getElementById('centerPanel');
+  if (centerPanel) centerPanel.classList.toggle('has-batch-bar', showBatch);
+  const modeBtn = document.getElementById('batchModeBtn');
+  if (modeBtn) {
+    modeBtn.textContent = state.batchMode ? '退出批量' : '批量选择';
+    modeBtn.classList.toggle('active', state.batchMode);
+  }
+  const grid = document.getElementById('galleryGrid');
+  if (grid) grid.classList.toggle('batch-mode', state.batchMode);
+  const selectLoaded = document.getElementById('selectLoadedBtn');
+  if (selectLoaded) selectLoaded.disabled = !state.gallery.items.length;
+  const batchSelectLoaded = document.getElementById('batchSelectLoadedBtn');
+  if (batchSelectLoaded) batchSelectLoaded.textContent = `全选已加载 (${state.gallery.items.length})`;
+  const invertBtn = document.getElementById('batchInvertBtn');
+  if (invertBtn) invertBtn.disabled = !state.gallery.items.length;
+  const clearBtn = document.getElementById('clearSelectionBtn');
+  if (clearBtn) clearBtn.disabled = count === 0;
+  document.querySelectorAll('#batchActionBar .batch-bar-right button').forEach((btn) => {
+    btn.disabled = count === 0;
+  });
   renderBatchButtons();
   document.querySelectorAll('#galleryGrid .asset-card').forEach((card) => {
     const id = Number(card.dataset.assetId);
     const checked = state.selected.has(id);
-    card.classList.toggle('selected', checked || state.currentAssetId === id);
-    const box = card.querySelector('.asset-check input');
+    card.classList.toggle('selected', checked);
+    const box = card.querySelector('[data-select-asset]');
     if (box) box.checked = checked;
   });
 }
 
-function renderGalleryGrid() {
+function updateCardDOM(item) {
+  if (!item) return;
+  const card = document.querySelector(`#galleryGrid .asset-card[data-asset-id="${item.id}"]`);
+  if (!card) return;
+  const scoreEl = card.querySelector('.asset-score');
+  if (scoreEl) {
+    const score = item.match_score === null || item.match_score === undefined ? '—' : String(item.match_score);
+    scoreEl.textContent = score;
+  }
+  const statusEl = card.querySelector('.asset-status');
+  if (statusEl) statusEl.innerHTML = badgeForStatus(item.status);
+  const reasonEl = card.querySelector('.asset-reason');
+  if (reasonEl) {
+    const reason = item.reason_tag || item.error_msg || (item.status === 'pending' ? '尚未评估' : '');
+    if (reason) {
+      reasonEl.textContent = `${reason}${item.manual_override ? ' · 人工' : ''}`;
+      reasonEl.classList.remove('hidden');
+    } else {
+      reasonEl.textContent = '';
+      reasonEl.classList.add('hidden');
+    }
+  }
+  const selected = state.selected.has(item.id);
+  card.classList.toggle('selected', selected);
+  const box = card.querySelector('[data-select-asset]');
+  if (box) box.checked = selected;
+}
+
+function cardHTML(a) {
+  const selected = state.selected.has(a.id);
+  const thumb = withToken(`/api/v1/assets/${a.id}/thumb${a.preview_key ? `?v=${encodeURIComponent(a.preview_key)}` : ''}`);
+  const score = a.match_score === null || a.match_score === undefined ? '—' : String(a.match_score);
+  const reason = a.reason_tag || a.error_msg || (a.status === 'pending' ? '尚未评估' : '');
+  const reasonHtml = reason ? `${escapeHtml(reason)}${a.manual_override ? ' · 人工' : ''}` : '';
+  const typeLabel = a.media_type === 'video' ? '▶ 视频' : '▧ 图片';
+  const duration = a.media_type === 'video' && a.duration > 0 ? ` · ${Number(a.duration).toFixed(1)}s` : '';
+  return `<article class="asset-card${selected ? ' selected' : ''}" data-asset-id="${a.id}">
+    <div class="asset-thumb">
+      <label class="asset-check" title="选择">
+        <input type="checkbox" data-select-asset="${a.id}" ${selected ? 'checked' : ''}>
+      </label>
+      <span class="asset-score">${escapeHtml(score)}</span>
+      <span class="asset-type">${typeLabel}</span>
+      <img src="${thumb}" loading="lazy" alt="${escapeHtml(a.filename)}" onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<span class=&quot;thumb-placeholder&quot;>▧</span>')">
+    </div>
+    <div class="asset-meta">
+      <div class="asset-name" title="${escapeHtml(a.rel_path || a.filename)}">${escapeHtml(a.filename)}</div>
+      <div class="asset-sub"><span class="asset-status">${badgeForStatus(a.status)}</span><span>${formatBytes(a.size)}${duration}</span></div>
+      <div class="asset-reason${reasonHtml ? '' : ' hidden'}">${reasonHtml}</div>
+    </div>
+  </article>`;
+}
+
+function renderAllCards() {
   const grid = document.getElementById('galleryGrid');
   const empty = document.getElementById('galleryEmpty');
   if (!grid) return;
-  const items = state.gallery.items || [];
-  grid.classList.toggle('compact', state.gallery.density === 'compact');
-  const densityBtn = document.getElementById('densityBtn');
-  if (densityBtn) densityBtn.textContent = state.gallery.density === 'compact' ? '密度：紧凑' : '密度：标准';
-  if (!items.length) {
-    grid.innerHTML = '';
-    if (empty) empty.classList.remove('hidden');
-  } else {
-    if (empty) empty.classList.add('hidden');
-    grid.innerHTML = items.map((a) => {
-      const selected = state.selected.has(a.id);
-      const active = state.currentAssetId === a.id;
-      const thumb = withToken(`/api/v1/assets/${a.id}/thumb${a.preview_key ? `?v=${encodeURIComponent(a.preview_key)}` : ''}`);
-      const score = a.match_score === null || a.match_score === undefined ? '—' : String(a.match_score);
-      const reason = a.reason_tag || a.error_msg || (a.status === 'pending' ? '尚未评估' : '');
-      const typeLabel = a.media_type === 'video' ? '▶ 视频' : '▧ 图片';
-      const duration = a.media_type === 'video' && a.duration > 0 ? ` · ${Number(a.duration).toFixed(1)}s` : '';
-      return `<article class="asset-card${selected || active ? ' selected' : ''}" data-asset-id="${a.id}">
-        <div class="asset-thumb">
-          <label class="asset-check" title="选择">
-            <input type="checkbox" data-select-asset="${a.id}" ${selected ? 'checked' : ''}>
-          </label>
-          <span class="asset-score">${escapeHtml(score)}</span>
-          <span class="asset-type">${typeLabel}</span>
-          <img src="${thumb}" loading="lazy" alt="${escapeHtml(a.filename)}" onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<span class=&quot;thumb-placeholder&quot;>▧</span>')">
-        </div>
-        <div class="asset-meta">
-          <div class="asset-name" title="${escapeHtml(a.rel_path || a.filename)}">${escapeHtml(a.filename)}</div>
-          <div class="asset-sub">${badgeForStatus(a.status)}<span>${formatBytes(a.size)}${duration}</span></div>
-          ${reason ? `<div class="asset-reason">${escapeHtml(reason)}${a.manual_override ? ' · 人工' : ''}</div>` : ''}
-        </div>
-      </article>`;
-    }).join('');
-  }
-  renderPagination();
-  renderSelectionState();
-}
-
-function renderPagination() {
   const g = state.gallery;
-  const totalPages = Math.max(1, Math.ceil((g.total || 0) / (g.pageSize || 48)));
-  const info = document.getElementById('pageInfo');
-  if (info) info.textContent = `第 ${g.page} / ${totalPages} 页 · 共 ${g.total} 项`;
-  const prev = document.getElementById('prevPageBtn');
-  const next = document.getElementById('nextPageBtn');
-  if (prev) prev.disabled = g.page <= 1;
-  if (next) next.disabled = g.page >= totalPages;
+  const items = g.items || [];
+  grid.classList.toggle('compact', g.density === 'compact');
+  grid.classList.toggle('batch-mode', state.batchMode);
+  const densityBtn = document.getElementById('densityBtn');
+  if (densityBtn) densityBtn.textContent = g.density === 'compact' ? '密度：紧凑' : '密度：标准';
+  if (items.length) {
+    grid.innerHTML = items.map(cardHTML).join('');
+    if (empty) empty.classList.add('hidden');
+  } else {
+    grid.innerHTML = '';
+    if (empty) empty.classList.toggle('hidden', Boolean(g.loading || g.error));
+  }
+  renderSelectionState();
+  renderStreamStatus();
 }
 
-export async function loadAssets() {
-  if (!state.currentSourceId) {
-    state.gallery.items = [];
-    state.gallery.total = 0;
-    state.gallery.counts = { all: 0, kept: 0, review: 0, filtered: 0, pending: 0, error: 0 };
-    renderStatusTabs();
-    renderGalleryGrid();
-    return;
-  }
-  if (loading) {
-    pendingReload = true;
-    return;
-  }
-  loading = true;
-  state.gallery.loading = true;
+function appendCards(newItems) {
+  const grid = document.getElementById('galleryGrid');
+  if (!grid || !newItems.length) return;
+  grid.insertAdjacentHTML('beforeend', newItems.map(cardHTML).join(''));
+  const empty = document.getElementById('galleryEmpty');
+  if (empty) empty.classList.add('hidden');
+}
+
+function galleryQueryParams(page, pageSize) {
   const g = state.gallery;
   const rs = currentRuleSet();
   const params = {
     source_id: state.currentSourceId,
     rule_set_id: rs?.id || undefined,
     status: g.statusTab,
-    page: g.page,
-    page_size: g.pageSize,
+    page,
+    page_size: pageSize,
     folder: state.scope.folder || undefined,
     media_type: state.scope.mediaType || undefined,
     since_days: scopeDays() || undefined,
@@ -181,42 +253,291 @@ export async function loadAssets() {
     params.check_name = g.checkName;
     if (g.checkMin !== '' && g.checkMin !== null && g.checkMin !== undefined) params.check_min = g.checkMin;
   }
+  return params;
+}
+
+function maybeAutoLoadMore() {
+  const g = state.gallery;
+  if (!g.hasMore || g.loading || g.loadingMore || g.error) return;
+  const area = document.getElementById('galleryArea');
+  const sentinel = document.getElementById('gallerySentinel');
+  if (!area || !sentinel) return;
+  const a = area.getBoundingClientRect();
+  const s = sentinel.getBoundingClientRect();
+  if (s.top <= a.bottom + 260) loadMoreAssets();
+}
+
+export async function loadAssets({ reset = true } = {}) {
+  if (!reset) return loadMoreAssets();
+  const seq = ++loadSeq;
+  const g = state.gallery;
+  g.items = [];
+  g.total = 0;
+  g.page = 0;
+  g.hasMore = true;
+  g.loading = true;
+  g.loadingMore = false;
+  g.error = '';
+  state.selected.clear();
+  state.lastSelectedAssetId = null;
+  const area = document.getElementById('galleryArea');
+  if (area) area.scrollTop = 0;
+  renderAllCards();
+  renderStatusTabs();
+  renderSelectionState();
+  if (!state.currentSourceId) {
+    g.loading = false;
+    g.hasMore = false;
+    g.items = [];
+    g.total = 0;
+    g.counts = normalizeCounts({});
+    renderStatusTabs();
+    renderAllCards();
+    renderSelectionState();
+    return;
+  }
   try {
-    const page = await api(`/api/v1/assets${qs(params)}`);
-    state.gallery.items = Array.isArray(page?.items) ? page.items : [];
-    state.gallery.total = Number(page?.total || 0);
-    state.gallery.page = Number(page?.page || g.page);
-    state.gallery.pageSize = Number(page?.page_size || g.pageSize);
-    if (page?.counts) state.gallery.counts = page.counts;
-    const itemIds = new Set(state.gallery.items.map((a) => a.id));
-    for (const id of [...state.selected]) {
-      if (!itemIds.has(id)) state.selected.delete(id);
-    }
+    const page = await api(`/api/v1/assets${qs(galleryQueryParams(1, g.pageSize))}`);
+    if (seq !== loadSeq) return;
+    const fetched = Array.isArray(page?.items) ? page.items : [];
+    g.items = fetched;
+    g.total = Number(page?.total || 0);
+    g.page = Number(page?.page || 1);
+    g.pageSize = Number(page?.page_size || g.pageSize || 48);
+    g.hasMore = g.items.length < g.total && fetched.length > 0;
+    g.error = '';
+    if (page?.counts) g.counts = normalizeCounts(page.counts);
+    g.loading = false;
     renderStatusTabs();
-    renderGalleryGrid();
+    renderAllCards();
+    renderSelectionState();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => maybeAutoLoadMore());
+    else maybeAutoLoadMore();
   } catch (err) {
-    toast(`加载素材失败: ${err.message}`, 'error');
-    state.gallery.items = [];
-    state.gallery.total = 0;
+    if (seq !== loadSeq) return;
+    g.loading = false;
+    g.hasMore = false;
+    g.error = err?.message || String(err);
     renderStatusTabs();
-    renderGalleryGrid();
-  } finally {
-    loading = false;
-    state.gallery.loading = false;
-    if (pendingReload) {
-      pendingReload = false;
-      setTimeout(loadAssets, 120);
-    }
+    renderAllCards();
+    renderSelectionState();
+    toast(`加载素材失败: ${g.error}`, 'error');
   }
 }
 
-function changePage(delta) {
-  const totalPages = Math.max(1, Math.ceil(state.gallery.total / state.gallery.pageSize));
-  const next = Math.min(totalPages, Math.max(1, state.gallery.page + delta));
-  if (next === state.gallery.page) return;
-  state.gallery.page = next;
+export async function loadMoreAssets() {
+  const g = state.gallery;
+  if (!state.currentSourceId || g.loading || g.loadingMore || !g.hasMore || g.error) return;
+  const seq = ++loadSeq;
+  g.loadingMore = true;
+  renderStreamStatus();
+  const nextPage = (g.page || 0) + 1;
+  try {
+    const page = await api(`/api/v1/assets${qs(galleryQueryParams(nextPage, g.pageSize))}`);
+    if (seq !== loadSeq) return;
+    const fetched = Array.isArray(page?.items) ? page.items : [];
+    const existing = new Set(g.items.map((a) => a.id));
+    const newItems = fetched.filter((a) => !existing.has(a.id));
+    if (newItems.length) {
+      g.items.push(...newItems);
+      appendCards(newItems);
+    }
+    g.total = Number(page?.total ?? g.total);
+    g.page = Number(page?.page || nextPage);
+    if (page?.counts) g.counts = normalizeCounts(page.counts);
+    g.hasMore = g.items.length < g.total && fetched.length > 0;
+    g.loadingMore = false;
+    renderStatusTabs();
+    renderSelectionState();
+    renderStreamStatus();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => maybeAutoLoadMore());
+    else maybeAutoLoadMore();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    g.loadingMore = false;
+    g.error = err?.message || String(err);
+    renderStreamStatus();
+    toast(`加载更多失败: ${g.error}`, 'error');
+  }
+}
+
+export async function refreshInPlace() {
+  if (!state.currentSourceId) {
+    await loadAssets({ reset: true });
+    return;
+  }
+  const seq = ++loadSeq;
+  const g = state.gallery;
+  g.loading = false;
+  g.loadingMore = false;
+  g.error = '';
+  const area = document.getElementById('galleryArea');
+  const scrollTop = area ? area.scrollTop : 0;
+  const pageSize = g.pageSize || 48;
+  const maxPages = Math.max(1, Math.floor(500 / pageSize));
+  const targetPages = Math.min(maxPages, Math.max(1, Math.ceil(Math.max(pageSize, g.items.length) / pageSize)));
+  const size = targetPages * pageSize;
+  try {
+    const page = await api(`/api/v1/assets${qs(galleryQueryParams(1, size))}`);
+    if (seq !== loadSeq) return;
+    const fetched = Array.isArray(page?.items) ? page.items : [];
+    g.items = fetched;
+    g.total = Number(page?.total || 0);
+    g.pageSize = pageSize;
+    g.page = Math.max(1, Math.ceil(fetched.length / pageSize));
+    g.hasMore = g.items.length < g.total && fetched.length > 0;
+    g.error = '';
+    if (page?.counts) g.counts = normalizeCounts(page.counts);
+    const loadedIds = new Set(g.items.map((a) => a.id));
+    for (const id of [...state.selected]) {
+      if (!loadedIds.has(id)) state.selected.delete(id);
+    }
+    renderStatusTabs();
+    renderAllCards();
+    renderSelectionState();
+    const areaAfter = document.getElementById('galleryArea');
+    if (areaAfter) areaAfter.scrollTop = scrollTop;
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    toast(`刷新素材失败: ${err?.message || err}`, 'error');
+  }
+}
+
+function countKey(status) {
+  return ['kept', 'review', 'filtered', 'error'].includes(status) ? status : 'pending';
+}
+
+function adjustCounts(oldStatus, newStatus) {
+  const c = state.gallery.counts || (state.gallery.counts = normalizeCounts({}));
+  const from = countKey(oldStatus);
+  const to = countKey(newStatus);
+  if (from === to) return;
+  if (Number.isFinite(Number(c[from])) && c[from] > 0) c[from] = Number(c[from]) - 1;
+  if (Number.isFinite(Number(c[to]))) c[to] = Number(c[to]) + 1;
+}
+
+function applyDecisionToGallery(assetId, decision) {
+  const id = Number(assetId);
+  if (!id || !decision) return;
+  const item = state.gallery.items.find((a) => a.id === id);
+  if (!item) return;
+  const oldStatus = item.status || 'pending';
+  if (Object.prototype.hasOwnProperty.call(decision, 'status') && decision.status) item.status = decision.status;
+  if (Object.prototype.hasOwnProperty.call(decision, 'match_score')) item.match_score = decision.match_score;
+  if (Object.prototype.hasOwnProperty.call(decision, 'reason_tag')) item.reason_tag = decision.reason_tag || '';
+  if (Object.prototype.hasOwnProperty.call(decision, 'scores')) item.scores = decision.scores || {};
+  if (Object.prototype.hasOwnProperty.call(decision, 'manual_override')) item.manual_override = Boolean(decision.manual_override);
+  if (Object.prototype.hasOwnProperty.call(decision, 'error_msg')) item.error_msg = decision.error_msg || '';
+  if (Object.prototype.hasOwnProperty.call(decision, 'latency_ms')) item.latency_ms = decision.latency_ms;
+  adjustCounts(oldStatus, item.status || 'pending');
+  renderStatusTabs();
+  updateCardDOM(item);
+  emit('gallery-item-updated', item);
+}
+
+function applyBatchStatusToGallery(ids, status) {
+  if (!status) return;
+  for (const rawId of ids || []) {
+    const id = Number(rawId);
+    const item = state.gallery.items.find((a) => a.id === id);
+    if (!item) continue;
+    const oldStatus = item.status || 'pending';
+    item.status = status;
+    item.reason_tag = 'manual_batch';
+    item.manual_override = true;
+    adjustCounts(oldStatus, status);
+    updateCardDOM(item);
+    emit('gallery-item-updated', item);
+  }
+  renderStatusTabs();
+}
+
+function commitSelection() {
+  emit('selection-changed');
+}
+
+function setSelected(id, selected) {
+  if (!id) return;
+  if (selected) state.selected.add(id); else state.selected.delete(id);
+}
+
+function handleSelectionClick(id, shouldSelect, shiftKey) {
+  const targetId = Number(id);
+  if (!targetId) return;
+  if (shiftKey && state.lastSelectedAssetId != null) {
+    const order = state.gallery.items.map((a) => a.id);
+    const start = order.indexOf(Number(state.lastSelectedAssetId));
+    const end = order.indexOf(targetId);
+    if (start >= 0 && end >= 0) {
+      const lo = Math.min(start, end);
+      const hi = Math.max(start, end);
+      for (let i = lo; i <= hi; i++) setSelected(order[i], shouldSelect);
+      state.lastSelectedAssetId = targetId;
+      commitSelection();
+      return;
+    }
+  }
+  setSelected(targetId, shouldSelect);
+  state.lastSelectedAssetId = targetId;
+  commitSelection();
+}
+
+function selectAllLoaded() {
   state.selected.clear();
-  loadAssets();
+  for (const a of state.gallery.items) state.selected.add(a.id);
+  state.lastSelectedAssetId = state.gallery.items.length ? state.gallery.items[state.gallery.items.length - 1].id : null;
+  commitSelection();
+}
+
+function invertLoadedSelection() {
+  const next = new Set();
+  for (const a of state.gallery.items) {
+    if (!state.selected.has(a.id)) next.add(a.id);
+  }
+  state.selected.clear();
+  for (const id of next) state.selected.add(id);
+  state.lastSelectedAssetId = null;
+  commitSelection();
+}
+
+function clearSelection() {
+  state.selected.clear();
+  state.lastSelectedAssetId = null;
+  commitSelection();
+}
+
+function toggleBatchMode() {
+  state.batchMode = !state.batchMode;
+  renderSelectionState();
+}
+
+async function batchOverride(status) {
+  const src = currentSource();
+  const ids = [...state.selected];
+  if (!src || !ids.length) return toast('请先勾选素材', 'warn');
+  const rs = currentRuleSet();
+  if (!rs?.id) return toast('当前筛选规则尚未生效', 'warn');
+  try {
+    const res = await api('/api/v1/assets/batch-override', {
+      method: 'POST',
+      body: { asset_ids: ids, status, reason: 'manual_batch', rule_set_id: rs.id },
+    });
+    if (res?.counts) state.gallery.counts = normalizeCounts(res.counts);
+    await refreshInPlace();
+    state.selected.clear();
+    state.lastSelectedAssetId = null;
+    commitSelection();
+    toast(`已批量标记 ${res?.updated ?? ids.length} 项为「${statusText(status)}」`, 'success');
+  } catch (err) {
+    toast(`批量标记失败: ${err.message}`, 'error');
+  }
+}
+
+async function batchRescreen() {
+  const ids = [...state.selected];
+  if (!ids.length) return toast('请先勾选要重筛的素材', 'warn');
+  const started = await startTaskForAssets(ids);
+  if (started) clearSelection();
 }
 
 async function batchTrash() {
@@ -233,8 +554,9 @@ async function batchTrash() {
     const okCount = (res?.results || []).filter((r) => r.ok).length;
     toast(`已移入隔离区 ${okCount}/${ids.length} 项`, 'success');
     state.selected.clear();
-    emit('select-asset', null);
-    await loadAssets();
+    state.lastSelectedAssetId = null;
+    commitSelection();
+    await refreshInPlace();
   } catch (err) {
     toast(`移入隔离区失败: ${err.message}`, 'error');
   }
@@ -255,8 +577,10 @@ async function batchIntents() {
     });
     toast(`已加入手机待删队列 ${res?.created ?? ids.length} 项，请在手机端确认删除`, 'success');
     state.selected.clear();
+    state.lastSelectedAssetId = null;
+    commitSelection();
     emit('cleanup-refresh');
-    await loadAssets();
+    await refreshInPlace();
   } catch (err) {
     toast(`加入待删队列失败: ${err.message}`, 'error');
   }
@@ -272,9 +596,22 @@ function applyCheckFilter() {
   }
   state.gallery.checkName = name;
   state.gallery.checkMin = min;
-  state.gallery.page = 1;
-  renderCheckFilterState();
   loadAssets();
+}
+
+function initSentinelObserver() {
+  const area = document.getElementById('galleryArea');
+  const sentinel = document.getElementById('gallerySentinel');
+  if (!area || !sentinel || typeof IntersectionObserver === 'undefined') return;
+  if (sentinelObserver) sentinelObserver.disconnect();
+  sentinelObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && !state.gallery.error) {
+        loadMoreAssets();
+      }
+    }
+  }, { root: area, rootMargin: '260px 0px' });
+  sentinelObserver.observe(sentinel);
 }
 
 export function initGallery() {
@@ -282,8 +619,8 @@ export function initGallery() {
     const btn = e.target.closest('[data-status]');
     if (!btn) return;
     state.gallery.statusTab = btn.dataset.status;
-    state.gallery.page = 1;
     state.selected.clear();
+    state.lastSelectedAssetId = null;
     renderStatusTabs();
     loadAssets();
   });
@@ -291,18 +628,16 @@ export function initGallery() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       state.gallery.q = e.target.value.trim();
-      state.gallery.page = 1;
       loadAssets();
     }, 300);
   });
   document.getElementById('gallerySort')?.addEventListener('change', (e) => {
     state.gallery.sort = e.target.value;
-    state.gallery.page = 1;
     loadAssets();
   });
   document.getElementById('densityBtn')?.addEventListener('click', () => {
     state.gallery.density = state.gallery.density === 'compact' ? 'normal' : 'compact';
-    renderGalleryGrid();
+    renderAllCards();
   });
   document.getElementById('toggleCheckFilterBtn')?.addEventListener('click', () => {
     checkFilterOpen = !checkFilterOpen;
@@ -316,7 +651,6 @@ export function initGallery() {
     if (minEl) minEl.value = '';
     state.gallery.checkName = '';
     state.gallery.checkMin = '';
-    state.gallery.page = 1;
     renderCheckFilterState();
     loadAssets();
   });
@@ -326,64 +660,92 @@ export function initGallery() {
   document.getElementById('checkFilterMin')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') applyCheckFilter();
   });
+  document.getElementById('galleryRetryBtn')?.addEventListener('click', () => {
+    state.gallery.error = '';
+    if (!state.gallery.items.length) loadAssets();
+    else loadMoreAssets();
+  });
 
-  document.getElementById('prevPageBtn')?.addEventListener('click', () => changePage(-1));
-  document.getElementById('nextPageBtn')?.addEventListener('click', () => changePage(1));
-  document.getElementById('pageSizeSelect')?.addEventListener('change', (e) => {
-    state.gallery.pageSize = Number(e.target.value) || 48;
-    state.gallery.page = 1;
-    state.selected.clear();
-    loadAssets();
-  });
-  const selectCurrentPage = () => {
-    for (const item of state.gallery.items) state.selected.add(item.id);
-    renderSelectionState();
-  };
-  document.getElementById('selectPageBtn')?.addEventListener('click', selectCurrentPage);
-  document.getElementById('batchSelectPageBtn')?.addEventListener('click', selectCurrentPage);
-  document.getElementById('clearSelectionBtn')?.addEventListener('click', () => {
-    state.selected.clear();
-    renderSelectionState();
-  });
+  document.getElementById('batchModeBtn')?.addEventListener('click', toggleBatchMode);
+  document.getElementById('selectLoadedBtn')?.addEventListener('click', selectAllLoaded);
+  document.getElementById('batchSelectLoadedBtn')?.addEventListener('click', selectAllLoaded);
+  document.getElementById('batchInvertBtn')?.addEventListener('click', invertLoadedSelection);
+  document.getElementById('clearSelectionBtn')?.addEventListener('click', clearSelection);
+  document.getElementById('batchKeepBtn')?.addEventListener('click', () => batchOverride('kept'));
+  document.getElementById('batchReviewBtn')?.addEventListener('click', () => batchOverride('review'));
+  document.getElementById('batchFilterBtn')?.addEventListener('click', () => batchOverride('filtered'));
+  document.getElementById('batchRescreenBtn')?.addEventListener('click', batchRescreen);
   document.getElementById('batchTrashBtn')?.addEventListener('click', batchTrash);
   document.getElementById('batchIntentBtn')?.addEventListener('click', batchIntents);
 
   document.getElementById('galleryGrid')?.addEventListener('click', (e) => {
-    const checkbox = e.target.closest('[data-select-asset]');
-    if (checkbox) {
+    const checkWrap = e.target.closest('.asset-check');
+    if (checkWrap) {
       e.stopPropagation();
-      const id = Number(checkbox.dataset.selectAsset);
-      if (checkbox.checked) state.selected.add(id); else state.selected.delete(id);
-      renderSelectionState();
+      const box = checkWrap.querySelector('[data-select-asset]');
+      if (!box) return;
+      const id = Number(box.dataset.selectAsset);
+      const isDirectInput = e.target === box;
+      if (!isDirectInput) e.preventDefault();
+      const shouldSelect = isDirectInput ? box.checked : !state.selected.has(id);
+      handleSelectionClick(id, shouldSelect, e.shiftKey);
       return;
     }
     const card = e.target.closest('[data-asset-id]');
     if (!card) return;
     const id = Number(card.dataset.assetId);
-    emit('select-asset', id);
-    renderSelectionState();
+    if (state.batchMode) {
+      e.preventDefault();
+      handleSelectionClick(id, !state.selected.has(id), e.shiftKey);
+      return;
+    }
+    emit('open-preview', id);
   });
 
-  on('refresh-assets', () => loadAssets());
-  on('scope-changed', () => { state.gallery.page = 1; loadAssets(); });
+  on('preview-closed', (payload) => {
+    if (payload?.overridden && state.gallery.statusTab !== 'all') {
+      refreshInPlace();
+    }
+  });
+  on('refresh-assets', () => refreshInPlace());
+  on('scope-changed', () => loadAssets());
   on('source-changed', () => {
     renderBatchButtons();
     updateCheckFilterOptions();
-    state.gallery.page = 1;
     loadAssets();
   });
   on('ruleset-changed', () => {
     updateCheckFilterOptions();
-    state.gallery.page = 1;
     loadAssets();
   });
   on('ruleset-rerouted', () => {
     updateCheckFilterOptions();
-    loadAssets();
+    refreshInPlace();
   });
   on('selection-changed', renderSelectionState);
-  on('asset-focus-changed', renderSelectionState);
   on('render-sources', renderBatchButtons);
+  on('sse-decision', (evt) => {
+    const data = evt?.data && !evt?.decision ? evt.data : evt;
+    const decision = data?.decision || evt?.decision || null;
+    const id = Number(data?.asset_id ?? evt?.asset_id ?? decision?.asset_id ?? 0);
+    if (!id || !decision) return;
+    if (evt?.source_id && evt.source_id !== state.currentSourceId) return;
+    applyDecisionToGallery(id, decision);
+  });
+  on('decisions-batch-updated', (payload) => {
+    const p = payload?.data && !payload?.asset_ids ? payload.data : (payload || {});
+    if (p.source_id && p.source_id !== state.currentSourceId) return;
+    if (!Array.isArray(p.asset_ids)) return;
+    applyBatchStatusToGallery(p.asset_ids, p.status);
+  });
+  on('gallery-decision-updated', (payload) => {
+    if (!payload) return;
+    applyDecisionToGallery(payload.assetId ?? payload.asset_id, payload.decision);
+  });
+
+  initSentinelObserver();
   renderCheckFilterState();
   renderBatchButtons();
+  renderStreamStatus();
+  renderSelectionState();
 }

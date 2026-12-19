@@ -145,6 +145,7 @@ func (s *Server) Handler() http.Handler {
 	// Assets & media
 	mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
 	mux.HandleFunc("GET /api/v1/assets/{id}", s.handleGetAsset)
+	mux.HandleFunc("POST /api/v1/assets/batch-override", s.handleBatchOverrideAssets)
 	mux.HandleFunc("POST /api/v1/assets/{id}/override", s.handleOverrideAsset)
 	mux.HandleFunc("GET /api/v1/assets/{id}/thumb", s.handleAssetThumb)
 	mux.HandleFunc("GET /api/v1/assets/{id}/frames", s.handleAssetFrames)
