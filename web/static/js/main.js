@@ -1,6 +1,6 @@
 import { state, on, emit, resolveConfirm, toast } from './state.js';
 import { initSources, loadSources } from './sources.js';
-import { initRulesets, loadRuleSets, renderRulesets } from './rulesets.js';
+import { initRulesets, loadRuleSets, loadActiveRule, renderRulesets } from './rulesets.js';
 import { initGallery, loadAssets, updateCheckFilterOptions } from './gallery.js';
 import { initInspector, closeImageLightbox } from './inspector.js';
 import { initTasks, loadTasks, renderTaskUI, connectSSE } from './tasks.js';
@@ -28,7 +28,7 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    for (const id of ['imageLightboxModal', 'cleanupModal', 'settingsModal', 'pairModal', 'confirmModal']) {
+    for (const id of ['imageLightboxModal', 'cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'confirmModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {
         if (id === 'imageLightboxModal') closeImageLightbox();
@@ -75,11 +75,10 @@ async function bootstrap() {
   } catch (err) {
     console.error('loadSources failed', err);
   }
-  try {
-    await loadRuleSets(false);
-  } catch (err) {
-    console.error('loadRuleSets failed', err);
-  }
+  await Promise.all([
+    loadRuleSets(false).catch((err) => console.error('loadRuleSets failed', err)),
+    loadActiveRule(false).catch((err) => console.error('loadActiveRule failed', err)),
+  ]);
   updateCheckFilterOptions();
   renderRulesets();
   renderTaskUI();
@@ -90,6 +89,20 @@ async function bootstrap() {
   // Keep task UI in sync when switching sources/rulesets.
   on('source-changed', () => renderTaskUI());
   on('ruleset-rerouted', () => renderTaskUI());
+  on('active-rule-updated', async (evt) => {
+    if (state.workingDirty || state.thresholdDirty) return;
+    const sig = evt?.signature || evt?.rule_signature || evt?.data?.signature || evt?.data?.rule_signature;
+    if (!sig || state.activeRule?.signature === sig) return;
+    try {
+      await loadActiveRule(false);
+      updateCheckFilterOptions();
+      renderRulesets();
+      renderTaskUI();
+      emit('ruleset-changed');
+    } catch (err) {
+      console.error('reload active rule failed', err);
+    }
+  });
   on('task-status-changed', () => {
     if (state.sseStatus !== 'connected') connectSSE();
   });

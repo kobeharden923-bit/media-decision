@@ -36,13 +36,12 @@ export function updateCheckFilterOptions() {
   if (!sel) return;
   const rs = currentRuleSet();
   const cur = state.gallery.checkName;
+  const enabledChecks = (Array.isArray(rs?.checks) ? rs.checks : []).filter((c) => c.enabled !== false);
   const opts = ['<option value="">按检测项筛查…</option>'];
-  if (rs?.checks?.length) {
-    for (const c of rs.checks) {
-      opts.push(`<option value="${escapeHtml(c.name)}"${c.name === cur ? ' selected' : ''}>${escapeHtml(c.label || c.name)} (${escapeHtml(c.name)})</option>`);
-    }
+  for (const c of enabledChecks) {
+    opts.push(`<option value="${escapeHtml(c.name)}"${c.name === cur ? ' selected' : ''}>${escapeHtml(c.label || c.name)} (${escapeHtml(c.name)})</option>`);
   }
-  if (cur && !(rs?.checks || []).some((c) => c.name === cur)) {
+  if (cur && !enabledChecks.some((c) => c.name === cur)) {
     opts.push(`<option value="${escapeHtml(cur)}" selected>${escapeHtml(cur)}</option>`);
   }
   sel.innerHTML = opts.join('');

@@ -151,6 +151,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/assets/{id}/media", s.handleAssetMedia)
 
 	// Rule sets
+	mux.HandleFunc("GET /api/v1/active-rule", s.handleGetActiveRule)
+	mux.HandleFunc("PUT /api/v1/active-rule", s.handlePutActiveRule)
+	mux.HandleFunc("POST /api/v1/active-rule/reroute", s.handleRerouteActiveRule)
 	mux.HandleFunc("GET /api/v1/rulesets", s.handleListRuleSets)
 	mux.HandleFunc("POST /api/v1/rulesets", s.handleCreateRuleSet)
 	mux.HandleFunc("POST /api/v1/rulesets/generate", s.handleGenerateRuleSet)
@@ -263,7 +266,7 @@ func (s *Server) publish(e protocol.SSEEvent) {
 }
 
 func (s *Server) getDefaultRuleSet(r *http.Request) (*protocol.RuleSet, error) {
-	return s.Store.GetDefaultRuleSet(r.Context())
+	return s.Store.GetActiveRule(r.Context())
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

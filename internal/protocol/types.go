@@ -259,19 +259,20 @@ type Decision struct {
 
 // TaskScope describes what assets a screening task should evaluate.
 type TaskScope struct {
-	SourceID    string  `json:"source_id,omitempty"`
-	RuleSetID   string  `json:"rule_set_id,omitempty"`
-	SinceDays   int     `json:"since_days,omitempty"`
-	TakenAfter  int64   `json:"taken_after,omitempty"`
-	TakenBefore int64   `json:"taken_before,omitempty"`
-	Folder      string  `json:"folder,omitempty"`
-	MediaType   string  `json:"media_type,omitempty"`
-	Query       string  `json:"query,omitempty"`
-	AssetIDs    []int64 `json:"asset_ids,omitempty"`
-	Concurrency int     `json:"concurrency,omitempty"`
-	FrameCount  int     `json:"frame_count,omitempty"`
-	MaxWidth    int     `json:"max_width,omitempty"`
-	Force       bool    `json:"force,omitempty"`
+	SourceID     string   `json:"source_id,omitempty"`
+	RuleSetID    string   `json:"rule_set_id,omitempty"`
+	SinceDays    int      `json:"since_days,omitempty"`
+	TakenAfter   int64    `json:"taken_after,omitempty"`
+	TakenBefore  int64    `json:"taken_before,omitempty"`
+	Folder       string   `json:"folder,omitempty"`
+	MediaType    string   `json:"media_type,omitempty"`
+	Query        string   `json:"query,omitempty"`
+	AssetIDs     []int64  `json:"asset_ids,omitempty"`
+	Concurrency  int      `json:"concurrency,omitempty"`
+	FrameCount   int      `json:"frame_count,omitempty"`
+	MaxWidth     int      `json:"max_width,omitempty"`
+	Force        bool     `json:"force,omitempty"`
+	RuleSnapshot *RuleSet `json:"rule_snapshot,omitempty"`
 }
 
 // ScreeningTask is a persisted background screening job.

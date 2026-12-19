@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"media-decision/internal/protocol"
+	"strings"
 )
 
 func scanDecision(sc interface{ Scan(...any) error }) (*protocol.Decision, error) {
@@ -58,8 +60,11 @@ func (s *Store) OverrideDecision(ctx context.Context, assetID int64, sourceID, r
 	_, e := s.writeDB.ExecContext(ctx, `INSERT INTO decisions(asset_id,source_id,rule_set_id,rule_signature,asset_fingerprint,status,reason_tag,scores_json,manual_override,updated_at) VALUES(?,?,?,?,?,?,?,'{}',1,?) ON CONFLICT(asset_id,rule_signature) DO UPDATE SET status=excluded.status,reason_tag=excluded.reason_tag,manual_override=1,asset_fingerprint=excluded.asset_fingerprint,updated_at=excluded.updated_at`, assetID, sourceID, ruleSetID, sig, fingerprint, status, reason, now)
 	return e
 }
-func (s *Store) RerouteByRuleSet(ctx context.Context, rs protocol.RuleSet) error {
-	rows, e := s.readDB.QueryContext(ctx, `SELECT `+decisionCols+` FROM decisions WHERE rule_set_id=?`, rs.ID)
+func (s *Store) RerouteByRuleSet(ctx context.Context, oldSig string, rs protocol.RuleSet) error {
+	if oldSig == "" {
+		oldSig = rs.Signature
+	}
+	rows, e := s.readDB.QueryContext(ctx, `SELECT `+decisionCols+` FROM decisions WHERE rule_signature=?`, oldSig)
 	if e != nil {
 		return e
 	}
@@ -83,6 +88,13 @@ func (s *Store) RerouteByRuleSet(ctx context.Context, rs protocol.RuleSet) error
 	defer tx.Rollback()
 	now := protocol.NowISO()
 	for _, d := range all {
+		if oldSig != rs.Signature {
+			// Drop any stale row already holding the target signature for
+			// this asset so the UPDATE below cannot hit UNIQUE(asset_id, rule_signature).
+			if _, e = tx.ExecContext(ctx, `DELETE FROM decisions WHERE asset_id=? AND rule_signature=? AND id<>?`, d.AssetID, rs.Signature, d.ID); e != nil {
+				return e
+			}
+		}
 		if d.ManualOverride {
 			// Preserve the manual status but move the decision onto the new
 			// rule signature so queries against the updated rule set see it.
@@ -123,9 +135,9 @@ func route(rs protocol.RuleSet, scores map[string]float64) (string, int, string)
 	if p != nil {
 		raw = scores[p.Name]
 	}
-	score := int(raw)
+	score := int(math.Round(raw))
 	if p != nil && p.Type == protocol.CheckTypeScore {
-		score = int(raw * 25)
+		score = int(math.Round(raw * 25))
 	}
 	top := 0.0
 	tag := ""
@@ -133,6 +145,9 @@ func route(rs protocol.RuleSet, scores map[string]float64) (string, int, string)
 		if c.Enabled && c.Type == protocol.CheckTypeExclude && scores[c.Name] > top {
 			top = scores[c.Name]
 			tag = c.Tag
+			if tag == "" {
+				tag = strings.ToUpper(c.Name)
+			}
 		}
 	}
 	if score >= rs.KeepThreshold && top < float64(rs.ExcludeThreshold-5) {

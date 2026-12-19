@@ -5,9 +5,11 @@ export const state = {
   currentSourceId: localStorage.getItem('decision_hub_source') || '',
   folders: [],
   ruleSets: [],
-  currentRuleSetId: localStorage.getItem('decision_hub_ruleset') || '',
-  currentRuleSet: null,
-  ruleSetDirty: false,
+  activeRule: null,
+  workingRule: null,
+  workingDirty: false,
+  thresholdDirty: false,
+  selectedTemplateId: localStorage.getItem('decision_hub_template') || '',
   checksUndoStack: [],
   generatedCandidates: null,
   scope: {
@@ -77,9 +79,10 @@ export function persistenceSet(key, value) {
   if (key === 'source') {
     state.currentSourceId = value || '';
     localStorage.setItem('decision_hub_source', value || '');
-  } else if (key === 'ruleset') {
-    state.currentRuleSetId = value || '';
-    localStorage.setItem('decision_hub_ruleset', value || '');
+  } else if (key === 'template') {
+    state.selectedTemplateId = value || '';
+    if (value) localStorage.setItem('decision_hub_template', value);
+    else localStorage.removeItem('decision_hub_template');
   }
 }
 
@@ -88,7 +91,7 @@ export function currentSource() {
 }
 
 export function currentRuleSet() {
-  return state.ruleSets.find((r) => r.id === state.currentRuleSetId) || state.currentRuleSet || null;
+  return state.activeRule;
 }
 
 export function scopeDays() {

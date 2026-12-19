@@ -45,11 +45,29 @@ func extractMessageContent(raw json.RawMessage) string {
 	return ""
 }
 
+func buildOpenAIPrompt(rs protocol.RuleSet) string {
+	var b strings.Builder
+	b.WriteString("视觉筛选任务 Brief：\"" + rs.Brief + "\"。仅返回严格 JSON 对象。")
+	b.WriteString("\n请评估以下启用的检测项并返回 JSON（key 为检测项 name，value 为数字）：")
+	b.WriteString("\n值域：yesno 类型为 0-100；exclude 类型为 0-100；score 类型为 0-4。")
+	for _, c := range rs.Checks {
+		if !c.Enabled {
+			continue
+		}
+		valueRange := "0-100"
+		if c.Type == protocol.CheckTypeScore {
+			valueRange = "0-4"
+		}
+		fmt.Fprintf(&b, "\n- name: %s | label: %s | type: %s | 值域: %s", c.Name, c.Label, c.Type, valueRange)
+	}
+	return b.String()
+}
+
 func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
 	if len(frames) > 6 {
 		frames = frames[:6]
 	}
-	content := []any{map[string]any{"type": "text", "text": "视觉筛选任务 Brief：\"" + rs.Brief + "\"。仅返回严格 JSON 对象。"}}
+	content := []any{map[string]any{"type": "text", "text": buildOpenAIPrompt(rs)}}
 	for _, f := range frames {
 		content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": f}})
 	}

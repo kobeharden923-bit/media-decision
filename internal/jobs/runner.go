@@ -108,11 +108,18 @@ func (r *Runner) Start(ctx context.Context, taskID string) error {
 	if err != nil {
 		return err
 	}
-	rs, err := r.Store.GetRuleSetBySignature(ctx, task.RuleSignature)
-	if err != nil {
-		rs, err = r.Store.GetRuleSet(ctx, task.RuleSetID)
+	var rs *protocol.RuleSet
+	if task.Scope.RuleSnapshot != nil && task.Scope.RuleSnapshot.Signature == task.RuleSignature {
+		snap := *task.Scope.RuleSnapshot
+		snap.Checks = append([]protocol.Check(nil), task.Scope.RuleSnapshot.Checks...)
+		rs = &snap
+	} else {
+		rs, err = r.Store.GetRuleSetBySignature(ctx, task.RuleSignature)
 		if err != nil {
-			return err
+			rs, err = r.Store.GetRuleSet(ctx, task.RuleSetID)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	cfg, err := r.Store.GetSettings(ctx)

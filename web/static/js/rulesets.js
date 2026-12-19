@@ -1,43 +1,134 @@
 import { api, escapeHtml } from './api.js';
-import { state, emit, on, persistenceSet, currentRuleSet, toast, confirmAction } from './state.js';
+import { state, emit, on, persistenceSet, toast, confirmAction } from './state.js';
 
 let rerouteTimer = null;
 let rerouting = false;
 
 function clone(obj) {
-  return JSON.parse(JSON.stringify(obj));
+  return obj === null || obj === undefined ? obj : JSON.parse(JSON.stringify(obj));
 }
 
-function ensureDraft() {
-  if (!state.currentRuleSet) {
-    state.currentRuleSet = {
-      id: '', name: '新建模板', brief: '',
-      checks: [{ name: 'matches_brief', label: '核心匹配', type: 'yesno', tag: '', enabled: true }],
-      keep_threshold: 75, reject_threshold: 35, exclude_threshold: 65,
-    };
+function numOr(v, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function blankWorkingRule() {
+  return {
+    id: state.activeRule?.id || '',
+    name: state.activeRule?.name || '当前筛选规则',
+    brief: '',
+    checks: [{ name: 'matches_brief', label: '核心匹配', type: 'yesno', tag: '', enabled: true }],
+    keep_threshold: 75,
+    reject_threshold: 35,
+    exclude_threshold: 65,
+    signature: '',
+  };
+}
+
+function ensureWorkingRule() {
+  if (!state.workingRule) {
+    state.workingRule = state.activeRule ? clone(state.activeRule) : blankWorkingRule();
   }
-  if (!Array.isArray(state.currentRuleSet.checks)) state.currentRuleSet.checks = [];
-  return state.currentRuleSet;
+  if (!Array.isArray(state.workingRule.checks)) state.workingRule.checks = [];
+  state.workingRule.brief = state.workingRule.brief || '';
+  state.workingRule.keep_threshold = numOr(state.workingRule.keep_threshold, 75);
+  state.workingRule.reject_threshold = numOr(state.workingRule.reject_threshold, 35);
+  state.workingRule.exclude_threshold = numOr(state.workingRule.exclude_threshold, 65);
+  return state.workingRule;
 }
 
-function markDirty(v = true) {
-  state.ruleSetDirty = v;
-  const badge = document.getElementById('ruleSetDirtyBadge');
-  if (badge) badge.classList.toggle('hidden', !v);
+function selectedTemplate() {
+  return state.ruleSets.find((r) => r.id === state.selectedTemplateId) || null;
 }
 
-function pushUndo() {
-  const rs = ensureDraft();
-  state.checksUndoStack.push(JSON.stringify(rs.checks || []));
-  if (state.checksUndoStack.length > 30) state.checksUndoStack.shift();
-  const btn = document.getElementById('undoChecksBtn');
-  if (btn) btn.disabled = state.checksUndoStack.length === 0;
+function ruleContentSnapshot(rs) {
+  return JSON.stringify({
+    brief: String(rs?.brief || '').trim(),
+    keep_threshold: numOr(rs?.keep_threshold, 75),
+    reject_threshold: numOr(rs?.reject_threshold, 35),
+    exclude_threshold: numOr(rs?.exclude_threshold, 65),
+    checks: (Array.isArray(rs?.checks) ? rs.checks : []).map((c) => ({
+      name: String(c.name || '').trim(),
+      label: String(c.label || '').trim(),
+      type: c.type || 'yesno',
+      tag: c.type === 'exclude' ? String(c.tag || '').trim().toUpperCase() : '',
+      enabled: c.enabled !== false,
+    })),
+  });
+}
+
+function markWorkingDirty(v = true) {
+  state.workingDirty = v;
+  renderWorkingState();
+}
+
+function markThresholdDirty(v = true) {
+  state.thresholdDirty = v;
+  renderWorkingState();
+}
+
+function renderWorkingState() {
+  const badge = document.getElementById('workingRuleDirtyBadge');
+  const dirty = Boolean(state.workingDirty || state.thresholdDirty);
+  if (badge) {
+    badge.classList.toggle('hidden', !dirty);
+    if (dirty) badge.textContent = '未应用';
+  }
+  const applyBtn = document.getElementById('applyWorkingRuleBtn');
+  if (applyBtn) {
+    applyBtn.disabled = !dirty;
+    applyBtn.textContent = dirty ? '应用当前检测项' : '当前检测项已生效';
+  }
+  renderTemplateHint();
+  renderTemplateActions();
+}
+
+function renderTemplateHint() {
+  const hint = document.getElementById('templateSourceHint');
+  if (!hint) return;
+  const tpl = selectedTemplate();
+  if (!tpl) {
+    hint.textContent = '自定义筛选规则';
+    return;
+  }
+  const working = ensureWorkingRule();
+  if (ruleContentSnapshot(tpl) === ruleContentSnapshot(working)) {
+    hint.textContent = `与模板「${tpl.name}」一致`;
+  } else {
+    hint.textContent = `基于「${tpl.name}」· 已调整，不影响原模板`;
+  }
+}
+
+function renderTemplateActions() {
+  const tpl = selectedTemplate();
+  const isCustom = Boolean(tpl && !tpl.is_builtin);
+  const working = ensureWorkingRule();
+  const adjusted = Boolean(tpl && ruleContentSnapshot(tpl) !== ruleContentSnapshot(working));
+  const reloadBtn = document.getElementById('reloadTemplateBtn');
+  if (reloadBtn) {
+    reloadBtn.classList.toggle('hidden', !adjusted);
+    reloadBtn.disabled = !adjusted;
+    reloadBtn.title = adjusted ? `将模板「${tpl.name}」载入当前工作区规则` : '';
+  }
+  const updateBtn = document.getElementById('updateTemplateBtn');
+  const deleteBtn = document.getElementById('deleteTemplateBtn');
+  if (updateBtn) {
+    updateBtn.classList.toggle('hidden', !isCustom);
+    updateBtn.disabled = !isCustom;
+    updateBtn.title = isCustom ? '将当前 Brief、检测项与阈值写入所选自定义模板' : '内置模板严格只读，请使用「存为新模板」';
+  }
+  if (deleteBtn) {
+    deleteBtn.classList.toggle('hidden', !isCustom);
+    deleteBtn.disabled = !isCustom;
+    deleteBtn.title = isCustom ? '删除所选自定义模板（不影响当前筛选规则）' : '内置模板不可删除';
+  }
 }
 
 function renderRatio() {
-  const rs = ensureDraft();
-  let reject = Math.max(0, Math.min(100, Number(rs.reject_threshold) || 0));
-  let keep = Math.max(0, Math.min(100, Number(rs.keep_threshold) || 0));
+  const rs = ensureWorkingRule();
+  let reject = Math.max(0, Math.min(100, numOr(rs.reject_threshold, 35)));
+  let keep = Math.max(0, Math.min(100, numOr(rs.keep_threshold, 75)));
   if (keep < reject) keep = reject;
   const f = document.getElementById('ratioFiltered');
   const r = document.getElementById('ratioReview');
@@ -55,26 +146,27 @@ function renderRatio() {
   if (ee) ee.textContent = String(rs.exclude_threshold);
 }
 
-function renderRuleSetSelect() {
-  const sel = document.getElementById('ruleSetSelect');
+function renderTemplateSelect() {
+  const sel = document.getElementById('ruleTemplateSelect');
   if (!sel) return;
-  const rs = ensureDraft();
-  const curId = state.currentRuleSetId || '';
+  const validSelected = state.ruleSets.some((r) => r.id === state.selectedTemplateId) ? state.selectedTemplateId : '';
   const opts = [];
-  if (!curId || !state.ruleSets.some((x) => x.id === curId)) {
-    opts.push(`<option value="" selected>${escapeHtml(rs.name || '新建模板')}（未保存）</option>`);
-  }
-  for (const r of state.ruleSets) {
-    const suffix = r.is_builtin ? ' · 内置' : '';
-    opts.push(`<option value="${escapeHtml(r.id)}"${r.id === curId ? ' selected' : ''}>${escapeHtml(r.name)}${suffix}</option>`);
+  if (!state.ruleSets.length) {
+    opts.push('<option value="">自定义筛选规则</option>');
+  } else {
+    for (const r of state.ruleSets) {
+      const suffix = r.is_builtin ? ' · 内置' : '';
+      opts.push(`<option value="${escapeHtml(r.id)}"${r.id === validSelected ? ' selected' : ''}>${escapeHtml(r.name)}${suffix}</option>`);
+    }
   }
   sel.innerHTML = opts.join('');
+  if (validSelected) sel.value = validSelected;
 }
 
 function renderChecksList() {
   const wrap = document.getElementById('checksList');
   if (!wrap) return;
-  const rs = ensureDraft();
+  const rs = ensureWorkingRule();
   if (!rs.checks.length) {
     wrap.innerHTML = '<div class="empty-state">暂无检测项，请添加或自动生成</div>';
   } else {
@@ -87,7 +179,7 @@ function renderChecksList() {
         ['exclude', '排除 exclude'],
       ].map(([v, label]) => `<option value="${v}"${type === v ? ' selected' : ''}>${label}</option>`).join('');
       const tagInput = type === 'exclude'
-        ? `<input class="check-tag" data-field="tag" data-idx="${idx}" value="${escapeHtml(c.tag || '')}" placeholder="排除标签，如 BLUR（大写，≤12 字符）" autocomplete="off">`
+        ? `<input class="check-tag" data-field="tag" data-idx="${idx}" value="${escapeHtml(c.tag || '')}" placeholder="排除标签，如 MOIRE（大写，≤12 字符）" autocomplete="off">`
         : '';
       return `<div class="check-item${disabledCls}" data-idx="${idx}">
         <input type="checkbox" data-field="enabled" data-idx="${idx}" ${c.enabled === false ? '' : 'checked'} title="启用/停用">
@@ -136,94 +228,32 @@ function renderGeneratedPreview() {
 }
 
 export function renderRulesets() {
-  const rs = ensureDraft();
-  renderRuleSetSelect();
-  const nameEl = document.getElementById('ruleSetName');
+  const rs = ensureWorkingRule();
+  renderTemplateSelect();
   const briefEl = document.getElementById('ruleSetBrief');
-  if (nameEl) nameEl.value = rs.name || '';
   if (briefEl) briefEl.value = rs.brief || '';
-  const badge = document.getElementById('ruleSetDirtyBadge');
-  if (badge) badge.classList.toggle('hidden', !state.ruleSetDirty);
   const keep = document.getElementById('keepThreshold');
   const reject = document.getElementById('rejectThreshold');
   const exclude = document.getElementById('excludeThreshold');
-  if (keep) keep.value = rs.keep_threshold ?? 75;
-  if (reject) reject.value = rs.reject_threshold ?? 35;
-  if (exclude) exclude.value = rs.exclude_threshold ?? 65;
-  const del = document.getElementById('deleteRuleSetBtn');
-  if (del) {
-    del.disabled = !rs.id || !!rs.is_builtin;
-    del.title = rs.is_builtin ? '内置模板不可删除' : '';
-  }
+  if (keep) keep.value = rs.keep_threshold;
+  if (reject) reject.value = rs.reject_threshold;
+  if (exclude) exclude.value = rs.exclude_threshold;
   renderChecksList();
   renderRatio();
   renderGeneratedPreview();
+  renderWorkingState();
 }
 
-export function loadRuleSetsIntoDraft() {
-  const found = state.ruleSets.find((r) => r.id === state.currentRuleSetId);
-  state.currentRuleSet = found ? clone(found) : (state.ruleSets[0] ? clone(state.ruleSets[0]) : null);
-  if (state.currentRuleSet) {
-    state.currentRuleSetId = state.currentRuleSet.id;
-    persistenceSet('ruleset', state.currentRuleSetId);
-  }
-  state.ruleSetDirty = false;
-  state.checksUndoStack = [];
-  state.generatedCandidates = null;
-  renderRulesets();
-}
-
-export async function loadRuleSets(notify = true) {
-  const list = await api('/api/v1/rulesets');
-  state.ruleSets = Array.isArray(list) ? list : [];
-  if (!state.ruleSets.some((r) => r.id === state.currentRuleSetId)) {
-    const preferred = state.ruleSets.find((r) => r.id === 'builtin-general-cleanup') || state.ruleSets[0];
-    state.currentRuleSetId = preferred?.id || '';
-    persistenceSet('ruleset', state.currentRuleSetId);
-  }
-  loadRuleSetsIntoDraft();
-  if (notify) emit('ruleset-changed');
-}
-
-function selectRuleSet(id) {
-  const found = state.ruleSets.find((r) => r.id === id);
-  persistenceSet('ruleset', id);
-  if (!found) {
-    // "new unsaved" option
-    state.currentRuleSetId = '';
-    state.currentRuleSet = null;
-    state.ruleSetDirty = true;
-    state.checksUndoStack = [];
-    state.generatedCandidates = null;
-    renderRulesets();
-    return;
-  }
-  state.currentRuleSetId = found.id;
-  state.currentRuleSet = clone(found);
-  state.ruleSetDirty = false;
-  state.checksUndoStack = [];
-  state.generatedCandidates = null;
-  renderRulesets();
-  emit('ruleset-changed');
-}
-
-function startNewRuleSet() {
-  state.currentRuleSetId = '';
-  persistenceSet('ruleset', '');
-  state.currentRuleSet = {
-    id: '', name: '新建模板', brief: '',
-    checks: [{ name: 'matches_brief', label: '核心匹配', type: 'yesno', tag: '', enabled: true }],
-    keep_threshold: 75, reject_threshold: 35, exclude_threshold: 65,
-  };
-  state.ruleSetDirty = true;
-  state.checksUndoStack = [];
-  state.generatedCandidates = null;
-  renderRulesets();
-  document.getElementById('ruleSetName')?.focus();
+function pushUndo() {
+  const rs = ensureWorkingRule();
+  state.checksUndoStack.push(JSON.stringify(rs.checks || []));
+  if (state.checksUndoStack.length > 30) state.checksUndoStack.shift();
+  const btn = document.getElementById('undoChecksBtn');
+  if (btn) btn.disabled = state.checksUndoStack.length === 0;
 }
 
 function nextUniqueCheckName(base) {
-  const rs = ensureDraft();
+  const rs = ensureWorkingRule();
   const names = new Set((rs.checks || []).map((c) => (c.name || '').toLowerCase()));
   let name = base;
   let n = 2;
@@ -246,7 +276,7 @@ function sanitizeIncomingCandidate(c) {
 function applyGenerated(mode) {
   const list = state.generatedCandidates;
   if (!list || !list.length) return;
-  const rs = ensureDraft();
+  const rs = ensureWorkingRule();
   pushUndo();
   const incoming = list.map(sanitizeIncomingCandidate);
   if (mode === 'replace') {
@@ -264,55 +294,78 @@ function applyGenerated(mode) {
     }
   }
   state.generatedCandidates = null;
-  markDirty(true);
+  markWorkingDirty(true);
   renderRulesets();
 }
 
-function scheduleReroute() {
-  renderRatio();
-  clearTimeout(rerouteTimer);
-  const rs = ensureDraft();
-  if (!rs.id) return;
-  rerouteTimer = setTimeout(async () => {
-    if (rerouting) return scheduleReroute();
-    rerouting = true;
-    try {
-      const res = await api(`/api/v1/rulesets/${encodeURIComponent(rs.id)}/reroute`, {
-        method: 'POST',
-        body: {
-          keep_threshold: Number(rs.keep_threshold),
-          reject_threshold: Number(rs.reject_threshold),
-          exclude_threshold: Number(rs.exclude_threshold),
-        },
-      });
-      const updated = res?.rule_set;
-      if (updated) {
-        const idx = state.ruleSets.findIndex((r) => r.id === updated.id);
-        if (idx >= 0) state.ruleSets[idx] = updated;
-        const draft = ensureDraft();
+export function cancelPendingReroute() {
+  if (rerouteTimer) {
+    clearTimeout(rerouteTimer);
+    rerouteTimer = null;
+  }
+}
+
+async function runActiveReroute() {
+  rerouteTimer = null;
+  if (state.workingDirty) return;
+  if (rerouting) {
+    rerouteTimer = setTimeout(runActiveReroute, 200);
+    return;
+  }
+  const rs = ensureWorkingRule();
+  const requested = {
+    keep_threshold: numOr(rs.keep_threshold, 75),
+    reject_threshold: numOr(rs.reject_threshold, 35),
+    exclude_threshold: numOr(rs.exclude_threshold, 65),
+  };
+  const activeSigBefore = state.activeRule?.signature || '';
+  rerouting = true;
+  try {
+    const res = await api('/api/v1/active-rule/reroute', { method: 'POST', body: requested });
+    const updated = res?.rule_set;
+    if (!updated || !updated.signature) throw new Error('服务器未返回更新后的当前规则');
+    if (state.activeRule?.signature && state.activeRule.signature !== activeSigBefore) {
+      return; // a newer active-rule update landed while this request was in flight
+    }
+    state.activeRule = clone(updated);
+    if (!state.workingDirty) {
+      const draft = ensureWorkingRule();
+      const matchesRequested =
+        numOr(draft.keep_threshold, 75) === requested.keep_threshold &&
+        numOr(draft.reject_threshold, 35) === requested.reject_threshold &&
+        numOr(draft.exclude_threshold, 65) === requested.exclude_threshold;
+      if (matchesRequested) {
         draft.signature = updated.signature;
         draft.updated_at = updated.updated_at;
         draft.keep_threshold = updated.keep_threshold;
         draft.reject_threshold = updated.reject_threshold;
         draft.exclude_threshold = updated.exclude_threshold;
+        state.thresholdDirty = false;
       }
-      emit('ruleset-rerouted', updated);
-    } catch (err) {
-      toast(`重算分流失败: ${err.message}`, 'error');
-    } finally {
-      rerouting = false;
     }
-  }, 420);
+    renderRatio();
+    renderWorkingState();
+    emit('ruleset-rerouted', updated);
+  } catch (err) {
+    toast(`重算分流失败: ${err.message}`, 'error');
+  } finally {
+    rerouting = false;
+  }
 }
 
-async function saveRuleSet() {
-  const rs = ensureDraft();
-  if (!String(rs.name || '').trim()) return toast('请填写规则模板名称', 'warn');
-  if (!Array.isArray(rs.checks) || !rs.checks.length) return toast('至少需要 1 个检测项', 'warn');
-  const payload = {
-    name: rs.name.trim(),
+function scheduleReroute() {
+  renderRatio();
+  cancelPendingReroute();
+  if (state.workingDirty) return; // never call /reroute with server-side old checks
+  if (!state.activeRule?.id) return;
+  rerouteTimer = setTimeout(runActiveReroute, 420);
+}
+
+function buildWorkingPayload(rs, nameOverride) {
+  return {
+    name: nameOverride || rs.name || '当前筛选规则',
     brief: rs.brief || '',
-    checks: rs.checks.map((c) => ({
+    checks: (Array.isArray(rs.checks) ? rs.checks : []).map((c) => ({
       id: c.id || undefined,
       name: c.name,
       label: c.label,
@@ -320,58 +373,191 @@ async function saveRuleSet() {
       tag: c.type === 'exclude' ? (c.tag || '') : '',
       enabled: c.enabled !== false,
     })),
-    keep_threshold: Number(rs.keep_threshold) || 75,
-    reject_threshold: Number(rs.reject_threshold) || 35,
-    exclude_threshold: Number(rs.exclude_threshold) || 65,
+    keep_threshold: numOr(rs.keep_threshold, 75),
+    reject_threshold: numOr(rs.reject_threshold, 35),
+    exclude_threshold: numOr(rs.exclude_threshold, 65),
   };
+}
+
+export async function applyWorkingRule({ silent = false } = {}) {
+  cancelPendingReroute();
+  const rs = ensureWorkingRule();
+  if (!Array.isArray(rs.checks) || rs.checks.length === 0) {
+    toast('至少需要 1 个检测项', 'warn');
+    return false;
+  }
+  if (!rs.checks.some((c) => c.enabled !== false)) {
+    toast('至少需要启用 1 个检测项', 'warn');
+    return false;
+  }
   try {
-    let saved;
-    if (rs.id) {
-      saved = await api(`/api/v1/rulesets/${encodeURIComponent(rs.id)}`, { method: 'PUT', body: payload });
-    } else {
-      saved = await api('/api/v1/rulesets', { method: 'POST', body: payload });
-    }
-    const idx = state.ruleSets.findIndex((r) => r.id === saved.id);
-    if (idx >= 0) state.ruleSets[idx] = saved; else state.ruleSets.push(saved);
-    state.currentRuleSetId = saved.id;
-    persistenceSet('ruleset', saved.id);
-    state.currentRuleSet = clone(saved);
-    state.ruleSetDirty = false;
+    const payload = buildWorkingPayload(rs);
+    const saved = await api('/api/v1/active-rule', { method: 'PUT', body: payload });
+    if (!saved || !saved.id) throw new Error('服务器未返回已应用的规则');
+    state.activeRule = clone(saved);
+    state.workingRule = clone(saved);
+    state.workingDirty = false;
+    state.thresholdDirty = false;
     state.checksUndoStack = [];
     renderRulesets();
+    if (!silent) toast('当前检测项已应用（不影响模板）', 'success');
     emit('ruleset-changed');
-    toast('规则模板已保存', 'success');
+    return true;
   } catch (err) {
-    toast(`保存失败: ${err.message}`, 'error');
+    toast(`应用当前检测项失败: ${err.message}`, 'error');
+    return false;
   }
 }
 
-async function deleteRuleSet() {
-  const rs = ensureDraft();
-  if (!rs.id) {
-    state.currentRuleSet = null;
-    state.currentRuleSetId = state.ruleSets[0]?.id || '';
-    loadRuleSetsIntoDraft();
+export async function loadRuleSets(notify = true) {
+  const list = await api('/api/v1/rulesets');
+  state.ruleSets = Array.isArray(list) ? list : [];
+  if (!state.ruleSets.some((r) => r.id === state.selectedTemplateId)) {
+    const reference = state.workingRule || state.activeRule;
+    const match = reference ? state.ruleSets.find((r) => ruleContentSnapshot(r) === ruleContentSnapshot(reference)) : null;
+    const preferred = match || state.ruleSets.find((r) => r.id === 'builtin-phone-screenshot') || state.ruleSets[0];
+    state.selectedTemplateId = preferred?.id || '';
+    persistenceSet('template', state.selectedTemplateId);
+  }
+  renderRulesets();
+  if (notify) emit('ruleset-changed');
+}
+
+export async function loadActiveRule(notify = true) {
+  const rule = await api('/api/v1/active-rule');
+  state.activeRule = rule || null;
+  state.workingRule = rule ? clone(rule) : null;
+  state.workingDirty = false;
+  state.thresholdDirty = false;
+  state.checksUndoStack = [];
+  state.generatedCandidates = null;
+  if (state.ruleSets.length && !state.ruleSets.some((r) => r.id === state.selectedTemplateId)) {
+    const match = state.ruleSets.find((r) => ruleContentSnapshot(r) === ruleContentSnapshot(state.workingRule));
+    const preferred = match || state.ruleSets.find((r) => r.id === 'builtin-phone-screenshot') || state.ruleSets[0];
+    state.selectedTemplateId = preferred?.id || '';
+    persistenceSet('template', state.selectedTemplateId);
+  }
+  renderRulesets();
+  if (notify) emit('ruleset-changed');
+  return state.activeRule;
+}
+
+async function selectTemplate(id) {
+  const tpl = state.ruleSets.find((r) => r.id === id);
+  if (!tpl) {
+    renderTemplateSelect();
     return;
   }
-  if (rs.is_builtin) return toast('内置模板不可删除', 'warn');
-  const ok = await confirmAction('删除规则模板', `确定删除规则模板「${rs.name}」吗？`, '删除模板');
+  if (state.workingDirty || state.thresholdDirty) {
+    const ok = await confirmAction('切换规则模板', '当前有未应用的改动，切换模板会覆盖当前草稿，确定继续吗？', '切换模板', false);
+    if (!ok) {
+      renderTemplateSelect();
+      return;
+    }
+  }
+  cancelPendingReroute();
+  state.selectedTemplateId = id;
+  persistenceSet('template', id);
+  state.workingRule = {
+    id: state.activeRule?.id || '',
+    name: state.activeRule?.name || '当前筛选规则',
+    brief: tpl.brief || '',
+    checks: clone(tpl.checks || []),
+    keep_threshold: numOr(tpl.keep_threshold, 75),
+    reject_threshold: numOr(tpl.reject_threshold, 35),
+    exclude_threshold: numOr(tpl.exclude_threshold, 65),
+    signature: '',
+  };
+  state.workingDirty = false;
+  state.thresholdDirty = false;
+  state.checksUndoStack = [];
+  state.generatedCandidates = null;
+  renderRulesets();
+  const applied = await applyWorkingRule({ silent: true });
+  if (!applied) {
+    state.workingRule = state.activeRule ? clone(state.activeRule) : null;
+    state.workingDirty = false;
+    state.thresholdDirty = false;
+    renderRulesets();
+    return;
+  }
+  toast(`已载入模板「${tpl.name}」`, 'success');
+}
+
+function openSaveTemplateModal() {
+  const modal = document.getElementById('saveTemplateModal');
+  if (!modal) return;
+  const input = document.getElementById('newTemplateNameInput');
+  if (input) input.value = '';
+  modal.classList.remove('hidden');
+  input?.focus();
+}
+
+async function saveAsTemplate() {
+  const input = document.getElementById('newTemplateNameInput');
+  const name = String(input?.value || '').trim();
+  if (!name) return toast('请填写新模板名称', 'warn');
+  const rs = ensureWorkingRule();
+  if (!Array.isArray(rs.checks) || rs.checks.length === 0) return toast('至少需要 1 个检测项', 'warn');
+  if (!rs.checks.some((c) => c.enabled !== false)) return toast('至少需要启用 1 个检测项', 'warn');
+  try {
+    const saved = await api('/api/v1/rulesets', { method: 'POST', body: buildWorkingPayload(rs, name) });
+    const idx = state.ruleSets.findIndex((r) => r.id === saved.id);
+    if (idx >= 0) state.ruleSets[idx] = saved; else state.ruleSets.push(saved);
+    state.selectedTemplateId = saved.id;
+    persistenceSet('template', saved.id);
+    document.getElementById('saveTemplateModal')?.classList.add('hidden');
+    renderRulesets();
+    toast(`已存为新模板「${saved.name}」`, 'success');
+  } catch (err) {
+    toast(`保存模板失败: ${err.message}`, 'error');
+  }
+}
+
+async function updateTemplate() {
+  const tpl = selectedTemplate();
+  if (!tpl) return toast('请选择要更新的自定义模板', 'warn');
+  if (tpl.is_builtin) return toast('内置模板不可修改，请使用「存为新模板」或修改当前筛选规则', 'warn');
+  const rs = ensureWorkingRule();
+  if (!Array.isArray(rs.checks) || rs.checks.length === 0) return toast('至少需要 1 个检测项', 'warn');
+  if (!rs.checks.some((c) => c.enabled !== false)) return toast('至少需要启用 1 个检测项', 'warn');
+  try {
+    const saved = await api(`/api/v1/rulesets/${encodeURIComponent(tpl.id)}`, {
+      method: 'PUT',
+      body: buildWorkingPayload(rs, tpl.name),
+    });
+    const idx = state.ruleSets.findIndex((r) => r.id === saved.id);
+    if (idx >= 0) state.ruleSets[idx] = saved; else state.ruleSets.push(saved);
+    renderRulesets();
+    toast(`模板「${saved.name}」已更新`, 'success');
+  } catch (err) {
+    toast(`更新模板失败: ${err.message}`, 'error');
+  }
+}
+
+async function deleteTemplate() {
+  const tpl = selectedTemplate();
+  if (!tpl) return toast('请选择要删除的自定义模板', 'warn');
+  if (tpl.is_builtin) return toast('内置模板不可删除', 'warn');
+  const ok = await confirmAction('删除规则模板', `确定删除模板「${tpl.name}」吗？不会影响当前筛选规则。`, '删除模板');
   if (!ok) return;
   try {
-    await api(`/api/v1/rulesets/${encodeURIComponent(rs.id)}`, { method: 'DELETE' });
-    toast('规则模板已删除', 'success');
-    state.ruleSets = state.ruleSets.filter((r) => r.id !== rs.id);
-    state.currentRuleSetId = state.ruleSets[0]?.id || '';
-    persistenceSet('ruleset', state.currentRuleSetId);
-    loadRuleSetsIntoDraft();
-    emit('ruleset-changed');
+    await api(`/api/v1/rulesets/${encodeURIComponent(tpl.id)}`, { method: 'DELETE' });
+    state.ruleSets = state.ruleSets.filter((r) => r.id !== tpl.id);
+    const reference = state.workingRule || state.activeRule;
+    const match = reference ? state.ruleSets.find((r) => ruleContentSnapshot(r) === ruleContentSnapshot(reference)) : null;
+    const preferred = match || state.ruleSets.find((r) => r.id === 'builtin-phone-screenshot') || state.ruleSets[0];
+    state.selectedTemplateId = preferred?.id || '';
+    persistenceSet('template', state.selectedTemplateId);
+    renderRulesets();
+    toast('模板已删除（当前筛选规则不受影响）', 'success');
   } catch (err) {
-    toast(`删除失败: ${err.message}`, 'error');
+    toast(`删除模板失败: ${err.message}`, 'error');
   }
 }
 
 async function generateChecks() {
-  const rs = ensureDraft();
+  const rs = ensureWorkingRule();
   const brief = (rs.brief || '').trim();
   if (!brief) return toast('请先在 Brief 中填写筛选需求', 'warn');
   const btn = document.getElementById('generateChecksBtn');
@@ -392,54 +578,55 @@ async function generateChecks() {
 
 function preserveName(base) {
   const cleaned = String(base || '').toLowerCase().trim().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
-  if (!/^[a-z][a-z0-9_]*$/.test(cleaned)) return nextUniqueCheckName(`check_${ensureDraft().checks.length + 1}`);
+  if (!/^[a-z][a-z0-9_]*$/.test(cleaned)) return nextUniqueCheckName(`check_${ensureWorkingRule().checks.length + 1}`);
   return nextUniqueCheckName(cleaned.slice(0, 32));
 }
 
 export function initRulesets() {
-  document.getElementById('newRuleSetBtn')?.addEventListener('click', startNewRuleSet);
-  document.getElementById('ruleSetSelect')?.addEventListener('change', (e) => selectRuleSet(e.target.value));
-  const nameEl = document.getElementById('ruleSetName');
-  nameEl?.addEventListener('input', (e) => { ensureDraft().name = e.target.value; markDirty(true); });
+  document.getElementById('ruleTemplateSelect')?.addEventListener('change', (e) => {
+    selectTemplate(e.target.value).catch((err) => toast(`切换模板失败: ${err.message}`, 'error'));
+  });
   const briefEl = document.getElementById('ruleSetBrief');
-  briefEl?.addEventListener('input', (e) => { ensureDraft().brief = e.target.value; markDirty(true); });
+  briefEl?.addEventListener('input', (e) => {
+    ensureWorkingRule().brief = e.target.value;
+    markWorkingDirty(true);
+  });
 
   document.getElementById('checksList')?.addEventListener('click', (e) => {
     const removeBtn = e.target.closest('[data-remove-check]');
     if (!removeBtn) return;
-    const rs = ensureDraft();
+    const rs = ensureWorkingRule();
     const idx = Number(removeBtn.dataset.removeCheck);
     pushUndo();
     rs.checks.splice(idx, 1);
-    markDirty(true);
-    renderChecksList();
-    renderRatio();
+    markWorkingDirty(true);
+    renderRulesets();
   });
   document.getElementById('checksList')?.addEventListener('input', (e) => {
     const el = e.target;
     const idx = Number(el.dataset.idx);
     const field = el.dataset.field;
     if (!Number.isFinite(idx) || !field) return;
-    const rs = ensureDraft();
+    const rs = ensureWorkingRule();
     const c = rs.checks[idx];
     if (!c) return;
     if (field === 'enabled') return;
     c[field] = el.value;
-    markDirty(true);
+    markWorkingDirty(true);
   });
   document.getElementById('checksList')?.addEventListener('change', (e) => {
     const el = e.target;
     const idx = Number(el.dataset.idx);
     const field = el.dataset.field;
     if (!Number.isFinite(idx) || !field) return;
-    const rs = ensureDraft();
+    const rs = ensureWorkingRule();
     const c = rs.checks[idx];
     if (!c) return;
     if (field === 'enabled') {
       pushUndo();
       c.enabled = el.checked;
       el.closest('.check-item')?.classList.toggle('disabled', !c.enabled);
-      markDirty(true);
+      markWorkingDirty(true);
     } else if (field === 'type') {
       pushUndo();
       c.type = el.value;
@@ -447,29 +634,28 @@ export function initRulesets() {
         c.tag = String(c.name || '').toUpperCase().replace(/[^A-Z0-9_]+/g, '_').slice(0, 12);
       }
       if (c.type !== 'exclude') c.tag = '';
-      markDirty(true);
-      renderChecksList();
+      markWorkingDirty(true);
+      renderRulesets();
     }
   });
 
   document.getElementById('addCheckBtn')?.addEventListener('click', () => {
-    const rs = ensureDraft();
+    const rs = ensureWorkingRule();
     pushUndo();
     rs.checks.push({
       name: preserveName(`check_${rs.checks.length + 1}`),
       label: '新检测项', type: 'yesno', tag: '', enabled: true,
     });
-    markDirty(true);
-    renderChecksList();
+    markWorkingDirty(true);
+    renderRulesets();
   });
   document.getElementById('undoChecksBtn')?.addEventListener('click', () => {
     const prev = state.checksUndoStack.pop();
     if (!prev) return;
-    const rs = ensureDraft();
+    const rs = ensureWorkingRule();
     try { rs.checks = JSON.parse(prev); } catch { /* ignore */ }
-    markDirty(true);
-    renderChecksList();
-    renderRatio();
+    markWorkingDirty(true);
+    renderRulesets();
   });
 
   document.getElementById('generateChecksBtn')?.addEventListener('click', generateChecks);
@@ -486,25 +672,44 @@ export function initRulesets() {
   });
 
   const bindSlider = (id, field) => {
-    document.getElementById(id)?.addEventListener('input', (e) => {
-      const rs = ensureDraft();
+    const handler = (e) => {
+      const rs = ensureWorkingRule();
       rs[field] = Number(e.target.value);
-      markDirty(true);
+      state.thresholdDirty = true;
       scheduleReroute();
-    });
-    document.getElementById(id)?.addEventListener('change', (e) => {
-      const rs = ensureDraft();
-      rs[field] = Number(e.target.value);
-      markDirty(true);
-      scheduleReroute();
-    });
+      renderWorkingState();
+    };
+    document.getElementById(id)?.addEventListener('input', handler);
+    document.getElementById(id)?.addEventListener('change', handler);
   };
   bindSlider('keepThreshold', 'keep_threshold');
   bindSlider('rejectThreshold', 'reject_threshold');
   bindSlider('excludeThreshold', 'exclude_threshold');
 
-  document.getElementById('saveRuleSetBtn')?.addEventListener('click', saveRuleSet);
-  document.getElementById('deleteRuleSetBtn')?.addEventListener('click', deleteRuleSet);
+  document.getElementById('applyWorkingRuleBtn')?.addEventListener('click', () => {
+    applyWorkingRule({ silent: false }).catch((err) => toast(`应用当前检测项失败: ${err.message}`, 'error'));
+  });
+  document.getElementById('reloadTemplateBtn')?.addEventListener('click', () => {
+    const tpl = selectedTemplate();
+    if (!tpl) return;
+    selectTemplate(tpl.id).catch((err) => toast(`载入模板失败: ${err.message}`, 'error'));
+  });
+  document.getElementById('saveAsTemplateBtn')?.addEventListener('click', openSaveTemplateModal);
+  document.getElementById('saveTemplateConfirmBtn')?.addEventListener('click', () => {
+    saveAsTemplate().catch((err) => toast(`保存模板失败: ${err.message}`, 'error'));
+  });
+  document.getElementById('newTemplateNameInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveAsTemplate().catch((err) => toast(`保存模板失败: ${err.message}`, 'error'));
+    }
+  });
+  document.getElementById('updateTemplateBtn')?.addEventListener('click', () => {
+    updateTemplate().catch((err) => toast(`更新模板失败: ${err.message}`, 'error'));
+  });
+  document.getElementById('deleteTemplateBtn')?.addEventListener('click', () => {
+    deleteTemplate().catch((err) => toast(`删除模板失败: ${err.message}`, 'error'));
+  });
 
   on('render-ruleset', renderRulesets);
 }

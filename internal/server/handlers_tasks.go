@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"media-decision/internal/jobs"
 	"media-decision/internal/protocol"
+	"media-decision/internal/store"
 	"net/http"
 	"strings"
 	"time"
@@ -50,13 +51,17 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	var rs *protocol.RuleSet
 	var err error
-	if req.RuleSetID != "" {
-		rs, err = s.Store.GetRuleSet(r.Context(), req.RuleSetID)
+	if req.RuleSetID == "" || req.RuleSetID == store.ActiveRuleSetID {
+		rs, err = s.Store.GetActiveRule(r.Context())
 	} else {
-		rs, err = s.getDefaultRuleSet(r)
+		rs, err = s.Store.GetRuleSet(r.Context(), req.RuleSetID)
 	}
 	if err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	if req.RuleSignature != "" && req.RuleSignature != rs.Signature {
+		writeError(w, http.StatusConflict, "规则签名与当前规则不一致，请重新应用当前筛选规则后重试", "rule_signature_mismatch")
 		return
 	}
 	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
@@ -82,6 +87,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if req.Scope.FrameCount > 6 {
 		req.Scope.FrameCount = 6
 	}
+	snap := *rs
+	snap.Checks = append([]protocol.Check(nil), rs.Checks...)
+	req.Scope.RuleSnapshot = &snap
 	tk := &protocol.ScreeningTask{
 		SourceID: req.SourceID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
 		Scope: req.Scope, Status: protocol.TaskStatusQueued,

@@ -203,33 +203,45 @@ func seedBuiltinRuleSetsTx(ctx context.Context, tx *sql.Tx) error {
 			return fmt.Errorf("seed rule set %q: %w", rs.Name, err)
 		}
 	}
+	// Seed the current workspace rule from the single built-in template.
+	for _, builtin := range builtins {
+		if builtin.ID != "builtin-phone-screenshot" {
+			continue
+		}
+		active := builtin
+		active.ID = ActiveRuleSetID
+		active.Name = "当前筛选规则"
+		active.IsBuiltin = false
+		active.CreatedAt = now
+		active.UpdatedAt = now
+		active.Checks = append([]protocol.Check(nil), builtin.Checks...)
+		active.Signature = ComputeRuleSetSignature(active)
+		if err := insertRuleSetTx(ctx, tx, &active); err != nil {
+			return fmt.Errorf("seed active rule set: %w", err)
+		}
+	}
 	return nil
 }
 
 func builtinRuleSets() []protocol.RuleSet {
 	return []protocol.RuleSet{
 		{
-			ID:    "builtin-general-cleanup",
-			Name:  "备份前通用清垃圾",
-			Brief: "手机和群晖备份前清理垃圾文件：保留有纪念意义、画面清晰的高质量照片和视频；排除截屏、模糊照片、误拍画面、聊天表情/截图。",
+			ID:               "builtin-phone-screenshot",
+			Name:             "手机截屏",
+			Brief:            "手机截屏",
+			KeepThreshold:    75,
+			RejectThreshold:  35,
+			ExcludeThreshold: 65,
+			IsBuiltin:        true,
 			Checks: []protocol.Check{
-				{ID: "c_matches_brief", Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
-				{ID: "c_is_screenshot", Name: "is_screenshot", Label: "截屏", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "SCREENSHOT"},
-				{ID: "c_is_blurry", Name: "is_blurry", Label: "模糊", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "BLUR"},
-				{ID: "c_is_accidental", Name: "is_accidental", Label: "误拍", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "ACCIDENTAL"},
-				{ID: "c_is_chat_meme", Name: "is_chat_meme", Label: "聊天表情/截图", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "MEME"},
-				{ID: "c_visual_quality", Name: "visual_quality", Label: "画面质量", Type: protocol.CheckTypeScore, Enabled: true},
-			},
-		},
-		{
-			ID:    "builtin-screenshot-receipt",
-			Name:  "截屏与票据清理",
-			Brief: "清理手机里的截屏、票据和文档类图片：保留值得留下回忆或重要参考的截图；排除普通截屏和票据/文档。",
-			Checks: []protocol.Check{
-				{ID: "c_matches_brief", Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
-				{ID: "c_is_screenshot", Name: "is_screenshot", Label: "截屏", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "SCREENSHOT"},
-				{ID: "c_is_receipt_doc", Name: "is_receipt_doc", Label: "票据/文档", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "DOC"},
-				{ID: "c_keep_worth", Name: "keep_worth", Label: "值得保留", Type: protocol.CheckTypeScore, Enabled: true},
+				{ID: "matches_brief", Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{ID: "is_phone_screenshot", Name: "is_phone_screenshot", Label: "是否为手机系统截屏（含状态栏/界面元素）而非拍摄屏幕或普通照片", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{ID: "vertical_phone_ratio", Name: "vertical_phone_ratio", Label: "是否符合手机竖屏比例（约 9:16 及以上的窄长画幅）", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{ID: "has_status_bar", Name: "has_status_bar", Label: "顶部是否可见状态栏（时间、信号、电量等）", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{ID: "has_app_ui", Name: "has_app_ui", Label: "画面是否包含手机 App/系统界面元素（导航栏、按钮、图标、文字）", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{ID: "ui_legibility", Name: "ui_legibility", Label: "界面文字与图标的清晰可读程度", Type: protocol.CheckTypeScore, Enabled: true},
+				{ID: "moire_or_reflection", Name: "moire_or_reflection", Label: "是否为翻拍屏幕（存在摩尔纹、反光、倾斜）需排除", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "MOIRE"},
+				{ID: "watermark_or_crop", Name: "watermark_or_crop", Label: "存在水印、遮挡、被裁切截断或大面积空白需排除", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "WATERMARK"},
 			},
 		},
 	}

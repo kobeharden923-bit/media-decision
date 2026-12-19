@@ -108,22 +108,34 @@
 
         <section class="panel-section ruleset-panel" id="rulesetPanel">
           <div class="section-head">
-            <h2>规则与检测项</h2>
-            <button id="newRuleSetBtn" class="icon-btn" title="新建规则模板" type="button">＋</button>
+            <h2>规则模板</h2>
+          </div>
+          <div class="template-preset">
+            <label>规则模板
+              <select id="ruleTemplateSelect"></select>
+            </label>
+            <div id="templateSourceHint" class="template-source-hint muted"></div>
+            <div class="template-actions">
+              <button id="reloadTemplateBtn" class="btn btn-mini hidden" type="button">载入模板</button>
+              <button id="saveAsTemplateBtn" class="btn btn-mini" type="button">存为新模板</button>
+              <button id="updateTemplateBtn" class="btn btn-mini hidden" type="button">更新模板</button>
+              <button id="deleteTemplateBtn" class="btn btn-mini danger-text hidden" type="button">删除</button>
+            </div>
+          </div>
+
+          <div class="working-rule-head">
+            <h2>当前检测项与规则</h2>
+            <span id="workingRuleDirtyBadge" class="badge badge-amber hidden">未应用</span>
           </div>
           <div class="form-grid compact">
-            <label>规则模板
-              <select id="ruleSetSelect"></select>
-            </label>
-            <div class="inline-fields">
-              <label>模板名称
-                <input id="ruleSetName" type="text" autocomplete="off">
-              </label>
-              <span id="ruleSetDirtyBadge" class="badge badge-muted hidden">未保存</span>
-            </div>
             <label>Brief（筛选需求）
-              <textarea id="ruleSetBrief" rows="3" placeholder="例如：保留有纪念意义、画面清晰的照片，排除截屏、模糊和误拍"></textarea>
+              <textarea id="ruleSetBrief" rows="3" placeholder="例如：手机截屏；保留清晰可读的界面截图"></textarea>
             </label>
+          </div>
+
+          <div class="generate-box">
+            <button id="generateChecksBtn" class="btn btn-soft btn-block" type="button">根据 Brief 自动生成检测项</button>
+            <div id="generatedPreview" class="generated-preview hidden"></div>
           </div>
 
           <div class="checks-head">
@@ -135,9 +147,8 @@
           </div>
           <div id="checksList" class="checks-list"></div>
 
-          <div class="generate-box">
-            <button id="generateChecksBtn" class="btn btn-soft btn-block" type="button">根据 Brief 自动生成检测项</button>
-            <div id="generatedPreview" class="generated-preview hidden"></div>
+          <div class="ruleset-actions">
+            <button id="applyWorkingRuleBtn" class="btn btn-primary btn-block" type="button">应用当前检测项</button>
           </div>
 
           <div class="threshold-box">
@@ -158,11 +169,6 @@
               <span><i class="dot dot-review"></i>复核</span>
               <span><i class="dot dot-kept"></i>保留</span>
             </div>
-          </div>
-
-          <div class="ruleset-actions">
-            <button id="saveRuleSetBtn" class="btn btn-primary" type="button">保存模板</button>
-            <button id="deleteRuleSetBtn" class="btn btn-ghost danger-text" type="button">删除</button>
           </div>
         </section>
       </aside>
@@ -295,6 +301,25 @@
         </label>
         <div class="modal-actions">
           <button id="tokenSaveBtn" class="btn btn-primary btn-block" type="button">保存并继续</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="saveTemplateModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="存为新模板">
+    <div class="modal-card modal-narrow">
+      <div class="modal-head">
+        <h2>存为新模板</h2>
+        <button class="icon-btn modal-close" data-close="saveTemplateModal" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">将当前 Brief、检测项与阈值保存为可复用模板，不影响当前筛选规则。</p>
+        <label>新模板名称
+          <input id="newTemplateNameInput" type="text" placeholder="例如：旅行照片精选" autocomplete="off">
+        </label>
+        <div class="modal-actions">
+          <button id="saveTemplateCancelBtn" class="btn btn-ghost" data-close="saveTemplateModal" type="button">取消</button>
+          <button id="saveTemplateConfirmBtn" class="btn btn-primary" type="button">保存模板</button>
         </div>
       </div>
     </div>

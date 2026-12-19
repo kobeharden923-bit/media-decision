@@ -248,6 +248,8 @@ func decisionRT(t *testing.T) http.RoundTripper {
 				switch {
 				case name == "matches_brief":
 					answers[name] = map[string]any{"noul": 0.92}
+				case name == "moire_or_reflection" || name == "watermark_or_crop":
+					answers[name] = map[string]any{"noul": 0.05}
 				case strings.HasPrefix(name, "is_"):
 					answers[name] = map[string]any{"noul": 0.02}
 				case q.Type == "score":
@@ -780,14 +782,18 @@ func TestEndToEndMobileToD1ToTrashAck(t *testing.T) {
 	}
 	var rulesets []mp.RuleSet
 	_ = json.Unmarshal(rec.Body.Bytes(), &rulesets)
-	ruleSetID := ""
-	for _, rs := range rulesets {
-		if rs.ID == "builtin-general-cleanup" {
-			ruleSetID = rs.ID
-		}
+	if len(rulesets) != 1 || rulesets[0].ID != "builtin-phone-screenshot" || !rulesets[0].IsBuiltin {
+		t.Fatalf("expected only builtin-phone-screenshot template, got %+v", rulesets)
 	}
+	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/active-rule", nil, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("active rule: %s", rec.Body.String())
+	}
+	var activeRS mp.RuleSet
+	_ = json.Unmarshal(rec.Body.Bytes(), &activeRS)
+	ruleSetID := activeRS.ID
 	if ruleSetID == "" {
-		t.Fatal("builtin-general-cleanup missing")
+		t.Fatal("active rule missing")
 	}
 	rec = callHub(t, h.env.Handler, http.MethodPost, "/api/v1/tasks", map[string]any{
 		"source_id":   srcID,

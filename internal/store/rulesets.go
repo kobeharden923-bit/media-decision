@@ -16,6 +16,10 @@ import (
 
 var checkNamePattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{0,63}$`)
 
+// ActiveRuleSetID is the special rule set row holding the current workspace
+// screening rule. It is hidden from template listings.
+const ActiveRuleSetID = "__workspace__"
+
 // ComputeRuleSetSignature produces a deterministic SHA-256 signature over the
 // rule set content that affects screening results.
 func ComputeRuleSetSignature(rs protocol.RuleSet) string {
@@ -67,8 +71,12 @@ func NormalizeRuleSet(rs *protocol.RuleSet) error {
 		return fmt.Errorf("%w: 检测项数量过多", ErrInvalidArgument)
 	}
 	seen := make(map[string]bool, len(rs.Checks))
+	enabledCount := 0
 	for i := range rs.Checks {
 		c := &rs.Checks[i]
+		if c.Enabled {
+			enabledCount++
+		}
 		c.Name = strings.TrimSpace(c.Name)
 		if !checkNamePattern.MatchString(c.Name) {
 			return fmt.Errorf("%w: 检测项标识 %q 非法（需字母开头，仅字母数字下划线，最长 64）", ErrInvalidArgument, c.Name)
@@ -98,6 +106,9 @@ func NormalizeRuleSet(rs *protocol.RuleSet) error {
 		if c.ID == "" {
 			c.ID = c.Name
 		}
+	}
+	if enabledCount == 0 {
+		return fmt.Errorf("%w: 至少需要启用 1 个检测项", ErrInvalidArgument)
 	}
 	if rs.KeepThreshold == 0 {
 		rs.KeepThreshold = 75
@@ -239,9 +250,10 @@ func (s *Store) GetRuleSetBySignature(ctx context.Context, sig string) (*protoco
 	return rs, nil
 }
 
-// ListRuleSets returns all rule sets (built-ins first, then creation order).
+// ListRuleSets returns all reusable rule templates (built-ins first, then
+// creation order), excluding the current workspace rule.
 func (s *Store) ListRuleSets(ctx context.Context) ([]protocol.RuleSet, error) {
-	rows, err := s.readDB.QueryContext(ctx, `SELECT `+ruleSetColumns+` FROM rule_sets ORDER BY is_builtin DESC, created_at ASC, id ASC`)
+	rows, err := s.readDB.QueryContext(ctx, `SELECT `+ruleSetColumns+` FROM rule_sets WHERE id <> ? ORDER BY is_builtin DESC, created_at ASC, id ASC`, ActiveRuleSetID)
 	if err != nil {
 		return nil, err
 	}
@@ -257,10 +269,10 @@ func (s *Store) ListRuleSets(ctx context.Context) ([]protocol.RuleSet, error) {
 	return out, rows.Err()
 }
 
-// GetDefaultRuleSet returns the built-in general cleanup template (or the
-// oldest rule set if templates were removed).
+// GetDefaultRuleSet returns the first reusable rule template (the built-in
+// 手机截屏 template when present), excluding the current workspace rule.
 func (s *Store) GetDefaultRuleSet(ctx context.Context) (*protocol.RuleSet, error) {
-	row := s.readDB.QueryRowContext(ctx, `SELECT `+ruleSetColumns+` FROM rule_sets ORDER BY is_builtin DESC, created_at ASC, id ASC LIMIT 1`)
+	row := s.readDB.QueryRowContext(ctx, `SELECT `+ruleSetColumns+` FROM rule_sets WHERE id <> ? ORDER BY is_builtin DESC, created_at ASC, id ASC LIMIT 1`, ActiveRuleSetID)
 	rs, err := scanRuleSet(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -271,11 +283,76 @@ func (s *Store) GetDefaultRuleSet(ctx context.Context) (*protocol.RuleSet, error
 	return rs, nil
 }
 
+// GetActiveRule returns the current workspace screening rule. If it has not
+// been persisted yet, it is cloned from the default template.
+func (s *Store) GetActiveRule(ctx context.Context) (*protocol.RuleSet, error) {
+	rs, err := s.GetRuleSet(ctx, ActiveRuleSetID)
+	if err == nil {
+		return rs, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	def, err := s.GetDefaultRuleSet(ctx)
+	if err != nil {
+		return nil, err
+	}
+	active := *def
+	active.ID = ActiveRuleSetID
+	active.Name = "当前筛选规则"
+	active.IsBuiltin = false
+	active.Checks = append([]protocol.Check(nil), def.Checks...)
+	if err := s.CreateRuleSet(ctx, &active); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return s.GetRuleSet(ctx, ActiveRuleSetID)
+		}
+		return nil, err
+	}
+	return &active, nil
+}
+
+// SaveActiveRule validates and upserts the current workspace screening rule.
+func (s *Store) SaveActiveRule(ctx context.Context, rs *protocol.RuleSet) error {
+	rs.ID = ActiveRuleSetID
+	rs.IsBuiltin = false
+	if strings.TrimSpace(rs.Name) == "" {
+		rs.Name = "当前筛选规则"
+	}
+	if err := NormalizeRuleSet(rs); err != nil {
+		return err
+	}
+	now := protocol.NowISO()
+	createdAt := now
+	if existing, err := s.GetRuleSet(ctx, ActiveRuleSetID); err == nil && existing.CreatedAt != "" {
+		createdAt = existing.CreatedAt
+	}
+	rs.CreatedAt = createdAt
+	rs.UpdatedAt = now
+	checksJSON, err := json.Marshal(rs.Checks)
+	if err != nil {
+		return err
+	}
+	_, err = s.writeDB.ExecContext(ctx, `INSERT INTO rule_sets
+		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name, brief = excluded.brief, checks_json = excluded.checks_json,
+			keep_threshold = excluded.keep_threshold, reject_threshold = excluded.reject_threshold,
+			exclude_threshold = excluded.exclude_threshold, signature = excluded.signature,
+			is_builtin = 0, updated_at = excluded.updated_at`,
+		rs.ID, rs.Name, rs.Brief, string(checksJSON), rs.KeepThreshold, rs.RejectThreshold,
+		rs.ExcludeThreshold, rs.Signature, rs.CreatedAt, rs.UpdatedAt)
+	return err
+}
+
 // UpdateRuleSet updates an existing rule set and recomputes its signature.
 func (s *Store) UpdateRuleSet(ctx context.Context, rs *protocol.RuleSet) error {
 	existing, err := s.GetRuleSet(ctx, rs.ID)
 	if err != nil {
 		return err
+	}
+	if existing.IsBuiltin {
+		return fmt.Errorf("%w: 内置模板不可修改，请修改当前筛选规则或另存为新模板", ErrConflict)
 	}
 	rs.IsBuiltin = existing.IsBuiltin
 	rs.CreatedAt = existing.CreatedAt
@@ -313,8 +390,11 @@ func (s *Store) DeleteRuleSet(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if id == ActiveRuleSetID || rs.ID == ActiveRuleSetID {
+		return fmt.Errorf("%w: 当前筛选规则不可删除", ErrConflict)
+	}
 	if rs.IsBuiltin {
-		return fmt.Errorf("%w: 内置规则集不可删除", ErrConflict)
+		return fmt.Errorf("%w: 内置模板不可删除", ErrConflict)
 	}
 	_, err = s.writeDB.ExecContext(ctx, `DELETE FROM rule_sets WHERE id = ?`, id)
 	if err != nil {

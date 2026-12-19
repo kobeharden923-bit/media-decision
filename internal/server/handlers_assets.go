@@ -56,7 +56,7 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		aq.RuleSetID = rs.ID
 		aq.RuleSignature = rs.Signature
 	} else if aq.RuleSignature == "" {
-		if rs, err := s.getDefaultRuleSet(r); err == nil {
+		if rs, err := s.Store.GetActiveRule(r.Context()); err == nil {
 			aq.RuleSetID = rs.ID
 			aq.RuleSignature = rs.Signature
 		}
@@ -117,7 +117,7 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rs == nil {
-		if def, err := s.getDefaultRuleSet(r); err == nil {
+		if def, err := s.Store.GetActiveRule(r.Context()); err == nil {
 			rs = def
 		}
 	}
@@ -181,7 +181,7 @@ func (s *Server) handleOverrideAsset(w http.ResponseWriter, r *http.Request) {
 	if req.RuleSetID != "" {
 		rs, err = s.Store.GetRuleSet(r.Context(), req.RuleSetID)
 	} else {
-		rs, err = s.getDefaultRuleSet(r)
+		rs, err = s.Store.GetActiveRule(r.Context())
 	}
 	if err != nil {
 		writeStoreError(w, err)

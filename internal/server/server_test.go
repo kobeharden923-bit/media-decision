@@ -60,6 +60,8 @@ func defaultRT(t *testing.T) rtFunc {
 					answers[name] = map[string]any{"noul": 0.9}
 				case name == "matches_brief":
 					answers[name] = map[string]any{"noul": 0.85}
+				case name == "moire_or_reflection" || name == "watermark_or_crop":
+					answers[name] = map[string]any{"noul": 0.05}
 				case strings.HasPrefix(name, "is_"):
 					answers[name] = map[string]any{"noul": 0.05}
 				case q.Type == "score":
@@ -317,19 +319,20 @@ func TestLocalSourceFullFlow(t *testing.T) {
 		t.Fatalf("folders missing sub: %v", folders)
 	}
 
-	// Rule sets + settings.
+	// Rule sets + settings: only one built-in template, active workspace rule separate.
 	rec = e.do("GET", "/api/v1/rulesets", nil, nil)
 	mustStatus(t, rec, 200)
 	var rulesets []protocol.RuleSet
 	decodeJSONBody(t, rec, &rulesets)
-	var defaultRS protocol.RuleSet
-	for _, rs := range rulesets {
-		if rs.ID == "builtin-general-cleanup" {
-			defaultRS = rs
-		}
+	if len(rulesets) != 1 || rulesets[0].ID != "builtin-phone-screenshot" || !rulesets[0].IsBuiltin {
+		t.Fatalf("expected only builtin-phone-screenshot template: %+v", rulesets)
 	}
-	if defaultRS.Signature == "" {
-		t.Fatalf("default ruleset missing: %+v", rulesets)
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var defaultRS protocol.RuleSet
+	decodeJSONBody(t, rec, &defaultRS)
+	if defaultRS.ID != store.ActiveRuleSetID || defaultRS.Name != "当前筛选规则" || defaultRS.IsBuiltin || defaultRS.Signature == "" {
+		t.Fatalf("active rule missing/wrong: %+v", defaultRS)
 	}
 	rec = e.do("PUT", "/api/v1/settings", map[string]any{
 		"endpoint": "http://d1.test/v1/decisions", "model": "d1-model",
@@ -418,7 +421,7 @@ func TestLocalSourceFullFlow(t *testing.T) {
 	if page.Total != 5 {
 		t.Fatalf("check filter expected 5, got %d", page.Total)
 	}
-	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&check_name=visual_quality&check_max=1", src.ID, defaultRS.ID), nil, nil)
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets?source_id=%s&rule_set_id=%s&check_name=ui_legibility&check_max=1", src.ID, defaultRS.ID), nil, nil)
 	mustStatus(t, rec, 200)
 	decodeJSONBody(t, rec, &page)
 	if page.Total != 0 {
@@ -515,9 +518,20 @@ func TestLocalSourceFullFlow(t *testing.T) {
 		t.Fatalf("asset state should be purged: %q", gotAsset.State)
 	}
 
-	// Reroute with threshold update preserves manual overrides.
-	rec = e.do("POST", "/api/v1/rulesets/"+defaultRS.ID+"/reroute", map[string]any{"keep_threshold": 95}, nil)
+	// Reroute active rule with threshold update preserves manual overrides.
+	rec = e.do("POST", "/api/v1/active-rule/reroute", map[string]any{"keep_threshold": 95}, nil)
 	mustStatus(t, rec, 200)
+	var activeRerouteRes struct {
+		OK        bool             `json:"ok"`
+		RuleSet   protocol.RuleSet `json:"rule_set"`
+		RuleSetID string           `json:"rule_set_id"`
+		Signature string           `json:"signature"`
+	}
+	decodeJSONBody(t, rec, &activeRerouteRes)
+	if !activeRerouteRes.OK || activeRerouteRes.RuleSetID != store.ActiveRuleSetID || activeRerouteRes.Signature == "" ||
+		activeRerouteRes.RuleSet.Signature != activeRerouteRes.Signature || activeRerouteRes.RuleSet.KeepThreshold != 95 {
+		t.Fatalf("active reroute response wrong: %+v", activeRerouteRes)
+	}
 	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", protected.ID, defaultRS.ID), nil, nil)
 	mustStatus(t, rec, 200)
 	decodeJSONBody(t, rec, &gotAsset)
@@ -695,17 +709,11 @@ func TestMobileSourceFullFlow(t *testing.T) {
 		t.Fatalf("frames response: %+v", framesRes)
 	}
 
-	// Run a task for the mobile source.
-	rec = e.do("GET", "/api/v1/rulesets", nil, nil)
+	// Run a task for the mobile source using the active workspace rule.
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
 	mustStatus(t, rec, 200)
-	var rulesets []protocol.RuleSet
-	decodeJSONBody(t, rec, &rulesets)
 	var defaultRS protocol.RuleSet
-	for _, rs := range rulesets {
-		if rs.ID == "builtin-general-cleanup" {
-			defaultRS = rs
-		}
-	}
+	decodeJSONBody(t, rec, &defaultRS)
 	rec = e.do("POST", "/api/v1/tasks", map[string]any{
 		"source_id": src.ID, "rule_set_id": defaultRS.ID,
 		"scope": map[string]any{"concurrency": 2},
@@ -1601,4 +1609,339 @@ func TestMobileStreamingProxyGETHEADRangeETagAndCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending stream was not failed on offline")
 	}
+}
+
+func TestOnlySingleBuiltinTemplateAndBuiltinsAreReadOnly(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+
+	rec := e.do("GET", "/api/v1/rulesets", nil, nil)
+	mustStatus(t, rec, 200)
+	var templates []protocol.RuleSet
+	decodeJSONBody(t, rec, &templates)
+	if len(templates) != 1 {
+		t.Fatalf("expected exactly 1 built-in template, got %+v", templates)
+	}
+	builtin := templates[0]
+	if builtin.ID != "builtin-phone-screenshot" || builtin.Name != "手机截屏" || builtin.Brief != "手机截屏" ||
+		!builtin.IsBuiltin || builtin.KeepThreshold != 75 || builtin.RejectThreshold != 35 || builtin.ExcludeThreshold != 65 {
+		t.Fatalf("builtin template metadata mismatch: %+v", builtin)
+	}
+	wantChecks := []struct{ id, name, label, typ, tag string }{
+		{"matches_brief", "matches_brief", "核心匹配", "yesno", ""},
+		{"is_phone_screenshot", "is_phone_screenshot", "是否为手机系统截屏（含状态栏/界面元素）而非拍摄屏幕或普通照片", "yesno", ""},
+		{"vertical_phone_ratio", "vertical_phone_ratio", "是否符合手机竖屏比例（约 9:16 及以上的窄长画幅）", "yesno", ""},
+		{"has_status_bar", "has_status_bar", "顶部是否可见状态栏（时间、信号、电量等）", "yesno", ""},
+		{"has_app_ui", "has_app_ui", "画面是否包含手机 App/系统界面元素（导航栏、按钮、图标、文字）", "yesno", ""},
+		{"ui_legibility", "ui_legibility", "界面文字与图标的清晰可读程度", "score", ""},
+		{"moire_or_reflection", "moire_or_reflection", "是否为翻拍屏幕（存在摩尔纹、反光、倾斜）需排除", "exclude", "MOIRE"},
+		{"watermark_or_crop", "watermark_or_crop", "存在水印、遮挡、被裁切截断或大面积空白需排除", "exclude", "WATERMARK"},
+	}
+	if len(builtin.Checks) != len(wantChecks) {
+		t.Fatalf("builtin checks=%d want %d: %+v", len(builtin.Checks), len(wantChecks), builtin.Checks)
+	}
+	for i, w := range wantChecks {
+		c := builtin.Checks[i]
+		if c.ID != w.id || c.Name != w.name || c.Label != w.label || c.Type != w.typ || c.Tag != w.tag || !c.Enabled {
+			t.Fatalf("builtin check %d mismatch: got=%+v want=%+v", i, c, w)
+		}
+	}
+
+	// Active workspace rule is seeded from the builtin but hidden from templates.
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active protocol.RuleSet
+	decodeJSONBody(t, rec, &active)
+	if active.ID != store.ActiveRuleSetID || active.Name != "当前筛选规则" || active.IsBuiltin || active.Brief != "手机截屏" || len(active.Checks) != 8 || active.Signature == "" {
+		t.Fatalf("seeded active rule mismatch: %+v", active)
+	}
+
+	// Builtin template cannot be updated.
+	rec = e.do("PUT", "/api/v1/rulesets/"+builtin.ID, map[string]any{
+		"name": "hacked", "brief": "hacked",
+		"checks":         []map[string]any{{"name": "matches_brief", "label": "x", "type": "yesno", "enabled": true}},
+		"keep_threshold": 90,
+	}, nil)
+	mustStatus(t, rec, 409)
+	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var afterUpdate protocol.RuleSet
+	decodeJSONBody(t, rec, &afterUpdate)
+	if afterUpdate.Name != builtin.Name || afterUpdate.Brief != builtin.Brief || afterUpdate.KeepThreshold != 75 ||
+		afterUpdate.Signature != builtin.Signature || len(afterUpdate.Checks) != 8 {
+		t.Fatalf("builtin template mutated after rejected update: %+v", afterUpdate)
+	}
+
+	// Builtin template cannot be rerouted.
+	rec = e.do("POST", "/api/v1/rulesets/"+builtin.ID+"/reroute", map[string]any{"keep_threshold": 90}, nil)
+	mustStatus(t, rec, 409)
+	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
+	afterUpdate = protocol.RuleSet{}
+	decodeJSONBody(t, rec, &afterUpdate)
+	if afterUpdate.KeepThreshold != 75 || afterUpdate.Signature != builtin.Signature {
+		t.Fatalf("builtin template mutated after rejected reroute: %+v", afterUpdate)
+	}
+
+	// Builtin template and active workspace rule cannot be deleted.
+	rec = e.do("DELETE", "/api/v1/rulesets/"+builtin.ID, nil, nil)
+	mustStatus(t, rec, 409)
+	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	rec = e.do("DELETE", "/api/v1/rulesets/"+store.ActiveRuleSetID, nil, nil)
+	mustStatus(t, rec, 409)
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+}
+
+func TestActiveRuleAndTemplateIsolation(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", "/api/v1/rulesets", map[string]any{
+		"name": "我的模板", "brief": "旅行",
+		"checks":         []map[string]any{{"name": "matches_brief", "label": "核心匹配", "type": "yesno", "enabled": true}},
+		"keep_threshold": 70, "reject_threshold": 30, "exclude_threshold": 60,
+	}, nil)
+	mustStatus(t, rec, 201)
+	var custom protocol.RuleSet
+	decodeJSONBody(t, rec, &custom)
+
+	rec = e.do("GET", "/api/v1/rulesets/builtin-phone-screenshot", nil, nil)
+	mustStatus(t, rec, 200)
+	var builtinBefore protocol.RuleSet
+	decodeJSONBody(t, rec, &builtinBefore)
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var activeBefore protocol.RuleSet
+	decodeJSONBody(t, rec, &activeBefore)
+
+	updated := protocol.RuleSet{
+		ID: "should-be-ignored", Name: "", Brief: "自定义当前规则",
+		Checks: []protocol.Check{
+			{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "custom_new", Label: "新检测项", Type: protocol.CheckTypeYesNo, Enabled: true},
+		},
+		KeepThreshold: 80, RejectThreshold: 30, ExcludeThreshold: 60,
+	}
+	rec = e.do("PUT", "/api/v1/active-rule", updated, nil)
+	mustStatus(t, rec, 200)
+	var activeAfter protocol.RuleSet
+	decodeJSONBody(t, rec, &activeAfter)
+	if activeAfter.ID != store.ActiveRuleSetID || activeAfter.Name != "当前筛选规则" || activeAfter.IsBuiltin ||
+		activeAfter.Brief != "自定义当前规则" || len(activeAfter.Checks) != 2 || activeAfter.KeepThreshold != 80 ||
+		activeAfter.Signature == activeBefore.Signature {
+		t.Fatalf("active rule update mismatch: %+v", activeAfter)
+	}
+
+	// SSE active_rule.updated emitted with new signature.
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		for _, ev := range eventsOfType(evs, "active_rule.updated", "") {
+			data := eventDataObject(t, ev)
+			if data["signature"] == activeAfter.Signature {
+				return true
+			}
+		}
+		return false
+	})
+	for _, ev := range eventsOfType(evs, "active_rule.updated", "") {
+		data := eventDataObject(t, ev)
+		if data["signature"] == activeAfter.Signature {
+			if data["rule_set_id"] != store.ActiveRuleSetID || data["rule_signature"] != activeAfter.Signature {
+				t.Fatalf("active_rule.updated payload wrong: %+v", data)
+			}
+			break
+		}
+	}
+
+	// Builtin and custom template remain untouched; active row stays hidden from list.
+	rec = e.do("GET", "/api/v1/rulesets/builtin-phone-screenshot", nil, nil)
+	mustStatus(t, rec, 200)
+	var builtinAfter protocol.RuleSet
+	decodeJSONBody(t, rec, &builtinAfter)
+	if builtinAfter.Brief != builtinBefore.Brief || builtinAfter.Signature != builtinBefore.Signature ||
+		builtinAfter.KeepThreshold != builtinBefore.KeepThreshold || len(builtinAfter.Checks) != len(builtinBefore.Checks) {
+		t.Fatalf("builtin template changed after active-rule edit: before=%+v after=%+v", builtinBefore, builtinAfter)
+	}
+	rec = e.do("GET", "/api/v1/rulesets/"+custom.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var customAfter protocol.RuleSet
+	decodeJSONBody(t, rec, &customAfter)
+	if customAfter.Brief != custom.Brief || customAfter.Signature != custom.Signature ||
+		customAfter.KeepThreshold != 70 || len(customAfter.Checks) != 1 {
+		t.Fatalf("custom template changed after active-rule edit: before=%+v after=%+v", custom, customAfter)
+	}
+	rec = e.do("GET", "/api/v1/rulesets", nil, nil)
+	mustStatus(t, rec, 200)
+	var list []protocol.RuleSet
+	decodeJSONBody(t, rec, &list)
+	if len(list) != 2 {
+		t.Fatalf("template list must not include active rule: %+v", list)
+	}
+	for _, item := range list {
+		if item.ID == store.ActiveRuleSetID {
+			t.Fatalf("active workspace rule leaked into template list: %+v", list)
+		}
+	}
+
+	// All checks disabled must return 400 without persisting.
+	bad := map[string]any{
+		"brief":          "全停用",
+		"checks":         []map[string]any{{"name": "matches_brief", "label": "核心匹配", "type": "yesno", "enabled": false}},
+		"keep_threshold": 80, "reject_threshold": 30, "exclude_threshold": 60,
+	}
+	rec = e.do("PUT", "/api/v1/active-rule", bad, nil)
+	mustStatus(t, rec, 400)
+	var env protocol.ErrorEnvelope
+	decodeJSONBody(t, rec, &env)
+	if !strings.Contains(env.Error.Message, "至少需要启用 1 个检测项") {
+		t.Fatalf("all-disabled error message=%q", env.Error.Message)
+	}
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var stillActive protocol.RuleSet
+	decodeJSONBody(t, rec, &stillActive)
+	if stillActive.Signature != activeAfter.Signature || stillActive.Brief != activeAfter.Brief {
+		t.Fatalf("rejected all-disabled update mutated active rule: %+v", stillActive)
+	}
+}
+
+func TestForceFalseReevaluatesAllAfterApplyingNewChecks(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	root := t.TempDir()
+	for _, name := range []string{"one.jpg", "two.jpg"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("img-"+name), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "local-reeval", "kind": "local", "root_path": root}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+	rec = e.do("POST", "/api/v1/sources/"+src.ID+"/scan", nil, nil)
+	mustStatus(t, rec, 200)
+
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active1 protocol.RuleSet
+	decodeJSONBody(t, rec, &active1)
+
+	// First screening task populates decisions for the current signature.
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active1.Signature,
+		"scope": map[string]any{"concurrency": 2, "force": false},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task1 protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task1)
+	done1 := waitTask(t, e, task1.ID, protocol.TaskStatusDone)
+	if done1.DoneCount != 2 || done1.TotalCount != 2 || done1.ErrorCount != 0 {
+		t.Fatalf("first task stats: %+v", done1)
+	}
+
+	// Apply new checks; its signature changes, so a force=false task must
+	// automatically evaluate all assets again with no stale pending decision.
+	next := active1
+	next.Brief = "手机截屏新版"
+	next.Checks = append([]protocol.Check(nil), active1.Checks...)
+	next.Checks = append(next.Checks, protocol.Check{Name: "new_extra", Label: "新增检测项", Type: protocol.CheckTypeYesNo, Enabled: true})
+	rec = e.do("PUT", "/api/v1/active-rule", next, nil)
+	mustStatus(t, rec, 200)
+	var active2 protocol.RuleSet
+	decodeJSONBody(t, rec, &active2)
+	if active2.Signature == active1.Signature || len(active2.Checks) != len(active1.Checks)+1 {
+		t.Fatalf("new active rule not applied: %+v", active2)
+	}
+
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active2.Signature,
+		"scope": map[string]any{"concurrency": 2, "force": false},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task2 protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task2)
+	done2 := waitTask(t, e, task2.ID, protocol.TaskStatusDone)
+	if done2.RuleSignature != active2.Signature || done2.DoneCount != 2 || done2.TotalCount != 2 || done2.ErrorCount != 0 {
+		t.Fatalf("force=false task after new checks did not reevaluate all assets: %+v", done2)
+	}
+
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=10", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if len(page.Items) != 2 {
+		t.Fatalf("assets=%d want 2", len(page.Items))
+	}
+	for _, item := range page.Items {
+		rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", item.ID), nil, nil)
+		mustStatus(t, rec, 200)
+		var detail protocol.Asset
+		decodeJSONBody(t, rec, &detail)
+		if detail.Decision == nil || detail.Decision.RuleSignature != active2.Signature || detail.Status == protocol.StatusPending {
+			t.Fatalf("asset detail not evaluated under new active rule: %+v", detail)
+		}
+		if _, ok := detail.Decision.Scores["new_extra"]; !ok {
+			t.Fatalf("new check score missing in decision: %+v", detail.Decision.Scores)
+		}
+	}
+}
+
+func TestCreateTaskRejectsStaleRuleSignature(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	root := t.TempDir()
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "local-stale", "kind": "local", "root_path": root}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var oldActive protocol.RuleSet
+	decodeJSONBody(t, rec, &oldActive)
+	next := oldActive
+	next.Brief = "更新后的规则"
+	rec = e.do("PUT", "/api/v1/active-rule", next, nil)
+	mustStatus(t, rec, 200)
+	var newActive protocol.RuleSet
+	decodeJSONBody(t, rec, &newActive)
+
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": oldActive.Signature,
+		"scope": map[string]any{"concurrency": 1},
+	}, nil)
+	mustStatus(t, rec, 409)
+	var env protocol.ErrorEnvelope
+	decodeJSONBody(t, rec, &env)
+	if env.Error.Type != "rule_signature_mismatch" {
+		t.Fatalf("stale signature error type=%q message=%q", env.Error.Type, env.Error.Message)
+	}
+	rec = e.do("GET", "/api/v1/tasks?source_id="+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var tasks []protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tasks)
+	if len(tasks) != 0 {
+		t.Fatalf("stale task must not be created: %+v", tasks)
+	}
+
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": newActive.Signature,
+		"scope": map[string]any{"concurrency": 1},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task)
+	if task.RuleSignature != newActive.Signature || task.Scope.RuleSnapshot == nil ||
+		task.Scope.RuleSnapshot.Signature != newActive.Signature || task.Scope.RuleSnapshot.Brief != newActive.Brief ||
+		len(task.Scope.RuleSnapshot.Checks) != len(newActive.Checks) {
+		t.Fatalf("created task missing rule snapshot: %+v", task)
+	}
+	rec = e.do("GET", "/api/v1/tasks/"+task.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var persisted protocol.ScreeningTask
+	decodeJSONBody(t, rec, &persisted)
+	if persisted.Scope.RuleSnapshot == nil || persisted.Scope.RuleSnapshot.Signature != newActive.Signature ||
+		persisted.Scope.RuleSnapshot.Brief != newActive.Brief {
+		t.Fatalf("persisted task snapshot mismatch: %+v", persisted)
+	}
+	_ = waitTask(t, e, task.ID, protocol.TaskStatusDone)
 }

@@ -236,3 +236,41 @@ func TestSanitizeGeneratedChecksEdgeCases(t *testing.T) {
 		t.Fatalf("content string=%q", got)
 	}
 }
+
+func TestOpenAIEvaluatePromptIncludesEnabledChecksAndExcludesDisabled(t *testing.T) {
+	var body string
+	c := client(func(r *http.Request) (*http.Response, error) {
+		body = readBody(r)
+		content, _ := json.Marshal("{\"matches_brief\":80}")
+		return resp(200, `{"choices":[{"message":{"content":`+string(content)+`}}]}`), nil
+	})
+	rs := protocol.RuleSet{
+		Brief: "手机截屏",
+		Checks: []protocol.Check{
+			{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "ui_legibility", Label: "界面文字清晰度", Type: protocol.CheckTypeScore, Enabled: true},
+			{Name: "moire_or_reflection", Label: "翻拍屏幕排除", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "MOIRE"},
+			{Name: "disabled_check", Label: "不应出现的停用项", Type: protocol.CheckTypeYesNo, Enabled: false},
+		},
+	}
+	o := OpenAI{Endpoint: "http://example.invalid", Model: "m", Client: c}
+	if _, _, _, _, e := o.Evaluate(context.Background(), protocol.Asset{Filename: "a.jpg"}, rs, nil); e != nil {
+		t.Fatal(e)
+	}
+	for _, want := range []string{
+		"matches_brief", "核心匹配",
+		"ui_legibility", "界面文字清晰度",
+		"moire_or_reflection", "翻拍屏幕排除",
+		"yesno", "score", "exclude",
+		"0-100", "0-4",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("prompt missing %q: %s", want, body)
+		}
+	}
+	for _, banned := range []string{"disabled_check", "不应出现的停用项"} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("prompt must exclude disabled check %q: %s", banned, body)
+		}
+	}
+}

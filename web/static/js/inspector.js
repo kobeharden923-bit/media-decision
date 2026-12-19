@@ -332,13 +332,16 @@ function renderInspector(opts = {}) {
   const scoreRows = [];
   for (const c of checks) {
     if (!c.name || seen.has(c.name)) continue;
+    const hasScore = Object.prototype.hasOwnProperty.call(scores, c.name) && scores[c.name] !== null && scores[c.name] !== undefined;
+    if (c.enabled === false && !hasScore) continue;
     seen.add(c.name);
-    const raw = Number(scores[c.name] ?? 0);
-    const pct = Math.max(0, Math.min(100, c.type === 'score' ? raw * 25 : raw));
+    const raw = hasScore ? Number(scores[c.name]) : NaN;
+    const valid = hasScore && Number.isFinite(raw);
+    const pct = valid ? Math.max(0, Math.min(100, c.type === 'score' ? raw * 25 : raw)) : 0;
     const cls = c.name === 'matches_brief' ? ' primary' : c.type === 'exclude' ? ' exclude' : '';
     scoreRows.push(`<div class="score-row${cls}">
       <span>${escapeHtml(c.label || c.name)} <small class="muted">${escapeHtml(c.name)}</small></span>
-      <b>${Number.isFinite(raw) ? raw.toFixed(c.type === 'score' ? 1 : 0) : '—'}${c.type === 'score' ? ' / 4' : ''}</b>
+      <b>${valid ? raw.toFixed(c.type === 'score' ? 1 : 0) : '—'}${c.type === 'score' ? ' / 4' : ''}</b>
       <div class="score-bar"><div class="score-fill" style="width:${pct}%"></div></div>
     </div>`);
   }

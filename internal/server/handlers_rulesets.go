@@ -49,6 +49,10 @@ func (s *Server) handleUpdateRuleSet(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if rs.IsBuiltin {
+		writeError(w, http.StatusConflict, "内置模板不可修改，请修改当前筛选规则或另存为新模板", "conflict")
+		return
+	}
 	if err := decodeJSON(r, rs); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
 		return
@@ -127,6 +131,11 @@ func (s *Server) handleRerouteRuleSet(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	if rs.IsBuiltin {
+		writeError(w, http.StatusConflict, "内置模板不可修改，请修改当前筛选规则或另存为新模板", "conflict")
+		return
+	}
+	oldSig := rs.Signature
 	var req struct {
 		KeepThreshold    *int `json:"keep_threshold"`
 		RejectThreshold  *int `json:"reject_threshold"`
@@ -155,11 +164,81 @@ func (s *Server) handleRerouteRuleSet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.Store.RerouteByRuleSet(r.Context(), *rs); err != nil {
+	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	data, _ := json.Marshal(map[string]any{"rule_set_id": rs.ID, "rule_signature": rs.Signature})
 	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule_set": rs, "rule_set_id": rs.ID, "signature": rs.Signature})
+}
+
+func (s *Server) handleGetActiveRule(w http.ResponseWriter, r *http.Request) {
+	rs, err := s.Store.GetActiveRule(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rs)
+}
+
+func (s *Server) handlePutActiveRule(w http.ResponseWriter, r *http.Request) {
+	var rs protocol.RuleSet
+	if err := decodeJSON(r, &rs); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	if err := s.Store.SaveActiveRule(r.Context(), &rs); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	data, _ := json.Marshal(map[string]any{
+		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
+	})
+	s.publish(protocol.SSEEvent{Type: "active_rule.updated", Data: data})
+	writeJSON(w, http.StatusOK, rs)
+}
+
+type activeRerouteRequest struct {
+	KeepThreshold    *int `json:"keep_threshold"`
+	RejectThreshold  *int `json:"reject_threshold"`
+	ExcludeThreshold *int `json:"exclude_threshold"`
+}
+
+func (s *Server) handleRerouteActiveRule(w http.ResponseWriter, r *http.Request) {
+	rs, err := s.Store.GetActiveRule(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	oldSig := rs.Signature
+	var req activeRerouteRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	if req.KeepThreshold != nil {
+		rs.KeepThreshold = *req.KeepThreshold
+	}
+	if req.RejectThreshold != nil {
+		rs.RejectThreshold = *req.RejectThreshold
+	}
+	if req.ExcludeThreshold != nil {
+		rs.ExcludeThreshold = *req.ExcludeThreshold
+	}
+	if err := s.Store.SaveActiveRule(r.Context(), rs); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	data, _ := json.Marshal(map[string]any{
+		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
+	})
+	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "rule_set": rs, "rule_set_id": rs.ID, "signature": rs.Signature,
+	})
 }

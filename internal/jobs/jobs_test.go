@@ -629,3 +629,125 @@ func TestRunnerMobileDownsamplesFramesWithConcurrency(t *testing.T) {
 		t.Fatalf("ReadFrames calls=%d want 4", reads)
 	}
 }
+
+type snapshotRuleEngine struct {
+	mu      sync.Mutex
+	seen    []protocol.RuleSet
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *snapshotRuleEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
+	cp := rs
+	cp.Checks = append([]protocol.Check(nil), rs.Checks...)
+	e.mu.Lock()
+	e.seen = append(e.seen, cp)
+	e.mu.Unlock()
+	e.once.Do(func() { close(e.started) })
+	select {
+	case <-ctx.Done():
+		return nil, nil, 0, 0, ctx.Err()
+	case <-e.release:
+	}
+	return map[string]float64{"matches_brief": 85}, json.RawMessage(`{"answers":{}}`), 0, 0, nil
+}
+
+func TestRunnerRuleSnapshotIsolatesPausedTaskFromActiveRuleEdit(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "snap")
+	addAssets(t, ctx, st, "snap", protocol.SourceKindLocal, 2)
+
+	oldRule, e := st.GetActiveRule(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	oldRule.Checks = []protocol.Check{
+		{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
+		{Name: "old_extra", Label: "旧检测项", Type: protocol.CheckTypeYesNo, Enabled: true},
+	}
+	if e = st.SaveActiveRule(ctx, oldRule); e != nil {
+		t.Fatal(e)
+	}
+	snap := *oldRule
+	snap.Checks = append([]protocol.Check(nil), oldRule.Checks...)
+	tk := &protocol.ScreeningTask{
+		SourceID: "snap", RuleSetID: store.ActiveRuleSetID, RuleSignature: oldRule.Signature,
+		Scope: protocol.TaskScope{Concurrency: 1, RuleSnapshot: &snap}, Status: protocol.TaskStatusQueued,
+	}
+	if e = st.CreateTask(ctx, tk); e != nil {
+		t.Fatal(e)
+	}
+
+	eng := &snapshotRuleEngine{started: make(chan struct{}), release: make(chan struct{})}
+	r := NewRunner(st, NewBroker(), &mockPreviewer{})
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng }
+	if e = r.Start(ctx, tk.ID); e != nil {
+		t.Fatal(e)
+	}
+	select {
+	case <-eng.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("engine never started")
+	}
+	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if e = r.Pause(pctx, tk.ID); e != nil {
+		t.Fatalf("pause: %v", e)
+	}
+
+	// Modify the current workspace rule while the task is paused.
+	newRule, e := st.GetActiveRule(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	newRule.Checks = []protocol.Check{{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true}}
+	if e = st.SaveActiveRule(ctx, newRule); e != nil {
+		t.Fatal(e)
+	}
+	if newRule.Signature == oldRule.Signature {
+		t.Fatal("test setup: active rule signature did not change")
+	}
+	close(eng.release)
+	if e = r.Resume(pctx, tk.ID); e != nil {
+		t.Fatalf("resume: %v", e)
+	}
+	done := waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 2 || done.TotalCount != 2 || done.ErrorCount != 0 {
+		t.Fatalf("resumed task stats: %+v", done)
+	}
+
+	eng.mu.Lock()
+	seen := append([]protocol.RuleSet(nil), eng.seen...)
+	eng.mu.Unlock()
+	if len(seen) < 2 {
+		t.Fatalf("expected at least 2 Evaluate calls, got %d", len(seen))
+	}
+	for i, got := range seen {
+		if got.Signature != oldRule.Signature {
+			t.Fatalf("Evaluate call %d used signature %q, want snapshot %q", i, got.Signature, oldRule.Signature)
+		}
+		hasOld := false
+		for _, c := range got.Checks {
+			if c.Name == "old_extra" && c.Enabled {
+				hasOld = true
+			}
+		}
+		if !hasOld {
+			t.Fatalf("Evaluate call %d did not use the paused task's snapshot checks: %+v", i, got.Checks)
+		}
+	}
+	active, e := st.GetActiveRule(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if active.Signature != newRule.Signature {
+		t.Fatalf("active rule changed unexpectedly: %+v", active)
+	}
+	for _, c := range active.Checks {
+		if c.Name == "old_extra" {
+			t.Fatalf("active rule should no longer have old_extra: %+v", active.Checks)
+		}
+	}
+}

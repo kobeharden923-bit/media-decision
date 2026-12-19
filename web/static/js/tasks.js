@@ -1,8 +1,10 @@
 import { api, withToken, qs, escapeHtml, formatDuration } from './api.js';
 import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast } from './state.js';
+import { applyWorkingRule, cancelPendingReroute } from './rulesets.js';
 
 let refreshTimer = null;
 let sse = null;
+let startingTask = false;
 
 function scheduleRefresh(delay = 650) {
   clearTimeout(refreshTimer);
@@ -58,7 +60,8 @@ export function renderTaskUI() {
       statusText.textContent = parts.join(' · ');
     }
   }
-  if (btnStart) btnStart.disabled = !state.currentSourceId || !currentRuleSet()?.id || ['running', 'queued', 'paused'].includes(status);
+  const hasRule = Boolean(state.workingRule || state.activeRule);
+  if (btnStart) btnStart.disabled = !state.currentSourceId || !hasRule || startingTask || ['running', 'queued', 'paused'].includes(status);
   if (btnPause) btnPause.disabled = status !== 'running';
   if (btnResume) btnResume.disabled = status !== 'paused';
   if (btnCancel) btnCancel.disabled = !['running', 'queued', 'paused'].includes(status);
@@ -93,30 +96,49 @@ export async function loadTasks() {
 }
 
 async function startTask() {
+  if (startingTask) return;
   const src = currentSource();
   if (!src) return toast('请先选择或创建一个媒体源', 'warn');
-  const rs = currentRuleSet();
-  if (!rs || !rs.id) return toast('请先保存规则模板后再开始筛选', 'warn');
-  const cfg = state.settings || {};
-  const scope = {
-    since_days: scopeDays() || undefined,
-    folder: state.scope.folder || undefined,
-    media_type: state.scope.mediaType || undefined,
-    force: !state.scope.unprocessedOnly,
-    concurrency: cfg.concurrency || undefined,
-    frame_count: cfg.frame_count || undefined,
-    max_width: cfg.max_width || undefined,
-  };
+  startingTask = true;
+  renderTaskUI();
   try {
+    cancelPendingReroute();
+    let needApply = false;
+    if (state.workingDirty || state.thresholdDirty || !state.activeRule?.signature) {
+      needApply = true;
+      const applied = await applyWorkingRule({ silent: true });
+      if (!applied) return; // validation/API failure: abort, never fall back to stale rule
+    }
+    const rs = currentRuleSet();
+    if (!rs || !rs.id || !rs.signature) {
+      return toast('当前筛选规则尚未生效，请先应用当前检测项', 'warn');
+    }
+    const cfg = state.settings || {};
+    const scope = {
+      since_days: scopeDays() || undefined,
+      folder: state.scope.folder || undefined,
+      media_type: state.scope.mediaType || undefined,
+      force: !state.scope.unprocessedOnly,
+      concurrency: cfg.concurrency || undefined,
+      frame_count: cfg.frame_count || undefined,
+      max_width: cfg.max_width || undefined,
+    };
     const task = await api('/api/v1/tasks', {
       method: 'POST',
-      body: { source_id: src.id, rule_set_id: rs.id, scope },
+      body: {
+        source_id: src.id,
+        rule_set_id: rs.id,
+        rule_signature: rs.signature,
+        scope,
+      },
     });
     state.task = task;
-    renderTaskUI();
-    toast('筛选任务已启动', 'success');
+    toast(needApply ? '已应用最新检测项并启动筛选' : '筛选任务已启动', 'success');
   } catch (err) {
     toast(`启动筛选失败: ${err.message}`, 'error');
+  } finally {
+    startingTask = false;
+    renderTaskUI();
   }
 }
 
@@ -210,6 +232,13 @@ export function connectSSE() {
   });
   sse.addEventListener('ruleset.rerouted', () => {
     scheduleRefresh(200);
+  });
+  sse.addEventListener('active_rule.updated', (e) => {
+    try {
+      emit('active-rule-updated', ssePayload(JSON.parse(e.data)));
+    } catch {
+      emit('active-rule-updated', {});
+    }
   });
   sse.addEventListener('sources.changed', (e) => {
     try {

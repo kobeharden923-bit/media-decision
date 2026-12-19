@@ -212,10 +212,23 @@ input[type="checkbox"] { accent-color: var(--periwinkle); width: 14px; height: 1
 .badge-local { background: #F0FDF4; color: #15803D; border-color: #BBF7D0; }
 .badge-nas { background: #F5F3FF; color: #6D28D9; border-color: #DDD6FE; }
 .badge-muted { background: var(--alabaster); color: var(--text-muted); }
+.badge-amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
 .add-source-box summary { cursor: pointer; font-size: 11px; color: var(--periwinkle-deep); padding: 6px 0; }
 .add-source-box .form-grid { margin-top: 4px; }
 
 /* Ruleset panel */
+.template-preset {
+  border: 1px solid var(--border); background: var(--alabaster); border-radius: 10px;
+  padding: 8px; display: grid; gap: 6px;
+}
+.template-source-hint { font-size: 10px; line-height: 1.4; }
+.template-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.template-actions .btn { flex: 1; min-width: 0; }
+.working-rule-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  margin: 12px 0 7px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.working-rule-head h2 { margin: 0; font-size: 12px; color: var(--text); letter-spacing: .2px; }
 .checks-head { display: flex; align-items: center; justify-content: space-between; margin: 9px 0 5px; font-size: 11px; color: var(--text-secondary); }
 .inline-btn-group { display: flex; gap: 4px; }
 .checks-list { display: flex; flex-direction: column; gap: 5px; max-height: 230px; overflow-y: auto; padding-right: 2px; }
