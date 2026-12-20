@@ -8,6 +8,7 @@ import (
 	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
+	"media-decision/internal/vision"
 	"strings"
 	"sync"
 	"time"
@@ -126,11 +127,12 @@ func (h *runHandle) stopReason() string {
 }
 
 type Runner struct {
-	Store         *store.Store
-	Broker        *Broker
-	Previewer     Previewer
-	EngineFactory EngineFactory
-	Notify        Notifier
+	Store          *store.Store
+	Broker         *Broker
+	Previewer      Previewer
+	EngineFactory  EngineFactory
+	Notify         Notifier
+	OnTaskFinished func(sourceID string)
 
 	mu               sync.Mutex
 	runs             map[string]*runHandle
@@ -357,6 +359,158 @@ type evalOutcome struct {
 	canceled bool
 }
 
+type burstWorkUnit struct {
+	repID   int64
+	members []protocol.Asset
+	burst   bool
+}
+
+func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.VisionEmbedding) []burstWorkUnit {
+	if len(batch) == 0 {
+		return []burstWorkUnit{}
+	}
+	if len(embeddings) == 0 {
+		units := make([]burstWorkUnit, 0, len(batch))
+		for _, a := range batch {
+			units = append(units, burstWorkUnit{members: []protocol.Asset{a}})
+		}
+		return units
+	}
+	assetByID := make(map[int64]protocol.Asset, len(batch))
+	candidates := make([]vision.BurstCandidate, 0, len(batch))
+	for _, a := range batch {
+		assetByID[a.ID] = a
+		emb, ok := embeddings[a.ID]
+		if !ok {
+			continue
+		}
+		vec := vision.DecodeFloat32s(emb.FeatureVec)
+		if len(vec) == 0 {
+			continue
+		}
+		candidates = append(candidates, vision.BurstCandidate{
+			AssetID: a.ID, TakenAt: a.TakenAt, Sharpness: emb.Sharpness, Vec: vec,
+		})
+	}
+	if len(candidates) == 0 {
+		units := make([]burstWorkUnit, 0, len(batch))
+		for _, a := range batch {
+			units = append(units, burstWorkUnit{members: []protocol.Asset{a}})
+		}
+		return units
+	}
+	groups := vision.ClusterBurstAssets(candidates, 8, 0.94)
+	units := make([]burstWorkUnit, 0, len(batch))
+	grouped := map[int64]bool{}
+	for _, g := range groups {
+		members := make([]protocol.Asset, 0, len(g.Members))
+		for _, id := range g.Members {
+			if a, ok := assetByID[id]; ok {
+				members = append(members, a)
+				grouped[id] = true
+			}
+		}
+		if len(members) == 0 {
+			continue
+		}
+		repID := g.RepresentativeID
+		foundRep := false
+		for _, a := range members {
+			if a.ID == repID {
+				foundRep = true
+				break
+			}
+		}
+		if !foundRep {
+			repID = members[0].ID
+		}
+		units = append(units, burstWorkUnit{repID: repID, members: members, burst: len(members) > 1})
+	}
+	for _, a := range batch {
+		if grouped[a.ID] {
+			continue
+		}
+		units = append(units, burstWorkUnit{members: []protocol.Asset{a}})
+	}
+	return units
+}
+
+func (r *Runner) propagateBurstSkip(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, asset protocol.Asset, rep *protocol.Decision) evalOutcome {
+	dbCtx := context.WithoutCancel(ctx)
+	saveRS := h.currentRule()
+	score := 0
+	if rep.MatchScore != nil {
+		score = *rep.MatchScore
+	}
+	scores := make(map[string]float64, len(rep.Scores))
+	for k, v := range rep.Scores {
+		scores[k] = v
+	}
+	d := &protocol.Decision{
+		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
+		RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
+		Status: protocol.StatusFiltered, MatchScore: &score, ReasonTag: "BURST-SKIP",
+		Scores: scores, LatencyMs: 0, OutputTokens: 0,
+	}
+	saved, skipped, err := r.saveEvalDecision(dbCtx, asset, saveRS, d)
+	if err != nil {
+		return evalOutcome{isError: true, errMsg: err.Error()}
+	}
+	if skipped {
+		return evalOutcome{decision: saved}
+	}
+	return evalOutcome{decision: saved}
+}
+
+func (r *Runner) processBurstUnit(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, engine decision.Engine, cfg protocol.Settings, unit burstWorkUnit, width, frameCount int, record func(evalOutcome, protocol.Asset)) {
+	if len(unit.members) == 0 {
+		return
+	}
+	rep := unit.members[0]
+	var siblings []protocol.Asset
+	if unit.burst {
+		for _, a := range unit.members {
+			if a.ID == unit.repID {
+				rep = a
+				continue
+			}
+			siblings = append(siblings, a)
+		}
+		var ordered []protocol.Asset
+		ordered = append(ordered, rep)
+		ordered = append(ordered, siblings...)
+		siblings = ordered[1:]
+	}
+	o := r.evalOne(ctx, h, task, source, engine, cfg, rep, width, frameCount)
+	record(o, rep)
+	if ctx.Err() != nil || !unit.burst {
+		return
+	}
+	rule := h.currentRule()
+	threshold := rule.RejectThreshold - 10
+	if threshold < 0 {
+		threshold = 0
+	}
+	highConfidenceReject := o.decision != nil && !o.isError &&
+		o.decision.Status == protocol.StatusFiltered && o.decision.MatchScore != nil &&
+		*o.decision.MatchScore <= threshold
+	if highConfidenceReject {
+		for _, a := range siblings {
+			if ctx.Err() != nil {
+				return
+			}
+			record(r.propagateBurstSkip(ctx, h, task, a, o.decision), a)
+		}
+		return
+	}
+	for _, a := range siblings {
+		if ctx.Err() != nil {
+			return
+		}
+		record(r.evalOne(ctx, h, task, source, engine, cfg, a, width, frameCount), a)
+	}
+}
+
 func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, cfg protocol.Settings) {
 	var stateMu sync.Mutex
 	engine := r.factory()(cfg)
@@ -411,6 +565,15 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 		task.TotalCount = task.DoneCount + n
 		stateMu.Unlock()
 	}
+	var visionEmbeddings map[int64]store.VisionEmbedding
+	if cfg.BurstSkipEnabled {
+		if embs, err := r.Store.ListVisionEmbeddings(context.Background(), task.SourceID); err == nil && len(embs) > 0 {
+			visionEmbeddings = make(map[int64]store.VisionEmbedding, len(embs))
+			for _, e := range embs {
+				visionEmbeddings[e.AssetID] = e
+			}
+		}
+	}
 
 	record := func(o evalOutcome, a protocol.Asset) {
 		if o.canceled {
@@ -463,31 +626,31 @@ loop:
 			break
 		}
 		after = batch[len(batch)-1].ID
+		units := burstUnitsForBatch(batch, visionEmbeddings)
 		wc := concurrency
-		if wc > len(batch) {
-			wc = len(batch)
+		if wc > len(units) {
+			wc = len(units)
 		}
-		ch := make(chan protocol.Asset)
+		ch := make(chan burstWorkUnit)
 		var wg sync.WaitGroup
 		for i := 0; i < wc; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for a := range ch {
+				for unit := range ch {
 					if ctx.Err() != nil {
 						continue
 					}
-					o := r.evalOne(ctx, h, task, source, engine, cfg, a, width, frameCount)
-					record(o, a)
+					r.processBurstUnit(ctx, h, task, source, engine, cfg, unit, width, frameCount, record)
 				}
 			}()
 		}
 	feed:
-		for _, a := range batch {
+		for _, unit := range units {
 			select {
 			case <-ctx.Done():
 				break feed
-			case ch <- a:
+			case ch <- unit:
 			}
 		}
 		close(ch)
@@ -541,6 +704,9 @@ loop:
 
 	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: task.ID, SourceID: task.SourceID, Task: &cp})
 	r.notifyTaskFinished(cp)
+	if r.OnTaskFinished != nil && task.SourceID != "" {
+		r.OnTaskFinished(task.SourceID)
+	}
 	r.release(task.ID, h)
 	h.cancel()
 	close(h.done)

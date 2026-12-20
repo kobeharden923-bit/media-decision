@@ -11,6 +11,10 @@ let calibrationSeq = 0;
 let calibrationPreview = null;
 let calibrationContext = null;
 let calibrationApplyBusy = false;
+let rescueSeq = 0;
+let rescueMatches = [];
+let rescueMeta = { seedsCount: 0, label: '', seedIds: [] };
+let rescueBusy = false;
 
 function normalizeCounts(raw) {
   const c = raw || {};
@@ -250,6 +254,7 @@ function galleryQueryParams(page, pageSize) {
     page_size: pageSize,
     folder: state.scope.folder || undefined,
     media_type: state.scope.mediaType || undefined,
+    vision_filter: state.scope.visionFilter || undefined,
     since_days: scopeDays() || undefined,
     q: g.q || undefined,
     sort: g.sort || undefined,
@@ -544,6 +549,187 @@ async function batchRescreen() {
   if (!ids.length) return toast('请先勾选要重筛的素材', 'warn');
   const started = await startTaskForAssets(ids);
   if (started) clearSelection();
+}
+
+function batchRescueSimilar() {
+  const ids = [...state.selected];
+  if (!ids.length) return toast('请先勾选作为种子要捞漏的素材', 'warn');
+  openSimilarRescue(ids, `已选 ${ids.length} 项`);
+}
+
+async function batchUpgradeRescreen() {
+  const ids = [...state.selected];
+  if (!ids.length) return toast('请先勾选要高清复审的素材', 'warn');
+  const started = await startTaskForAssets(ids, { max_width: 768, frame_count: 6 });
+  if (started) {
+    clearSelection();
+    toast('已启动高清复审（768px · 6 帧）', 'success');
+  }
+}
+
+function rescueApplyAllState() {
+  const btn = document.getElementById('similarRescueApplyAllBtn');
+  const info = document.getElementById('similarRescueInfo');
+  if (btn) btn.disabled = rescueBusy || rescueMatches.length === 0;
+  if (info) {
+    const parts = [];
+    if (rescueMeta.seedsCount) parts.push(`种子 ${rescueMeta.seedsCount} 个`);
+    if (rescueMeta.label) parts.push(rescueMeta.label);
+    parts.push(`待处理 ${rescueMatches.length} 项`);
+    info.textContent = parts.join(' · ');
+  }
+}
+
+export function openSimilarRescue(seedIds, label = '') {
+  const modal = document.getElementById('similarRescueModal');
+  if (!modal) return;
+  const ids = (Array.isArray(seedIds) ? seedIds : [seedIds]).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
+  modal.classList.remove('hidden');
+  loadSimilarRescue(ids, label);
+}
+
+async function loadSimilarRescue(seedIds, label) {
+  const seq = ++rescueSeq;
+  const body = document.getElementById('similarRescueBody');
+  rescueMatches = [];
+  rescueMeta = { seedsCount: 0, label, seedIds };
+  rescueApplyAllState();
+  if (!body) return;
+  if (!state.currentSourceId) {
+    body.innerHTML = '<div class="empty-state">请先选择媒体源</div>';
+    return;
+  }
+  if (!seedIds.length) {
+    body.innerHTML = '<div class="empty-state">未提供用于「以图捞漏」的种子素材</div>';
+    return;
+  }
+  body.innerHTML = '<div class="empty-state">正在按本机 Apple Vision 特征搜索相似素材…</div>';
+  try {
+    const res = await api('/api/v1/assets/similar-rescue', {
+      method: 'POST',
+      body: {
+        source_id: state.currentSourceId,
+        seed_asset_ids: seedIds,
+        limit: 80,
+        min_similarity: 0.78,
+        include_statuses: ['review', 'filtered', 'pending'],
+      },
+    });
+    if (seq !== rescueSeq) return;
+    rescueMeta.seedsCount = Number(res?.seeds_count || 0);
+    rescueMatches = Array.isArray(res?.matches) ? res.matches : [];
+    renderSimilarRescue();
+  } catch (err) {
+    if (seq !== rescueSeq) return;
+    if (body) body.innerHTML = `<div class="empty-state">搜索相似素材失败：${escapeHtml(err.message || String(err))}</div>`;
+    rescueApplyAllState();
+  }
+}
+
+function renderSimilarRescue() {
+  const body = document.getElementById('similarRescueBody');
+  if (!body) return;
+  rescueApplyAllState();
+  if (!rescueMatches.length) {
+    const hint = rescueMeta.seedsCount === 0
+      ? '这些种子素材尚未生成 Apple Vision 特征向量。请等待后台索引完成（或点击左侧「重建索引」）后再试。'
+      : '没有找到相似度达到阈值的待复核 / 已过滤 / 待处理素材，说明当前筛选覆盖较完整。';
+    body.innerHTML = `<div class="empty-state">${escapeHtml(hint)}</div>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="rescue-summary muted">按视觉相似度从高到低排列；确认漏筛的素材可标记为保留，也可点击缩略图进入预览。</div>
+    <div class="rescue-list">
+      ${rescueMatches.map((m) => {
+        const id = Number(m.asset_id);
+        const sim = Number(m.similarity || 0);
+        const simPct = Math.max(0, Math.min(100, sim * 100)).toFixed(1);
+        const score = m.match_score === null || m.match_score === undefined ? '—' : String(m.match_score);
+        const ocr = String(m.ocr_text || '').trim();
+        const people = Number(m.person_count || 0);
+        return `<div class="rescue-card" data-rescue-card="${id}">
+          <button class="rescue-thumb" data-rescue-preview="${id}" type="button" title="打开预览">
+            <img src="${escapeHtml(withToken(`/api/v1/assets/${id}/thumb`))}" alt="${escapeHtml(m.filename || '缩略图')}" loading="lazy">
+            <span class="rescue-sim-badge">${simPct}%</span>
+          </button>
+          <div class="rescue-info">
+            <strong title="${escapeHtml(m.filename || '')}">${escapeHtml(m.filename || `#${id}`)}</strong>
+            <div class="rescue-meta">
+              ${badgeForStatus(m.status || 'pending')}
+              <span>相似度 ${simPct}%</span>
+              <span>匹配分 ${escapeHtml(score)}</span>
+              ${people > 0 ? `<span>人物 ${people}</span>` : ''}
+            </div>
+            ${ocr ? `<div class="rescue-ocr" title="${escapeHtml(ocr)}">OCR：${escapeHtml(ocr.slice(0, 120))}</div>` : ''}
+          </div>
+          <div class="rescue-actions">
+            <button class="btn btn-mini" data-rescue-preview="${id}" type="button">预览</button>
+            <button class="btn btn-mini btn-primary" data-rescue-keep="${id}" type="button">标为保留</button>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>`;
+}
+
+async function keepRescueAsset(assetId, btn) {
+  const rs = currentRuleSet();
+  if (!rs?.id) return toast('当前筛选规则尚未生效', 'warn');
+  const id = Number(assetId);
+  if (!id) return;
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/v1/assets/${id}/override`, {
+      method: 'POST',
+      body: { status: 'kept', reason: 'similar_rescue', rule_set_id: rs.id },
+    });
+    const decision = res?.decision || null;
+    if (decision) {
+      applyDecisionToGallery(id, decision);
+      emit('gallery-decision-updated', { assetId: id, decision });
+    }
+    rescueMatches = rescueMatches.filter((m) => Number(m.asset_id) !== id);
+    const card = document.querySelector(`#similarRescueBody [data-rescue-card="${id}"]`);
+    if (card) card.remove();
+    rescueApplyAllState();
+    if (!rescueMatches.length) renderSimilarRescue();
+    refreshInPlace();
+    scheduleCalibrationPreview();
+    toast('已标记为保留', 'success');
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(`标记保留失败: ${err.message}`, 'error');
+  }
+}
+
+async function applyAllRescueKept() {
+  if (rescueBusy) return;
+  const rs = currentRuleSet();
+  if (!rs?.id) return toast('当前筛选规则尚未生效', 'warn');
+  const ids = rescueMatches.map((m) => Number(m.asset_id)).filter((id) => Number.isInteger(id) && id > 0);
+  if (!ids.length) return;
+  rescueBusy = true;
+  rescueApplyAllState();
+  try {
+    const res = await api('/api/v1/assets/batch-override', {
+      method: 'POST',
+      body: { asset_ids: ids, status: 'kept', reason: 'similar_rescue', rule_set_id: rs.id },
+    });
+    if (res?.counts) state.gallery.counts = normalizeCounts(res.counts);
+    const updated = Array.isArray(res?.asset_ids) ? res.asset_ids : ids;
+    for (const id of updated) applyDecisionToGallery(Number(id), { status: 'kept', manual_override: true });
+    const count = Number(res?.updated ?? ids.length);
+    rescueMatches = [];
+    const body = document.getElementById('similarRescueBody');
+    if (body) body.innerHTML = `<div class="empty-state">已将 ${count} 个相似素材标记为「已保留」。</div>`;
+    await refreshInPlace();
+    scheduleCalibrationPreview();
+    toast(`已批量保留 ${count} 个相似素材`, 'success');
+  } catch (err) {
+    toast(`批量保留失败: ${err.message}`, 'error');
+  } finally {
+    rescueBusy = false;
+    rescueApplyAllState();
+  }
 }
 
 async function batchTrash() {
@@ -882,8 +1068,24 @@ export function initGallery() {
   document.getElementById('batchReviewBtn')?.addEventListener('click', () => batchOverride('review'));
   document.getElementById('batchFilterBtn')?.addEventListener('click', () => batchOverride('filtered'));
   document.getElementById('batchRescreenBtn')?.addEventListener('click', batchRescreen);
+  document.getElementById('batchRescueSimilarBtn')?.addEventListener('click', batchRescueSimilar);
+  document.getElementById('batchUpgradeRescreenBtn')?.addEventListener('click', batchUpgradeRescreen);
   document.getElementById('batchTrashBtn')?.addEventListener('click', batchTrash);
   document.getElementById('batchIntentBtn')?.addEventListener('click', batchIntents);
+
+  document.getElementById('similarRescueBody')?.addEventListener('click', (e) => {
+    const keepBtn = e.target.closest('[data-rescue-keep]');
+    if (keepBtn) {
+      keepRescueAsset(keepBtn.dataset.rescueKeep, keepBtn);
+      return;
+    }
+    const previewBtn = e.target.closest('[data-rescue-preview]');
+    if (previewBtn) {
+      document.getElementById('similarRescueModal')?.classList.add('hidden');
+      emit('open-preview', Number(previewBtn.dataset.rescuePreview));
+    }
+  });
+  document.getElementById('similarRescueApplyAllBtn')?.addEventListener('click', applyAllRescueKept);
 
   document.getElementById('galleryGrid')?.addEventListener('click', (e) => {
     const checkWrap = e.target.closest('.asset-check');
@@ -917,6 +1119,9 @@ export function initGallery() {
   on('refresh-assets', () => refreshInPlace());
   on('scope-changed', () => loadAssets());
   on('source-changed', () => {
+    rescueSeq++;
+    rescueMatches = [];
+    document.getElementById('similarRescueModal')?.classList.add('hidden');
     renderBatchButtons();
     updateCheckFilterOptions();
     calibrationPreview = null;

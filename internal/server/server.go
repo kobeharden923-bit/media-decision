@@ -11,6 +11,7 @@ import (
 	"media-decision/internal/protocol"
 	"media-decision/internal/quarantine"
 	"media-decision/internal/store"
+	"media-decision/internal/vision"
 	"media-decision/web"
 	"mime"
 	"net/http"
@@ -24,11 +25,12 @@ import (
 
 // Server holds all dependencies for the Decision Hub HTTP API.
 type Server struct {
-	Store      *store.Store
-	Previewer  *media.Previewer
-	Quarantine quarantine.Manager
-	Broker     *jobs.Broker
-	Runner     *jobs.Runner
+	Store         *store.Store
+	Previewer     *media.Previewer
+	Quarantine    quarantine.Manager
+	Broker        *jobs.Broker
+	Runner        *jobs.Runner
+	VisionIndexer *vision.Indexer
 
 	MagpieBase  string
 	MagpieToken string
@@ -96,6 +98,9 @@ func (s *Server) Close() {
 	for _, ps := range pending {
 		ps.markOffline()
 	}
+	if s.VisionIndexer != nil {
+		_ = s.VisionIndexer.Close()
+	}
 }
 
 func (s *Server) client() *http.Client {
@@ -131,6 +136,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/sources/{id}", s.handleDeleteSource)
 	mux.HandleFunc("POST /api/v1/sources/{id}/scan", s.handleScanSource)
 	mux.HandleFunc("GET /api/v1/sources/{id}/folders", s.handleSourceFolders)
+	mux.HandleFunc("GET /api/v1/sources/{id}/vision/status", s.handleVisionStatus)
+	mux.HandleFunc("POST /api/v1/sources/{id}/vision/reindex", s.handleVisionReindex)
 
 	// Cleanup / quarantine / duplicates / delete intents
 	mux.HandleFunc("POST /api/v1/sources/{id}/trash", s.handleTrash)
@@ -146,6 +153,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/assets", s.handleListAssets)
 	mux.HandleFunc("GET /api/v1/assets/{id}", s.handleGetAsset)
 	mux.HandleFunc("POST /api/v1/assets/batch-override", s.handleBatchOverrideAssets)
+	mux.HandleFunc("POST /api/v1/assets/similar-rescue", s.handleSimilarRescue)
 	mux.HandleFunc("POST /api/v1/assets/{id}/override", s.handleOverrideAsset)
 	mux.HandleFunc("GET /api/v1/assets/{id}/thumb", s.handleAssetThumb)
 	mux.HandleFunc("GET /api/v1/assets/{id}/frames", s.handleAssetFrames)

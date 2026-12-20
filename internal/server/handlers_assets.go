@@ -42,6 +42,7 @@ func (s *Server) handleListAssets(w http.ResponseWriter, r *http.Request) {
 		Folder:        q.Get("folder"),
 		MediaType:     q.Get("media_type"),
 		Query:         q.Get("q"),
+		VisionFilter:  strings.ToLower(strings.TrimSpace(q.Get("vision_filter"))),
 		CheckName:     q.Get("check_name"),
 		Sort:          q.Get("sort"),
 		Order:         q.Get("order"),
@@ -104,6 +105,9 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeStoreError(w, err)
 		return
+	}
+	if vis, err := s.Store.GetAssetVision(r.Context(), asset.ID); err == nil {
+		asset.Vision = vis
 	}
 	var rs *protocol.RuleSet
 	if rs, err = s.resolveRuleSetQuery(r); err != nil {

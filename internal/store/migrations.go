@@ -8,7 +8,7 @@ import (
 	"media-decision/internal/protocol"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 var migrationStatements = []string{
 	`CREATE TABLE IF NOT EXISTS settings (
@@ -124,6 +124,22 @@ var migrationStatements = []string{
 	)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_delete_intents_pending ON delete_intents(source_id, asset_id) WHERE state = 'pending'`,
 	`CREATE INDEX IF NOT EXISTS idx_delete_intents_source_state ON delete_intents(source_id, state, created_at DESC)`,
+	`CREATE TABLE IF NOT EXISTS asset_vision_features (
+		asset_id INTEGER PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+		source_id TEXT NOT NULL,
+		asset_fingerprint TEXT NOT NULL,
+		person_count INTEGER NOT NULL DEFAULT 0,
+		face_count INTEGER NOT NULL DEFAULT 0,
+		max_face_area REAL NOT NULL DEFAULT 0,
+		sharpness REAL NOT NULL DEFAULT 0,
+		brightness REAL NOT NULL DEFAULT 0,
+		ocr_text TEXT NOT NULL DEFAULT '',
+		feature_dim INTEGER NOT NULL DEFAULT 0,
+		feature_vec BLOB,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_vision_source_fp ON asset_vision_features(source_id, asset_fingerprint)`,
+	`CREATE INDEX IF NOT EXISTS idx_vision_source_person ON asset_vision_features(source_id, person_count)`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {

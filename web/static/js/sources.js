@@ -1,6 +1,11 @@
 import { api, escapeHtml } from './api.js';
 import { state, emit, on, persistenceSet, currentSource, toast, confirmAction } from './state.js';
 
+let visionStatusSeq = 0;
+let visionState = null;
+let visionSourceId = '';
+let visionWasRunning = false;
+
 async function loadFolders() {
   const src = currentSource();
   if (!src) {
@@ -82,6 +87,90 @@ export function renderSources() {
   renderScopeControls();
 }
 
+function renderVisionStatus(st) {
+  const bar = document.getElementById('visionStatusBar');
+  if (!bar) return;
+  const src = currentSource();
+  if (!src) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const dot = document.getElementById('visionStatusDot');
+  const text = document.getElementById('visionStatusText');
+  const btn = document.getElementById('visionReindexBtn');
+  if (!st || !st.available) {
+    if (dot) dot.className = 'vision-status-dot unavailable';
+    if (text) text.textContent = '本机 Vision 暂不可用（仅 macOS 且已构建 bin/vision-helper 时启用）';
+    if (btn) btn.classList.add('hidden');
+    return;
+  }
+  const indexed = Number(st.indexed || 0);
+  const total = Number(st.total || 0);
+  const people = Number(st.with_people ?? st.withPeople ?? 0);
+  const withText = Number(st.with_text ?? st.withText ?? 0);
+  const running = Boolean(st.running);
+  if (dot) dot.className = `vision-status-dot ${running ? 'running' : 'ready'}`;
+  let msg = running ? `正在后台索引 ${indexed}/${total}` : `已索引 ${indexed}/${total}`;
+  msg += ` · 含人物 ${people} · 含文字 ${withText}`;
+  const err = st.last_error || st.lastError || '';
+  if (err) msg += ` · 最近错误：${err}`;
+  if (text) {
+    text.textContent = msg;
+    text.title = err || msg;
+  }
+  if (btn) {
+    btn.classList.remove('hidden');
+    btn.disabled = running;
+    btn.textContent = running ? '索引中…' : '重建索引';
+  }
+}
+
+async function loadVisionStatus() {
+  const src = currentSource();
+  const seq = ++visionStatusSeq;
+  if (!src) {
+    visionState = null;
+    visionSourceId = '';
+    visionWasRunning = false;
+    renderVisionStatus(null);
+    return;
+  }
+  if (visionSourceId !== src.id) visionWasRunning = false;
+  visionSourceId = src.id;
+  renderVisionStatus(visionState && visionSourceId === src.id ? visionState : { available: true, running: false, indexed: 0, total: 0 });
+  try {
+    const st = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/vision/status`);
+    if (seq !== visionStatusSeq || state.currentSourceId !== src.id) return;
+    visionState = st || null;
+    visionWasRunning = Boolean(visionState?.running);
+    renderVisionStatus(visionState);
+  } catch (err) {
+    if (seq !== visionStatusSeq || state.currentSourceId !== src.id) return;
+    visionState = null;
+    const text = document.getElementById('visionStatusText');
+    if (text) text.textContent = `Vision 索引状态获取失败：${err?.message || err}`;
+  }
+}
+
+async function reindexVision() {
+  const src = currentSource();
+  if (!src) return;
+  const btn = document.getElementById('visionReindexBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const st = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/vision/reindex`, { method: 'POST' });
+    visionState = st || null;
+    visionSourceId = src.id;
+    visionWasRunning = Boolean(visionState?.running);
+    renderVisionStatus(visionState);
+    toast('已开始重建本机 Apple Vision 索引', 'success');
+  } catch (err) {
+    toast(`重建 Vision 索引失败: ${err.message}`, 'error');
+    loadVisionStatus();
+  }
+}
+
 function renderScopeControls() {
   const since = document.getElementById('scopeSinceDays');
   const custom = document.getElementById('scopeCustomDays');
@@ -94,6 +183,8 @@ function renderScopeControls() {
   if (folder) folder.value = state.scope.folder;
   const media = document.getElementById('scopeMediaType');
   if (media) media.value = state.scope.mediaType;
+  const visionFilter = document.getElementById('scopeVisionFilter');
+  if (visionFilter) visionFilter.value = state.scope.visionFilter;
   const unprocessed = document.getElementById('scopeUnprocessed');
   if (unprocessed) unprocessed.checked = state.scope.unprocessedOnly;
   renderFolders();
@@ -257,6 +348,11 @@ export function initSources() {
     state.gallery.page = 1;
     emit('scope-changed');
   });
+  bindScopeInput('scopeVisionFilter', (e) => {
+    state.scope.visionFilter = e.target.value;
+    state.gallery.page = 1;
+    emit('scope-changed');
+  });
   bindScopeInput('scopeUnprocessed', (e) => {
     state.scope.unprocessedOnly = e.target.checked;
     emit('scope-changed');
@@ -271,4 +367,28 @@ export function initSources() {
   on('scope-changed', () => {
     renderScopeControls();
   });
+  on('sources-loaded', () => {
+    if (state.currentSourceId !== visionSourceId) visionState = null;
+    loadVisionStatus();
+  });
+  on('source-changed', () => {
+    visionState = null;
+    visionWasRunning = false;
+    loadVisionStatus();
+  });
+  on('vision-status', (payload) => {
+    if (!payload) return;
+    const sourceId = payload.source_id || payload.sourceId || state.currentSourceId;
+    if (!sourceId || sourceId !== state.currentSourceId) return;
+    visionSourceId = sourceId;
+    visionState = payload;
+    const running = Boolean(payload.running);
+    renderVisionStatus(visionState);
+    if (visionWasRunning && !running) {
+      emit('refresh-assets');
+      if (state.scope.visionFilter) emit('folders-changed');
+    }
+    visionWasRunning = running;
+  });
+  document.getElementById('visionReindexBtn')?.addEventListener('click', reindexVision);
 }

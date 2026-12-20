@@ -74,6 +74,13 @@
             </div>
           </details>
           <div id="sourceManageActions" class="row-actions"></div>
+          <div id="visionStatusBar" class="vision-status-bar hidden" role="status">
+            <div class="vision-status-text">
+              <strong><span id="visionStatusDot" class="vision-status-dot"></span>本机 Apple Vision</strong>
+              <span id="visionStatusText">正在检查索引状态…</span>
+            </div>
+            <button id="visionReindexBtn" class="btn btn-mini" type="button" title="重新扫描本机 Apple Vision 元数据与特征向量">重建索引</button>
+          </div>
         </section>
 
         <section class="panel-section">
@@ -97,6 +104,15 @@
                 <option value="">全部类型</option>
                 <option value="image">图片</option>
                 <option value="video">视频</option>
+              </select>
+            </label>
+            <label>本机视觉筛选
+              <select id="scopeVisionFilter" title="按本机 Apple Vision 分析结果快速筛选">
+                <option value="">不限</option>
+                <option value="has_people">含人物 / 人脸</option>
+                <option value="multi_people">多人合照（≥2 人）</option>
+                <option value="no_people">不含人物（0 人）</option>
+                <option value="has_text">含文字（OCR）</option>
               </select>
             </label>
             <label class="check-row">
@@ -201,7 +217,7 @@
             <button id="densityBtn" class="btn btn-mini density-btn" type="button" title="切换网格密度">密度：标准</button>
           </div>
           <div class="toolbar-row toolbar-main-row">
-            <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / 原因标签…" autocomplete="off">
+            <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
             <select id="gallerySort" title="排序">
               <option value="score_desc">匹配分从高到低</option>
               <option value="score_asc">匹配分从低到高</option>
@@ -260,6 +276,8 @@
             <button id="batchReviewBtn" class="btn btn-mini" type="button">批量复核</button>
             <button id="batchFilterBtn" class="btn btn-mini" type="button">批量过滤</button>
             <button id="batchRescreenBtn" class="btn btn-mini btn-soft" type="button">重筛已选</button>
+            <button id="batchRescueSimilarBtn" class="btn btn-mini btn-soft" type="button" title="以已选素材为种子，按本机视觉特征找回漏掉的相似图片">以图捞漏</button>
+            <button id="batchUpgradeRescreenBtn" class="btn btn-mini btn-soft" type="button" title="使用更高分辨率与更多关键帧重筛已选素材（高清复审）">高清复审</button>
             <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">移入隔离区</button>
             <button id="batchIntentBtn" class="btn btn-mini btn-soft" type="button">加入手机待删队列</button>
           </div>
@@ -373,6 +391,7 @@
             </div>
             <label class="preview-auto-next"><input id="previewAutoNext" type="checkbox" checked> 标注后自动下一张</label>
             <div class="preview-dock-extra">
+              <button id="previewFindSimilarBtn" class="btn btn-mini" type="button" title="以当前图片为种子，找回复核/过滤中漏掉的相似素材">以图捞漏</button>
               <button id="previewTrashBtn" class="btn btn-mini danger-text" type="button">移入隔离区</button>
               <button id="previewIntentBtn" class="btn btn-mini btn-soft" type="button">加入待删队列</button>
             </div>
@@ -381,6 +400,21 @@
         <aside id="previewSidebar" class="preview-sidebar">
           <div id="previewSidebarBody" class="preview-sidebar-body"></div>
         </aside>
+      </div>
+    </div>
+  </div>
+
+  <div id="similarRescueModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="以图捞漏">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2>以图捞漏 · 相似图片救援</h2>
+        <button class="icon-btn modal-close" data-close="similarRescueModal" type="button">✕</button>
+      </div>
+      <div id="similarRescueBody" class="modal-body similar-rescue-body"></div>
+      <div class="similar-rescue-foot">
+        <span id="similarRescueInfo" class="muted"></span>
+        <button id="similarRescueCloseBtn" class="btn btn-ghost" data-close="similarRescueModal" type="button">关闭</button>
+        <button id="similarRescueApplyAllBtn" class="btn btn-primary" type="button" disabled>全部标记保留</button>
       </div>
     </div>
   </div>

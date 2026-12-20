@@ -161,33 +161,50 @@ type RuleSet struct {
 	UpdatedAt        string         `json:"updated_at"`
 }
 
+// AssetVision stores lightweight on-device Vision analysis for one asset.
+type AssetVision struct {
+	AssetID          int64   `json:"asset_id,omitempty"`
+	SourceID         string  `json:"source_id,omitempty"`
+	AssetFingerprint string  `json:"asset_fingerprint,omitempty"`
+	PersonCount      int     `json:"person_count"`
+	FaceCount        int     `json:"face_count"`
+	MaxFaceArea      float64 `json:"max_face_area"`
+	Sharpness        float64 `json:"sharpness"`
+	Brightness       float64 `json:"brightness"`
+	OCRText          string  `json:"ocr_text,omitempty"`
+	FeatureDim       int     `json:"feature_dim,omitempty"`
+	HasEmbedding     bool    `json:"has_embedding,omitempty"`
+	UpdatedAt        string  `json:"updated_at,omitempty"`
+}
+
 // Asset is a media file tracked by the hub. Decision fields are populated
 // when reading through a rule signature.
 type Asset struct {
-	ID                int64   `json:"id"`
-	SourceID          string  `json:"source_id"`
-	AssetKey          string  `json:"asset_key"`
-	AbsPath           string  `json:"abs_path"`
-	RelPath           string  `json:"rel_path"`
-	Filename          string  `json:"filename"`
-	Folder            string  `json:"folder"`
-	MediaType         string  `json:"media_type"`
-	Size              int64   `json:"size"`
-	Mtime             float64 `json:"mtime"`
-	TakenAt           int64   `json:"taken_at"`
-	Width             int     `json:"width"`
-	Height            int     `json:"height"`
-	Duration          float64 `json:"duration"`
-	Fingerprint       string  `json:"fingerprint"`
-	QuickHash         string  `json:"quick_hash,omitempty"`
-	SHA1Hash          string  `json:"sha1_hash,omitempty"`
-	PreviewKey        string  `json:"preview_key,omitempty"`
-	PreviewFrameCount int     `json:"preview_frame_count"`
-	StreamAvailable   bool    `json:"stream_available,omitempty"`
-	State             string  `json:"state"`
-	SeenGeneration    int64   `json:"seen_generation"`
-	CreatedAt         string  `json:"created_at"`
-	UpdatedAt         string  `json:"updated_at"`
+	ID                int64        `json:"id"`
+	SourceID          string       `json:"source_id"`
+	AssetKey          string       `json:"asset_key"`
+	AbsPath           string       `json:"abs_path"`
+	RelPath           string       `json:"rel_path"`
+	Filename          string       `json:"filename"`
+	Folder            string       `json:"folder"`
+	MediaType         string       `json:"media_type"`
+	Size              int64        `json:"size"`
+	Mtime             float64      `json:"mtime"`
+	TakenAt           int64        `json:"taken_at"`
+	Width             int          `json:"width"`
+	Height            int          `json:"height"`
+	Duration          float64      `json:"duration"`
+	Fingerprint       string       `json:"fingerprint"`
+	QuickHash         string       `json:"quick_hash,omitempty"`
+	SHA1Hash          string       `json:"sha1_hash,omitempty"`
+	PreviewKey        string       `json:"preview_key,omitempty"`
+	PreviewFrameCount int          `json:"preview_frame_count"`
+	StreamAvailable   bool         `json:"stream_available,omitempty"`
+	State             string       `json:"state"`
+	SeenGeneration    int64        `json:"seen_generation"`
+	CreatedAt         string       `json:"created_at"`
+	UpdatedAt         string       `json:"updated_at"`
+	Vision            *AssetVision `json:"vision,omitempty"`
 
 	// Joined decision fields (derived; not stored on assets).
 	Status         string             `json:"status,omitempty"`
@@ -247,6 +264,7 @@ type AssetQuery struct {
 	Folder        string
 	MediaType     string
 	Query         string
+	VisionFilter  string
 	CheckName     string
 	CheckMin      *float64
 	CheckMax      *float64
@@ -295,6 +313,7 @@ type TaskScope struct {
 	Folder       string   `json:"folder,omitempty"`
 	MediaType    string   `json:"media_type,omitempty"`
 	Query        string   `json:"query,omitempty"`
+	VisionFilter string   `json:"vision_filter,omitempty"`
 	AssetIDs     []int64  `json:"asset_ids,omitempty"`
 	Concurrency  int      `json:"concurrency,omitempty"`
 	FrameCount   int      `json:"frame_count,omitempty"`
@@ -468,7 +487,19 @@ type Settings struct {
 	RejectThreshold   int    `json:"reject_threshold"`
 	ExcludeThreshold  int    `json:"exclude_threshold"`
 	PreviewCacheMaxMB int    `json:"preview_cache_max_mb"`
+	BurstSkipEnabled  bool   `json:"burst_skip_enabled"`
 	AuthToken         string `json:"auth_token,omitempty"`
+}
+
+// VisionStatus describes the local Apple Vision indexing state for a source.
+type VisionStatus struct {
+	Available  bool   `json:"available"`
+	Running    bool   `json:"running"`
+	Indexed    int    `json:"indexed"`
+	Total      int    `json:"total"`
+	WithPeople int    `json:"with_people"`
+	WithText   int    `json:"with_text"`
+	LastError  string `json:"last_error,omitempty"`
 }
 
 // SSEEvent is pushed on GET /api/v1/events.

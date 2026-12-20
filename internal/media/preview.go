@@ -149,6 +149,38 @@ func readURLs(d string, n int) ([]string, error) {
 	return o, nil
 }
 func touch(d string) { now := time.Now(); _ = os.Chtimes(d, now, now) }
+
+// FramePaths returns existing on-disk frame JPEG paths for a preview key
+// (0.jpg, 1.jpg, ...) in deterministic order.
+func (p *Previewer) FramePaths(k string) ([]string, error) {
+	if strings.TrimSpace(k) == "" {
+		return nil, os.ErrNotExist
+	}
+	d := filepath.Join(p.Dir, k)
+	b, e := os.ReadFile(filepath.Join(d, "meta.json"))
+	if e != nil {
+		return nil, e
+	}
+	var m struct {
+		FrameCount int `json:"frame_count"`
+	}
+	if e = json.Unmarshal(b, &m); e != nil || m.FrameCount <= 0 {
+		return nil, os.ErrNotExist
+	}
+	paths := make([]string, 0, m.FrameCount)
+	for i := 0; i < m.FrameCount; i++ {
+		f := filepath.Join(d, strconv.Itoa(i)+".jpg")
+		if st, err := os.Stat(f); err == nil && !st.IsDir() && st.Size() > 0 {
+			paths = append(paths, f)
+		}
+	}
+	if len(paths) == 0 {
+		return nil, os.ErrNotExist
+	}
+	touch(d)
+	return paths, nil
+}
+
 func (p *Previewer) ReadFrames(k string) ([]string, error) {
 	d := filepath.Join(p.Dir, k)
 	b, e := os.ReadFile(filepath.Join(d, "meta.json"))

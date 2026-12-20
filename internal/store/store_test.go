@@ -236,17 +236,17 @@ func TestSettingsDefaultsAndPreserveSavedValues(t *testing.T) {
 	ctx := context.Background()
 
 	def := DefaultSettings()
-	if def.Concurrency != 2 || def.FrameCount != 2 || def.MaxWidth != 256 {
-		t.Fatalf("DefaultSettings concurrency=%d frames=%d max_width=%d want 2/2/256",
-			def.Concurrency, def.FrameCount, def.MaxWidth)
+	if def.Concurrency != 2 || def.FrameCount != 2 || def.MaxWidth != 256 || !def.BurstSkipEnabled {
+		t.Fatalf("DefaultSettings concurrency=%d frames=%d max_width=%d burst_skip=%v want 2/2/256/true",
+			def.Concurrency, def.FrameCount, def.MaxWidth, def.BurstSkipEnabled)
 	}
 	got, e := s.GetSettings(ctx)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if got.Concurrency != 2 || got.FrameCount != 2 || got.MaxWidth != 256 {
-		t.Fatalf("fresh GetSettings concurrency=%d frames=%d max_width=%d want 2/2/256",
-			got.Concurrency, got.FrameCount, got.MaxWidth)
+	if got.Concurrency != 2 || got.FrameCount != 2 || got.MaxWidth != 256 || !got.BurstSkipEnabled {
+		t.Fatalf("fresh GetSettings concurrency=%d frames=%d max_width=%d burst_skip=%v want 2/2/256/true",
+			got.Concurrency, got.FrameCount, got.MaxWidth, got.BurstSkipEnabled)
 	}
 
 	// Existing user-saved DB values must be loaded as-is, not overwritten by defaults.
@@ -283,12 +283,19 @@ func TestSettingsDefaultsAndPreserveSavedValues(t *testing.T) {
 			t.Fatalf("raw max_width=%s -> %d err=%v want %d", tc.raw, got.MaxWidth, e, tc.want)
 		}
 	}
-	if e := s.SaveSettings(ctx, protocol.Settings{Concurrency: 5, FrameCount: 4, MaxWidth: 0}); e != nil {
+	if e := s.SaveSettings(ctx, protocol.Settings{Concurrency: 5, FrameCount: 4, MaxWidth: 0, BurstSkipEnabled: false}); e != nil {
 		t.Fatal(e)
 	}
 	got, e = s.GetSettings(ctx)
-	if e != nil || got.MaxWidth != 256 {
-		t.Fatalf("SaveSettings zero max_width -> %d err=%v want 256", got.MaxWidth, e)
+	if e != nil || got.MaxWidth != 256 || got.BurstSkipEnabled {
+		t.Fatalf("SaveSettings zero max_width/burst_skip -> %d/%v err=%v want 256/false", got.MaxWidth, got.BurstSkipEnabled, e)
+	}
+	if e := s.SetSetting(ctx, "burst_skip_enabled", "true"); e != nil {
+		t.Fatal(e)
+	}
+	got, e = s.GetSettings(ctx)
+	if e != nil || !got.BurstSkipEnabled {
+		t.Fatalf("GetSettings burst_skip_enabled=true -> %v err=%v", got.BurstSkipEnabled, e)
 	}
 }
 
@@ -445,8 +452,8 @@ func TestMigrationV1ToV2PreservesRulesAndDecisions(t *testing.T) {
 	if err := migrated.ReadDB().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version=%d want 2", version)
+	if version != schemaVersion {
+		t.Fatalf("user_version=%d want %d", version, schemaVersion)
 	}
 	rows, err := migrated.ReadDB().QueryContext(ctx, `PRAGMA table_info(rule_sets)`)
 	if err != nil {

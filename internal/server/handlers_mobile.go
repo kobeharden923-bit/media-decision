@@ -315,6 +315,7 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		resp.TargetMaxWidth = targetWidth
 	}
 	writeJSON(w, http.StatusOK, resp)
+	s.enqueueVisionSource(sourceID)
 	s.recordMobileSyncActivity(sourceID, resp.Upserted, 0, resp.MissingMarked, len(resp.MissingPreviewAssetIDs) > 0)
 }
 
@@ -417,6 +418,7 @@ func (s *Server) finishMobileSync(sourceID string, mySeq uint64) {
 		"total":           total,
 	})
 	s.publish(protocol.SSEEvent{Type: "mobile.synced", SourceID: sourceID, Data: data})
+	s.enqueueVisionSource(sourceID)
 }
 
 func (s *Server) cancelMobileSync(sourceID string) {
@@ -551,6 +553,7 @@ func (s *Server) handleMobileFrames(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "asset_id": asset.ID, "preview_key": key,
 		"preview_frame_count": len(frames), "duration": asset.Duration,
 	})
+	s.enqueueVisionSource(sourceID)
 	s.recordMobileSyncActivity(sourceID, 0, 1, 0, true)
 }
 

@@ -124,6 +124,7 @@ func (s *Server) handleScanSource(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := json.Marshal(map[string]any{"scanned": n, "generation": gen})
 	s.publish(protocol.SSEEvent{Type: "source.scanned", SourceID: id, Data: data})
+	s.enqueueVisionSource(id)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "source_id": id, "scanned": n, "total": n, "generation": gen,
 	})

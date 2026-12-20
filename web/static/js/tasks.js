@@ -101,7 +101,7 @@ function hasActiveTask() {
   return (state.taskList || []).some((t) => t && t.source_id === state.currentSourceId && active(t));
 }
 
-async function runTaskStart({ assetIDs = null } = {}) {
+async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
   if (startingTask) return false;
   const src = currentSource();
   if (!src) {
@@ -147,11 +147,17 @@ async function runTaskStart({ assetIDs = null } = {}) {
         since_days: scopeDays() || undefined,
         folder: state.scope.folder || undefined,
         media_type: state.scope.mediaType || undefined,
+        vision_filter: state.scope.visionFilter || undefined,
         force: !state.scope.unprocessedOnly,
         concurrency: cfg.concurrency || undefined,
         frame_count: cfg.frame_count || undefined,
         max_width: cfg.max_width || undefined,
       };
+    if (overrides && typeof overrides === 'object') {
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value !== undefined && value !== null && value !== '') scope[key] = value;
+      }
+    }
     const task = await api('/api/v1/tasks', {
       method: 'POST',
       body: {
@@ -181,8 +187,8 @@ async function startTask() {
   return runTaskStart({});
 }
 
-export async function startTaskForAssets(ids) {
-  return runTaskStart({ assetIDs: Array.isArray(ids) ? ids : [] });
+export async function startTaskForAssets(ids, overrides = null) {
+  return runTaskStart({ assetIDs: Array.isArray(ids) ? ids : [], overrides });
 }
 
 async function taskAction(action) {
@@ -336,6 +342,11 @@ export function connectSSE() {
   });
   sse.addEventListener('delete_intents.changed', () => {
     emit('cleanup-refresh');
+  });
+  sse.addEventListener('vision.indexing', (e) => {
+    try {
+      emit('vision-status', ssePayload(JSON.parse(e.data)));
+    } catch { /* ignore malformed event */ }
   });
   sse.addEventListener('mobile.presence', (e) => {
     try {

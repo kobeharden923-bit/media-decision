@@ -90,9 +90,19 @@ func (s *Store) ListAssets(ctx context.Context, q protocol.AssetQuery) (protocol
 		baseArgs = append(baseArgs, time.Now().Add(-time.Duration(q.SinceDays)*24*time.Hour).Unix())
 	}
 	if q.Query != "" {
-		where = append(where, "(a.filename LIKE ? OR a.rel_path LIKE ? OR COALESCE(d.reason_tag,'') LIKE ?)")
+		where = append(where, "(a.filename LIKE ? OR a.rel_path LIKE ? OR COALESCE(d.reason_tag,'') LIKE ? OR COALESCE(vf.ocr_text,'') LIKE ?)")
 		x := "%" + q.Query + "%"
-		baseArgs = append(baseArgs, x, x, x)
+		baseArgs = append(baseArgs, x, x, x, x)
+	}
+	switch strings.ToLower(strings.TrimSpace(q.VisionFilter)) {
+	case "has_people":
+		where = append(where, "(COALESCE(vf.person_count,0)>=1 OR COALESCE(vf.face_count,0)>=1)")
+	case "multi_people":
+		where = append(where, "(COALESCE(vf.person_count,0)>=2 OR COALESCE(vf.face_count,0)>=2)")
+	case "no_people":
+		where = append(where, "(vf.asset_id IS NOT NULL AND COALESCE(vf.person_count,0)=0 AND COALESCE(vf.face_count,0)=0)")
+	case "has_text":
+		where = append(where, "LENGTH(TRIM(COALESCE(vf.ocr_text,'')))>0")
 	}
 	if q.CheckName != "" && !validCheckName.MatchString(q.CheckName) {
 		return protocol.AssetPage{}, ErrInvalidCheckName
@@ -106,6 +116,7 @@ func (s *Store) ListAssets(ctx context.Context, q protocol.AssetQuery) (protocol
 		baseArgs = append(baseArgs, "$."+q.CheckName, *q.CheckMax)
 	}
 	join := " LEFT JOIN decisions d ON d.asset_id=a.id AND d.rule_signature=?"
+	visionJoin := " LEFT JOIN asset_vision_features vf ON vf.asset_id=a.id AND vf.asset_fingerprint=a.fingerprint"
 	args := append([]any{q.RuleSignature}, baseArgs...)
 	if q.RuleSignature == "" {
 		join = ""
@@ -116,7 +127,7 @@ func (s *Store) ListAssets(ctx context.Context, q protocol.AssetQuery) (protocol
 		statusWhere = append(statusWhere, "COALESCE(d.status,'pending')=?")
 		args = append(args, q.Status)
 	}
-	from := " FROM assets a" + join + " WHERE " + strings.Join(statusWhere, " AND ")
+	from := " FROM assets a" + join + visionJoin + " WHERE " + strings.Join(statusWhere, " AND ")
 	var total int
 	if e := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*)"+from, args...).Scan(&total); e != nil {
 		return protocol.AssetPage{}, e
@@ -273,7 +284,8 @@ func (s *Store) UpdateAssetDuration(ctx context.Context, id int64, d float64) er
 	return e
 }
 func pendingAssetsFrom(source, sig string, scope protocol.TaskScope) (string, string, []any) {
-	from := ` FROM assets a LEFT JOIN decisions d ON d.asset_id=a.id AND d.rule_signature=?`
+	from := ` FROM assets a LEFT JOIN decisions d ON d.asset_id=a.id AND d.rule_signature=?
+		LEFT JOIN asset_vision_features vf ON vf.asset_id=a.id AND vf.asset_fingerprint=a.fingerprint`
 	args := []any{sig}
 	where := []string{`a.source_id=?`, `a.state='active'`}
 	args = append(args, source)
@@ -298,9 +310,19 @@ func pendingAssetsFrom(source, sig string, scope protocol.TaskScope) (string, st
 		args = append(args, time.Now().Add(-time.Duration(scope.SinceDays)*24*time.Hour).Unix())
 	}
 	if scope.Query != "" {
-		where = append(where, `(a.filename LIKE ? OR a.rel_path LIKE ?)`)
+		where = append(where, `(a.filename LIKE ? OR a.rel_path LIKE ? OR COALESCE(vf.ocr_text,'') LIKE ?)`)
 		x := "%" + scope.Query + "%"
-		args = append(args, x, x)
+		args = append(args, x, x, x)
+	}
+	switch strings.ToLower(strings.TrimSpace(scope.VisionFilter)) {
+	case "has_people":
+		where = append(where, `(COALESCE(vf.person_count,0)>=1 OR COALESCE(vf.face_count,0)>=1)`)
+	case "multi_people":
+		where = append(where, `(COALESCE(vf.person_count,0)>=2 OR COALESCE(vf.face_count,0)>=2)`)
+	case "no_people":
+		where = append(where, `(vf.asset_id IS NOT NULL AND COALESCE(vf.person_count,0)=0 AND COALESCE(vf.face_count,0)=0)`)
+	case "has_text":
+		where = append(where, `LENGTH(TRIM(COALESCE(vf.ocr_text,'')))>0`)
 	}
 	if len(scope.AssetIDs) > 0 {
 		ph := make([]string, len(scope.AssetIDs))

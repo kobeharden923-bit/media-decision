@@ -19,6 +19,7 @@ export const state = {
     customDays: '',
     folder: '',
     mediaType: '',
+    visionFilter: '',
     unprocessedOnly: true,
   },
   task: null,

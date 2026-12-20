@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strconv"
+	"strings"
 
 	"crypto/rand"
 
@@ -32,6 +33,7 @@ func DefaultSettings() protocol.Settings {
 		RejectThreshold:   35,
 		ExcludeThreshold:  65,
 		PreviewCacheMaxMB: 2048,
+		BurstSkipEnabled:  true,
 	}
 }
 
@@ -124,6 +126,14 @@ func (s *Store) GetSettings(ctx context.Context) (protocol.Settings, error) {
 	cfg.RejectThreshold = atoiSetting(raw, "reject_threshold", cfg.RejectThreshold)
 	cfg.ExcludeThreshold = atoiSetting(raw, "exclude_threshold", cfg.ExcludeThreshold)
 	cfg.PreviewCacheMaxMB = atoiSetting(raw, "preview_cache_max_mb", cfg.PreviewCacheMaxMB)
+	if v, ok := raw["burst_skip_enabled"]; ok && strings.TrimSpace(v) != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "false", "off", "no":
+			cfg.BurstSkipEnabled = false
+		default:
+			cfg.BurstSkipEnabled = true
+		}
+	}
 	if v, ok := raw[SettingAuthToken]; ok {
 		cfg.AuthToken = v
 	}
@@ -163,6 +173,7 @@ func (s *Store) SaveSettings(ctx context.Context, cfg protocol.Settings) error {
 		{"reject_threshold", strconv.Itoa(cfg.RejectThreshold)},
 		{"exclude_threshold", strconv.Itoa(cfg.ExcludeThreshold)},
 		{"preview_cache_max_mb", strconv.Itoa(cfg.PreviewCacheMaxMB)},
+		{"burst_skip_enabled", strconv.FormatBool(cfg.BurstSkipEnabled)},
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {

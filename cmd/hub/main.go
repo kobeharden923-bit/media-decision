@@ -12,6 +12,7 @@ import (
 	"media-decision/internal/quarantine"
 	"media-decision/internal/server"
 	"media-decision/internal/store"
+	"media-decision/internal/vision"
 	"media-decision/web"
 	"net/http"
 	"os"
@@ -35,6 +36,7 @@ func main() {
 	authToken := flag.String("auth-token", "", "LAN auth token (optional)")
 	requireAuthLocalhost := flag.Bool("require-auth-localhost", false, "require auth token from localhost too")
 	noNotify := flag.Bool("no-notify", false, "disable desktop notifications on task completion")
+	noVision := flag.Bool("no-vision", false, "disable local Apple Vision helper/indexing")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
@@ -63,16 +65,33 @@ func main() {
 	if err := runner.Recover(ctx); err != nil {
 		log.Fatalf("recover tasks: %v", err)
 	}
+	var visionAnalyzer vision.Analyzer
+	if *noVision {
+		visionAnalyzer = vision.NewDisabledAnalyzer()
+	} else {
+		visionAnalyzer = vision.NewSubprocessAnalyzer(vision.ResolveHelperBinary())
+	}
+	visionIndexer := vision.NewIndexer(st, previewer, visionAnalyzer, broker)
+	defer visionIndexer.Close()
+	runner.OnTaskFinished = visionIndexer.EnqueueSource
 	srv := &server.Server{
 		Store:                  st,
 		Previewer:              previewer,
 		Quarantine:             quarantine.New(),
 		Broker:                 broker,
 		Runner:                 runner,
+		VisionIndexer:          visionIndexer,
 		MagpieBase:             *magpie,
 		MagpieToken:            *token,
 		StaticFS:               web.StaticFS(),
 		RequireAuthOnLocalhost: *requireAuthLocalhost,
+	}
+	if visionAnalyzer.Available() {
+		if sources, err := st.ListSources(ctx); err == nil {
+			for _, src := range sources {
+				visionIndexer.EnqueueSource(src.ID)
+			}
+		}
 	}
 	httpSrv := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", *host, *port),

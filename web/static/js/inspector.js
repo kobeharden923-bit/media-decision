@@ -1,6 +1,6 @@
 import { api, withToken, escapeHtml, formatBytes, formatDuration, formatTime } from './api.js';
 import { state, emit, on, currentRuleSet, toast } from './state.js';
-import { loadMoreAssets, refreshInPlace, scheduleCalibrationPreview } from './gallery.js';
+import { loadMoreAssets, refreshInPlace, scheduleCalibrationPreview, openSimilarRescue } from './gallery.js';
 
 let detailSeq = 0;
 let slideshowTimer = null;
@@ -206,6 +206,32 @@ function scoresRowsHTML(scores, rs) {
   return rows;
 }
 
+function visionSectionHTML(asset) {
+  const v = asset?.vision;
+  if (!v) {
+    return `<div class="preview-vision-section"><div class="preview-vision-title">Apple Vision 本机分析</div>
+      <div class="preview-vision-empty">本机 Apple Vision 尚未索引此素材</div></div>`;
+  }
+  const chips = [];
+  const people = Number(v.person_count || 0);
+  const faces = Number(v.face_count || 0);
+  if (people > 0) chips.push(`<span class="vision-chip people">人物 ${people}</span>`);
+  else chips.push('<span class="vision-chip">未检测到人物</span>');
+  if (faces > 0) chips.push(`<span class="vision-chip people">人脸 ${faces}</span>`);
+  if (Number(v.max_face_area || 0) > 0) chips.push(`<span class="vision-chip">最大人脸占比 ${(Number(v.max_face_area) * 100).toFixed(1)}%</span>`);
+  if (Number(v.sharpness || 0) > 0) chips.push(`<span class="vision-chip">清晰度 ${Number(v.sharpness).toFixed(2)}</span>`);
+  if (Number(v.brightness || 0) > 0) chips.push(`<span class="vision-chip">亮度 ${Number(v.brightness).toFixed(2)}</span>`);
+  if (v.has_embedding || Number(v.feature_dim || 0) > 0) {
+    chips.push(`<span class="vision-chip">特征向量 ${Number(v.feature_dim || 0)} 维</span>`);
+  }
+  const ocr = String(v.ocr_text || '').trim();
+  return `<div class="preview-vision-section">
+    <div class="preview-vision-title">Apple Vision 本机分析</div>
+    <div class="vision-chips">${chips.join('')}</div>
+    ${ocr ? `<div class="vision-ocr-box"><span>OCR 文字</span><p>${escapeHtml(ocr)}</p></div>` : ''}
+  </div>`;
+}
+
 function updatePreviewSidebar(asset) {
   const body = $id('previewSidebarBody');
   if (!body) return;
@@ -243,6 +269,7 @@ function updatePreviewSidebar(asset) {
       ${asset.error_msg || decision?.error_msg ? `<span>错误: ${escapeHtml(asset.error_msg || decision.error_msg)}</span>` : ''}
     </div>
     <div class="scores-list">${scoreRows.length ? scoreRows.join('') : '<div class="empty-state">暂无检测项评分</div>'}</div>
+    ${visionSectionHTML(asset)}
     <details class="raw-details">
       <summary>Raw Decision JSON</summary>
       <pre>${escapeHtml(rawPretty || '暂无决策原始响应')}</pre>
@@ -650,6 +677,11 @@ export function initInspector() {
   });
   $id('previewTrashBtn')?.addEventListener('click', trashCurrentPreview);
   $id('previewIntentBtn')?.addEventListener('click', intentCurrentPreview);
+  $id('previewFindSimilarBtn')?.addEventListener('click', () => {
+    const asset = state.currentAsset;
+    if (!asset) return toast('请先打开一个素材', 'warn');
+    openSimilarRescue([asset.id], asset.filename || '');
+  });
 
   $id('previewModal')?.addEventListener('click', (e) => {
     const overrideBtn = e.target.closest('[data-override]');
