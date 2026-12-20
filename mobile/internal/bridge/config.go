@@ -15,7 +15,7 @@ import (
 const (
 	defaultSinceDays = 7
 	defaultMaxWidth  = 512
-	defaultFrames    = 4
+	defaultFrames    = 2
 	defaultDevice    = "我的手机"
 )
 

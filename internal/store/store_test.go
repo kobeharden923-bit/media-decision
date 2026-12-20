@@ -222,3 +222,68 @@ func TestBatchOverrideDecisions(t *testing.T) {
 		t.Fatalf("invalid ids should be no-op: ids=%v source=%q err=%v", updated, sourceID, err)
 	}
 }
+
+func TestSettingsDefaultsAndPreserveSavedValues(t *testing.T) {
+	s, e := Open(":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	def := DefaultSettings()
+	if def.Concurrency != 2 || def.FrameCount != 2 || def.MaxWidth != 256 {
+		t.Fatalf("DefaultSettings concurrency=%d frames=%d max_width=%d want 2/2/256",
+			def.Concurrency, def.FrameCount, def.MaxWidth)
+	}
+	got, e := s.GetSettings(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.Concurrency != 2 || got.FrameCount != 2 || got.MaxWidth != 256 {
+		t.Fatalf("fresh GetSettings concurrency=%d frames=%d max_width=%d want 2/2/256",
+			got.Concurrency, got.FrameCount, got.MaxWidth)
+	}
+
+	// Existing user-saved DB values must be loaded as-is, not overwritten by defaults.
+	if e := s.SaveSettings(ctx, protocol.Settings{
+		Protocol: protocol.ProtocolNativeDecision, Endpoint: "http://d1.test", Model: "m",
+		Concurrency: 5, FrameCount: 4, MaxWidth: 768, PreviewCacheMaxMB: 32,
+	}); e != nil {
+		t.Fatal(e)
+	}
+	got, e = s.GetSettings(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got.Concurrency != 5 || got.FrameCount != 4 || got.MaxWidth != 768 {
+		t.Fatalf("saved user values changed: concurrency=%d frames=%d max_width=%d want 5/4/768",
+			got.Concurrency, got.FrameCount, got.MaxWidth)
+	}
+
+	// Zero/invalid max_width falls back to 256; out-of-range values clamp to [128, 1280].
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{raw: "0", want: 256},
+		{raw: "64", want: 128},
+		{raw: "4096", want: 1280},
+		{raw: "512", want: 512},
+	} {
+		if e := s.SetSetting(ctx, "max_width", tc.raw); e != nil {
+			t.Fatal(e)
+		}
+		got, e = s.GetSettings(ctx)
+		if e != nil || got.MaxWidth != tc.want {
+			t.Fatalf("raw max_width=%s -> %d err=%v want %d", tc.raw, got.MaxWidth, e, tc.want)
+		}
+	}
+	if e := s.SaveSettings(ctx, protocol.Settings{Concurrency: 5, FrameCount: 4, MaxWidth: 0}); e != nil {
+		t.Fatal(e)
+	}
+	got, e = s.GetSettings(ctx)
+	if e != nil || got.MaxWidth != 256 {
+		t.Fatalf("SaveSettings zero max_width -> %d err=%v want 256", got.MaxWidth, e)
+	}
+}

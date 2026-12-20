@@ -61,12 +61,18 @@ type Runner struct {
 	Previewer     Previewer
 	EngineFactory EngineFactory
 
-	mu   sync.Mutex
-	runs map[string]*runHandle
+	mu               sync.Mutex
+	runs             map[string]*runHandle
+	scaledFrameCache *scaledFrameCache
 }
 
 func NewRunner(s *store.Store, b *Broker, previewers ...Previewer) *Runner {
-	r := &Runner{Store: s, Broker: b, runs: map[string]*runHandle{}}
+	r := &Runner{
+		Store:            s,
+		Broker:           b,
+		runs:             map[string]*runHandle{},
+		scaledFrameCache: newScaledFrameCache(),
+	}
 	if len(previewers) > 0 {
 		r.Previewer = previewers[0]
 	}
@@ -266,7 +272,7 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 		concurrency = cfg.Concurrency
 	}
 	if concurrency <= 0 {
-		concurrency = 3
+		concurrency = 2
 	}
 	if concurrency > 16 {
 		concurrency = 16
@@ -276,14 +282,20 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 		width = cfg.MaxWidth
 	}
 	if width <= 0 {
-		width = 512
+		width = 256
+	}
+	if width < 128 {
+		width = 128
+	}
+	if width > 1280 {
+		width = 1280
 	}
 	frameCount := scope.FrameCount
 	if frameCount <= 0 {
 		frameCount = cfg.FrameCount
 	}
 	if frameCount <= 0 {
-		frameCount = 4
+		frameCount = 2
 	}
 	if frameCount < 1 {
 		frameCount = 1
@@ -443,13 +455,17 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 		if r.Previewer == nil {
 			frameErr = errors.New("previewer unavailable")
 		} else {
-			key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, width, frameCount)
+			diskWidth := width
+			if diskWidth < 512 {
+				diskWidth = 512
+			}
+			key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, diskWidth, frameCount)
 			if err != nil {
 				frameErr = err
 			} else if len(fs) == 0 {
 				frameErr = errors.New("no preview frames")
 			} else {
-				frames = fs
+				frames = r.downscaleFramesForModel(fs, width)
 				_ = r.Store.UpdatePreview(dbCtx, asset.ID, key, len(fs))
 				if dur > 0 {
 					_ = r.Store.UpdateAssetDuration(dbCtx, asset.ID, dur)
@@ -468,10 +484,10 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 			} else if len(fs) == 0 {
 				frameErr = errors.New("no preview frames")
 			} else {
-				frames = fs
-				if len(frames) > frameCount {
-					frames = downsampleFrames(frames, frameCount)
+				if len(fs) > frameCount {
+					fs = downsampleFrames(fs, frameCount)
 				}
+				frames = r.downscaleFramesForModel(fs, width)
 			}
 		}
 	}

@@ -27,6 +27,11 @@ func (s *Server) handleAssetThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	width := cfg.MaxWidth
+	if width <= 0 {
+		width = 512
+	} else if width < 512 {
+		width = 512
+	}
 	if v := r.URL.Query().Get("max_width"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n > 0 {
 			width = n
@@ -113,9 +118,11 @@ func (s *Server) handleAssetFrames(w http.ResponseWriter, r *http.Request) {
 	width, count := cfg.MaxWidth, cfg.FrameCount
 	if width <= 0 {
 		width = 512
+	} else if width < 512 {
+		width = 512
 	}
 	if count <= 0 {
-		count = 4
+		count = 2
 	}
 	if v := r.URL.Query().Get("max_width"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n > 0 {

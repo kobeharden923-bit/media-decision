@@ -629,7 +629,7 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	if syncRes.Upserted != 2 || len(syncRes.MissingPreviewAssetIDs) != 2 || len(syncRes.AssetMap) != 2 {
 		t.Fatalf("sync response: %+v", syncRes)
 	}
-	if syncRes.TargetFrameCount != 4 || syncRes.TargetMaxWidth != 512 {
+	if syncRes.TargetFrameCount != 2 || syncRes.TargetMaxWidth != 512 {
 		t.Fatalf("sync response target fields: frames=%d width=%d", syncRes.TargetFrameCount, syncRes.TargetMaxWidth)
 	}
 	id1 := syncRes.AssetMap["IMG_0001.JPG"].ID
@@ -637,6 +637,9 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	if id1 == 0 || id2 == 0 || id1 == id2 {
 		t.Fatalf("bad asset ids: %d %d", id1, id2)
 	}
+	// Raising Hub max_width above 512px must flow to mobile sync targets.
+	rec = e.do("PUT", "/api/v1/settings", map[string]any{"max_width": 768}, nil)
+	mustStatus(t, rec, 200)
 	// Complete sync with same assets should mark zero missing.
 	syncReq.Complete = true
 	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", syncReq, nil)
@@ -644,6 +647,9 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	decodeJSONBody(t, rec, &syncRes)
 	if syncRes.MissingMarked != 0 || syncRes.Upserted != 2 {
 		t.Fatalf("complete sync: %+v", syncRes)
+	}
+	if syncRes.TargetFrameCount != 2 || syncRes.TargetMaxWidth != 768 {
+		t.Fatalf("sync response target fields after max_width=768: frames=%d width=%d", syncRes.TargetFrameCount, syncRes.TargetMaxWidth)
 	}
 
 	// JSON base64 frame upload for asset 1.

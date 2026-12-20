@@ -308,7 +308,11 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
 	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
 		resp.TargetFrameCount = cfg.FrameCount
-		resp.TargetMaxWidth = cfg.MaxWidth
+		targetWidth := cfg.MaxWidth
+		if targetWidth < 512 {
+			targetWidth = 512
+		}
+		resp.TargetMaxWidth = targetWidth
 	}
 	writeJSON(w, http.StatusOK, resp)
 	s.recordMobileSyncActivity(sourceID, resp.Upserted, 0, resp.MissingMarked, len(resp.MissingPreviewAssetIDs) > 0)

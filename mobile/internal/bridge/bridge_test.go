@@ -413,7 +413,7 @@ func TestConfigPersistenceAndAtomicUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	def := st.Get()
-	if def.DeviceName == "" || def.DefaultSinceDays != 7 || def.MaxWidth != 512 || def.FrameCount != 4 {
+	if def.DeviceName == "" || def.DefaultSinceDays != 7 || def.MaxWidth != 512 || def.FrameCount != 2 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 	err = st.Update(func(c *Config) error {
@@ -651,6 +651,10 @@ func TestSecondSyncSkipsAlreadyUploadedFrames(t *testing.T) {
 	cfg.MaxWidth = 512
 	cfg.FrameCount = 4
 	h := newHarness(t, cfg, []NativeAsset{img, vid}, nil)
+	putRec := callHub(t, h.env.Handler, http.MethodPut, "/api/v1/settings", map[string]any{"frame_count": 4, "max_width": 512}, "secret-token")
+	if putRec.Code != 200 {
+		t.Fatalf("put hub settings: code=%d body=%s", putRec.Code, putRec.Body.String())
+	}
 	ctx := context.Background()
 
 	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
@@ -962,7 +966,7 @@ func TestHubProxyRoutesAuthSSEAndStatic(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !status.Configured || status.HubURL != "http://hub.test" || !status.AuthTokenSet || status.AuthTokenMasked == "" ||
-		status.DeviceName != "测试手机" || status.MaxWidth != 512 || status.FrameCount != 4 ||
+		status.DeviceName != "测试手机" || status.MaxWidth != 512 || status.FrameCount != 2 ||
 		status.Sync.Phase != "idle" || status.PendingDeletesCount != 0 {
 		t.Fatalf("unexpected status payload: %+v", status)
 	}
@@ -1974,8 +1978,8 @@ func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
 			videoReq = &reqs[i]
 		}
 	}
-	if videoReq == nil || videoReq.Count != 4 || videoReq.MaxWidth != 320 {
-		t.Fatalf("hub target not adopted: %+v", videoReq)
+	if videoReq == nil || videoReq.Count != 4 || videoReq.MaxWidth != 512 {
+		t.Fatalf("hub target not adopted (count=4, width floored to >=512px base): %+v", videoReq)
 	}
 	srcID := h.b.Config().SourceID
 	getAsset := func() mp.Asset {

@@ -87,6 +87,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	if req.Scope.FrameCount > 6 {
 		req.Scope.FrameCount = 6
 	}
+	if req.Scope.MaxWidth <= 0 {
+		req.Scope.MaxWidth = 256
+	}
+	if req.Scope.MaxWidth < 128 {
+		req.Scope.MaxWidth = 128
+	}
+	if req.Scope.MaxWidth > 1280 {
+		req.Scope.MaxWidth = 1280
+	}
 	snap := *rs
 	snap.Checks = append([]protocol.Check(nil), rs.Checks...)
 	req.Scope.RuleSnapshot = &snap

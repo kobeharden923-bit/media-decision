@@ -25,9 +25,9 @@ func DefaultSettings() protocol.Settings {
 		GeneratorEndpoint: "http://127.0.0.1:8787/proxy/v1/chat/completions",
 		GeneratorModel:    "opencode-go/deepseek-v4.1-flash",
 		GeneratorAPIKey:   "",
-		Concurrency:       3,
-		FrameCount:        4,
-		MaxWidth:          512,
+		Concurrency:       2,
+		FrameCount:        2,
+		MaxWidth:          256,
 		KeepThreshold:     75,
 		RejectThreshold:   35,
 		ExcludeThreshold:  65,
@@ -116,6 +116,10 @@ func (s *Store) GetSettings(ctx context.Context) (protocol.Settings, error) {
 	cfg.Concurrency = clampInt(cfg.Concurrency, 1, 16)
 	cfg.FrameCount = clampInt(cfg.FrameCount, 1, 6)
 	cfg.MaxWidth = atoiSetting(raw, "max_width", cfg.MaxWidth)
+	if cfg.MaxWidth <= 0 {
+		cfg.MaxWidth = 256
+	}
+	cfg.MaxWidth = clampInt(cfg.MaxWidth, 128, 1280)
 	cfg.KeepThreshold = atoiSetting(raw, "keep_threshold", cfg.KeepThreshold)
 	cfg.RejectThreshold = atoiSetting(raw, "reject_threshold", cfg.RejectThreshold)
 	cfg.ExcludeThreshold = atoiSetting(raw, "exclude_threshold", cfg.ExcludeThreshold)
@@ -140,6 +144,10 @@ func clampInt(v, lo, hi int) int {
 func (s *Store) SaveSettings(ctx context.Context, cfg protocol.Settings) error {
 	cfg.Concurrency = clampInt(cfg.Concurrency, 1, 16)
 	cfg.FrameCount = clampInt(cfg.FrameCount, 1, 6)
+	if cfg.MaxWidth <= 0 {
+		cfg.MaxWidth = 256
+	}
+	cfg.MaxWidth = clampInt(cfg.MaxWidth, 128, 1280)
 	pairs := []struct{ k, v string }{
 		{"protocol", cfg.Protocol},
 		{"endpoint", cfg.Endpoint},

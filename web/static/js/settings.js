@@ -51,19 +51,19 @@ function renderSettingsBody() {
 
       <div class="settings-section-title span-2">并行与预览</div>
       <label>并发数
-        <input id="cfgConcurrency" type="number" min="1" max="16" value="${escapeHtml(s.concurrency ?? 3)}">
+        <input id="cfgConcurrency" type="number" min="1" max="16" value="${escapeHtml(s.concurrency ?? 2)}">
       </label>
       <label>抽帧数
-        <input id="cfgFrameCount" type="number" min="1" max="6" value="${escapeHtml(s.frame_count ?? 4)}">
+        <input id="cfgFrameCount" type="number" min="1" max="6" value="${escapeHtml(s.frame_count ?? 2)}">
       </label>
-      <label>最大分辨率 (px)
-        <input id="cfgMaxWidth" type="number" min="128" max="1280" value="${escapeHtml(s.max_width ?? 512)}">
+      <label>推理最大边长 (px)
+        <input id="cfgMaxWidth" type="number" min="128" max="1280" value="${escapeHtml(s.max_width ?? 256)}">
       </label>
       <label>预览缓存上限 (MB)
         <input id="cfgCacheMB" type="number" min="64" value="${escapeHtml(s.preview_cache_max_mb ?? 2048)}">
       </label>
     </div>
-    <div class="muted" style="font-size:11px;line-height:1.5;margin-top:2px">提示：单卡本地 mlx-serve 在低并发下即可能打满算力；修改抽帧数后，手机视频将在下次同步时补传对应帧数（调低抽帧数立即对本地/已缓存帧生效）。</div>
+    <div class="muted" style="font-size:11px;line-height:1.5;margin-top:2px">提示：单卡本地 mlx-serve（d1-decisions）串行推理，推荐默认并发 2、抽帧 2、最大边长 256px（高并发只会拉高排队等待耗时，不会提速）。磁盘预览与手机上传底图至少保留 512px 以保障画廊清晰度，筛选推理时会在内存中按最长边自动降采样到设定值（不覆盖原缓存，可随时调高重筛）。调低抽帧数立即对本地/已缓存帧生效，调高会在手机下次同步时补传；分辨率调高超过 512px 时，手机端仅对新上传素材生效，不会自动重传旧缓存。</div>
     <div class="modal-actions" style="justify-content:flex-start">
       <button id="testDecisionBtn" class="btn btn-soft" type="button">测试连接</button>
       <button id="saveSettingsBtn" class="btn btn-primary" type="button">保存配置</button>
@@ -135,9 +135,9 @@ function collectForm() {
     generator_endpoint: val('cfgGenEndpoint').trim(),
     generator_model: val('cfgGenModel').trim(),
     generator_api_key: val('cfgGenApiKey').trim(),
-    concurrency: Math.min(16, Math.max(1, num('cfgConcurrency', 3))),
-    frame_count: Math.min(6, Math.max(1, num('cfgFrameCount', 4))),
-    max_width: num('cfgMaxWidth', 512),
+    concurrency: Math.min(16, Math.max(1, num('cfgConcurrency', 2))),
+    frame_count: Math.min(6, Math.max(1, num('cfgFrameCount', 2))),
+    max_width: Math.min(1280, Math.max(128, num('cfgMaxWidth', 256))),
     preview_cache_max_mb: num('cfgCacheMB', 2048),
   };
 }
