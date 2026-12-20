@@ -2,8 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -123,10 +127,10 @@ func TestRerouteByRuleSetOnlyMigratesOldSignatureAndHandlesUniqueConflict(t *tes
 
 	// Rounding alignment with decision.ApplyRoutingRule.
 	scoreTypeRS := protocol.RuleSet{Checks: []protocol.Check{{Name: "quality", Type: protocol.CheckTypeScore, Enabled: true}}}
-	if _, sc, _ := route(newRS, map[string]float64{"matches_brief": 80.6}); sc != 81 {
+	if _, sc, _ := decision.ApplyRoutingRule(newRS, map[string]float64{"matches_brief": 80.6}); sc != 81 {
 		t.Fatalf("yesno rounding score=%d want 81", sc)
 	}
-	if _, sc, _ := route(scoreTypeRS, map[string]float64{"quality": 3.22}); sc != 81 {
+	if _, sc, _ := decision.ApplyRoutingRule(scoreTypeRS, map[string]float64{"quality": 3.22}); sc != 81 {
 		t.Fatalf("score rounding score=%d want 81", sc)
 	}
 }
@@ -377,5 +381,346 @@ func TestCancelDeleteIntentAndResetDecision(t *testing.T) {
 	}
 	if _, _, err := s.CancelDeleteIntentAndResetDecision(ctx, "mob-reset", intent2, activeSig); err != ErrConflict {
 		t.Fatalf("non-pending intent err=%v want ErrConflict", err)
+	}
+}
+
+func TestMigrationV1ToV2PreservesRulesAndDecisions(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "hub.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSource(ctx, &protocol.Source{ID: "legacy-src", Name: "旧源", Kind: protocol.SourceKindLocal}); err != nil {
+		t.Fatal(err)
+	}
+	legacyRule := &protocol.RuleSet{
+		ID: "legacy-rule", Name: "旧规则", Brief: "旧版规则",
+		Checks:        []protocol.Check{{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true}},
+		KeepThreshold: 80, RejectThreshold: 30, ExcludeThreshold: 60,
+	}
+	if err := s.CreateRuleSet(ctx, legacyRule); err != nil {
+		t.Fatal(err)
+	}
+	assetID, err := s.UpsertAsset(ctx, "legacy-src", protocol.AssetInput{
+		AssetKey: "old.jpg", RelPath: "old.jpg", Filename: "old.jpg", MediaType: "image", Size: 12, Fingerprint: "fp-old",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldScore := 88
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: assetID, SourceID: "legacy-src", RuleSetID: legacyRule.ID, RuleSignature: legacyRule.Signature,
+		AssetFingerprint: "fp-old", Status: protocol.StatusKept, MatchScore: &oldScore,
+		Scores: map[string]float64{"matches_brief": 88}, ReasonTag: "HIGH MATCH",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `ALTER TABLE rule_sets DROP COLUMN routing_config_json`); err != nil {
+		raw.Close()
+		t.Fatalf("simulate v1 schema: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen v1 database: %v", err)
+	}
+	defer migrated.Close()
+	var version int
+	if err := migrated.ReadDB().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("user_version=%d want 2", version)
+	}
+	rows, err := migrated.ReadDB().QueryContext(ctx, `PRAGMA table_info(rule_sets)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasRoutingCol := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if name == "routing_config_json" {
+			hasRoutingCol = true
+		}
+	}
+	rows.Close()
+	if !hasRoutingCol {
+		t.Fatal("routing_config_json column missing after v1->v2 migration")
+	}
+
+	gotRule, err := migrated.GetRuleSet(ctx, legacyRule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotRule.Brief != legacyRule.Brief || gotRule.Signature != legacyRule.Signature ||
+		len(gotRule.Checks) != 1 || gotRule.Checks[0].Name != "matches_brief" || gotRule.Routing != nil {
+		t.Fatalf("legacy rule not preserved: %+v", gotRule)
+	}
+	gotDecision, err := migrated.GetDecision(ctx, assetID, legacyRule.Signature)
+	if err != nil {
+		t.Fatalf("legacy decision lost: %v", err)
+	}
+	if gotDecision.Status != protocol.StatusKept || gotDecision.MatchScore == nil || *gotDecision.MatchScore != 88 ||
+		gotDecision.Scores["matches_brief"] != 88 {
+		t.Fatalf("legacy decision not preserved: %+v", gotDecision)
+	}
+}
+
+func TestRoutingConfigPersistenceAndSignature(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mk := func(id, name string, routing *protocol.RoutingConfig) *protocol.RuleSet {
+		rs := &protocol.RuleSet{
+			ID: id, Name: name, Brief: "有猫", Checks: []protocol.Check{
+				{Name: "matches_brief", Label: "核心", Type: protocol.CheckTypeYesNo, Enabled: true},
+				{Name: "has_cat", Label: "有猫", Type: protocol.CheckTypeYesNo, Enabled: true},
+			},
+			KeepThreshold: 75, RejectThreshold: 35, ExcludeThreshold: 65, Routing: routing,
+		}
+		if err := s.CreateRuleSet(ctx, rs); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+		return rs
+	}
+	r1 := mk("r1", "规则一", &protocol.RoutingConfig{
+		Mode: protocol.RoutingModeAuto,
+		Calibration: &protocol.CalibrationModel{
+			Weights: map[string]float64{"has_cat": 1.4, "matches_brief": 0.2}, Bias: -0.1,
+			RelaxedExcludes: []string{" blur ", "dark", "blur", ""},
+		},
+	})
+	got, err := s.GetRuleSet(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Routing == nil || got.Routing.Mode != protocol.RoutingModeWeighted ||
+		got.Routing.Calibration == nil || got.Routing.Calibration.Bias != -0.1 ||
+		got.Routing.Calibration.Weights["has_cat"] != 1.4 ||
+		strings.Join(got.Routing.Calibration.RelaxedExcludes, ",") != "blur,dark" {
+		t.Fatalf("normalized routing not persisted: %+v", got.Routing)
+	}
+	if got.Signature != r1.Signature {
+		t.Fatalf("signature changed on round trip: got=%s want=%s", got.Signature, r1.Signature)
+	}
+	r2 := mk("r2", "规则二", &protocol.RoutingConfig{
+		Mode: protocol.RoutingModeWeighted,
+		Calibration: &protocol.CalibrationModel{
+			Weights: map[string]float64{"matches_brief": 0.2, "has_cat": 1.4}, Bias: -0.1,
+			RelaxedExcludes: []string{"dark", "blur"},
+		},
+	})
+	if r2.Signature != r1.Signature {
+		t.Fatalf("equivalent canonical routing should share signature: %s vs %s", r2.Signature, r1.Signature)
+	}
+	r3 := mk("r3", "规则三", &protocol.RoutingConfig{Mode: protocol.RoutingModeOr})
+	if r3.Signature == r1.Signature {
+		t.Fatal("different routing mode must change signature")
+	}
+	r3.Routing.Mode = protocol.RoutingModeAnd
+	if err := s.UpdateRuleSet(ctx, r3); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.GetRuleSet(ctx, "r3")
+	if err != nil || updated.Routing == nil || updated.Routing.Mode != protocol.RoutingModeAnd || updated.Signature != r3.Signature {
+		t.Fatalf("update routing persistence mismatch: %+v err=%v", updated, err)
+	}
+	// SaveActiveRule persists calibration too.
+	active, err := s.GetActiveRule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.Routing = &protocol.RoutingConfig{
+		Mode: protocol.RoutingModeOr,
+		Calibration: &protocol.CalibrationModel{
+			Weights: map[string]float64{"has_people": 2.1}, Bias: 0.25, RelaxedExcludes: []string{"blur"},
+			ManualKeptCount: 4, ManualFilteredCount: 2, Summary: "测试", UpdatedAt: "2026-01-01T00:00:00Z",
+		},
+	}
+	if err := s.SaveActiveRule(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.GetActiveRule(ctx)
+	if err != nil || reloaded.Routing == nil || reloaded.Routing.Mode != protocol.RoutingModeOr ||
+		reloaded.Routing.Calibration == nil || reloaded.Routing.Calibration.Weights["has_people"] != 2.1 ||
+		reloaded.Routing.Calibration.ManualKeptCount != 4 || reloaded.Signature != active.Signature {
+		t.Fatalf("active routing not persisted: %+v err=%v", reloaded, err)
+	}
+	// Invalid mode rejected.
+	bad := &protocol.RuleSet{
+		ID: "bad", Name: "bad", Brief: "b",
+		Checks:  []protocol.Check{{Name: "matches_brief", Type: protocol.CheckTypeYesNo, Enabled: true}},
+		Routing: &protocol.RoutingConfig{Mode: "bogus"},
+	}
+	if err := s.CreateRuleSet(ctx, bad); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid routing mode err=%v want ErrInvalidArgument", err)
+	}
+}
+
+func TestRerouteByRuleSetUsesWeightedRoutingAndPreservesManualOverride(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateSource(ctx, &protocol.Source{ID: "rr", Name: "rr", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	a1, _ := s.UpsertAsset(ctx, "rr", protocol.AssetInput{AssetKey: "a1.jpg", RelPath: "a1.jpg", Filename: "a1.jpg", MediaType: "image", Size: 1, Fingerprint: "f1"})
+	a2, _ := s.UpsertAsset(ctx, "rr", protocol.AssetInput{AssetKey: "a2.jpg", RelPath: "a2.jpg", Filename: "a2.jpg", MediaType: "image", Size: 2, Fingerprint: "f2"})
+	oldScore1, oldScore2 := 10, 20
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: "rr", RuleSetID: "r", RuleSignature: "old-rr", AssetFingerprint: "f1",
+		Status: protocol.StatusFiltered, MatchScore: &oldScore1,
+		Scores: map[string]float64{"matches_brief": 60, "has_people": 90, "blurry_or_dark": 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a2, SourceID: "rr", RuleSetID: "r", RuleSignature: "old-rr", AssetFingerprint: "f2",
+		Status: protocol.StatusKept, MatchScore: &oldScore2, ManualOverride: true, ReasonTag: "manual",
+		Scores: map[string]float64{"matches_brief": 10, "has_people": 5, "blurry_or_dark": 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := protocol.RuleSet{
+		ID: "r", Name: "r", Brief: "b",
+		Checks: []protocol.Check{
+			{Name: "matches_brief", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "has_people", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "blurry_or_dark", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "BLUR"},
+		},
+		KeepThreshold: 75, RejectThreshold: 35, ExcludeThreshold: 65,
+		Routing: &protocol.RoutingConfig{Mode: protocol.RoutingModeWeighted}, Signature: "new-rr",
+	}
+	if err := s.RerouteByRuleSet(ctx, "old-rr", next); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := s.GetDecision(ctx, a1, "new-rr")
+	if err != nil || d1.Status != protocol.StatusKept || d1.MatchScore == nil || *d1.MatchScore != 81 || d1.ReasonTag != "HIGH MATCH" {
+		t.Fatalf("weighted reroute result wrong: %+v err=%v", d1, err)
+	}
+	d2, err := s.GetDecision(ctx, a2, "new-rr")
+	if err != nil || d2.Status != protocol.StatusKept || !d2.ManualOverride || d2.MatchScore == nil || *d2.MatchScore != 20 ||
+		d2.ReasonTag != "manual" || d2.RuleSignature != "new-rr" {
+		t.Fatalf("manual override not preserved during reroute: %+v err=%v", d2, err)
+	}
+	if _, err := s.GetDecision(ctx, a1, "old-rr"); err != ErrNotFound {
+		t.Fatalf("old signature row should be migrated: %v", err)
+	}
+}
+
+func TestRerouteByRuleSetPreservesTargetManualAndErrorRows(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateSource(ctx, &protocol.Source{ID: "rr2", Name: "rr2", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	a1, _ := s.UpsertAsset(ctx, "rr2", protocol.AssetInput{AssetKey: "a1.jpg", RelPath: "a1.jpg", Filename: "a1.jpg", MediaType: "image", Size: 1, Fingerprint: "f1"})
+	a2, _ := s.UpsertAsset(ctx, "rr2", protocol.AssetInput{AssetKey: "a2.jpg", RelPath: "a2.jpg", Filename: "a2.jpg", MediaType: "image", Size: 2, Fingerprint: "f2"})
+	a3, _ := s.UpsertAsset(ctx, "rr2", protocol.AssetInput{AssetKey: "a3.jpg", RelPath: "a3.jpg", Filename: "a3.jpg", MediaType: "image", Size: 3, Fingerprint: "f3"})
+	next := protocol.RuleSet{
+		ID: "r2", Name: "r2", Brief: "b",
+		Checks: []protocol.Check{
+			{Name: "matches_brief", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "has_people", Type: protocol.CheckTypeYesNo, Enabled: true},
+			{Name: "blurry_or_dark", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "BLUR"},
+		},
+		KeepThreshold: 75, RejectThreshold: 35, ExcludeThreshold: 65,
+		Routing: &protocol.RoutingConfig{Mode: protocol.RoutingModeWeighted}, Signature: "target-sig",
+	}
+	// Existing manual override already on target signature for a1 must stay untouched.
+	protectedScore := 99
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: "rr2", RuleSetID: next.ID, RuleSignature: next.Signature, AssetFingerprint: "f1",
+		Status: protocol.StatusKept, MatchScore: &protectedScore, ReasonTag: "manual_protected", ManualOverride: true,
+		Scores: map[string]float64{"matches_brief": 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	protectedBefore, err := s.GetDecision(ctx, a1, next.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldScore := 10
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: "rr2", RuleSetID: next.ID, RuleSignature: "old-sig", AssetFingerprint: "f1",
+		Status: protocol.StatusFiltered, MatchScore: &oldScore, ReasonTag: "OFF-BRIEF",
+		Scores: map[string]float64{"matches_brief": 20, "has_people": 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Error / empty-score row must remain an error decision after reroute.
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a2, SourceID: "rr2", RuleSetID: next.ID, RuleSignature: "old-sig", AssetFingerprint: "f2",
+		Status: protocol.StatusError, ErrorMsg: "preview failed", Scores: map[string]float64{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Ordinary non-manual row migrates and routes using the new weighted rule.
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a3, SourceID: "rr2", RuleSetID: next.ID, RuleSignature: "old-sig", AssetFingerprint: "f3",
+		Status: protocol.StatusFiltered, MatchScore: &oldScore,
+		Scores: map[string]float64{"matches_brief": 60, "has_people": 90, "blurry_or_dark": 10},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RerouteByRuleSet(ctx, "old-sig", next); err != nil {
+		t.Fatalf("RerouteByRuleSet: %v", err)
+	}
+	if _, err := s.GetDecision(ctx, a1, "old-sig"); err != ErrNotFound {
+		t.Fatalf("redundant oldSig row should be removed: %v", err)
+	}
+	protectedAfter, err := s.GetDecision(ctx, a1, next.Signature)
+	if err != nil || protectedAfter.ID != protectedBefore.ID || !protectedAfter.ManualOverride ||
+		protectedAfter.Status != protocol.StatusKept || protectedAfter.ReasonTag != "manual_protected" ||
+		protectedAfter.MatchScore == nil || *protectedAfter.MatchScore != 99 {
+		t.Fatalf("target manual override row was modified: before=%+v after=%+v err=%v", protectedBefore, protectedAfter, err)
+	}
+	var targetCount int
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM decisions WHERE asset_id=? AND rule_signature=?`, a1, next.Signature).Scan(&targetCount); err != nil || targetCount != 1 {
+		t.Fatalf("expected single target row for a1, count=%d err=%v", targetCount, err)
+	}
+	errDec, err := s.GetDecision(ctx, a2, next.Signature)
+	if err != nil || errDec.Status != protocol.StatusError || errDec.ErrorMsg != "preview failed" ||
+		errDec.RuleSignature != next.Signature || errDec.RuleSetID != next.ID {
+		t.Fatalf("error row not preserved cleanly: %+v err=%v", errDec, err)
+	}
+	if errDec.MatchScore != nil {
+		t.Fatalf("error row match_score should stay nil: %+v", errDec)
+	}
+	d3, err := s.GetDecision(ctx, a3, next.Signature)
+	if err != nil || d3.Status != protocol.StatusKept || d3.MatchScore == nil || *d3.MatchScore != 81 {
+		t.Fatalf("ordinary reroute mismatch: %+v err=%v", d3, err)
 	}
 }

@@ -1,6 +1,6 @@
 import { api, withToken, escapeHtml, formatBytes, formatDuration, formatTime } from './api.js';
 import { state, emit, on, currentRuleSet, toast } from './state.js';
-import { loadMoreAssets, refreshInPlace } from './gallery.js';
+import { loadMoreAssets, refreshInPlace, scheduleCalibrationPreview } from './gallery.js';
 
 let detailSeq = 0;
 let slideshowTimer = null;
@@ -506,6 +506,7 @@ async function overrideCurrent(status) {
     overriddenInPreview = true;
     if (decision) emit('gallery-decision-updated', { assetId: asset.id, decision });
     updatePreviewMeta();
+    scheduleCalibrationPreview();
 
     if (state.previewAutoNext && nextId) {
       await loadPreviewAsset(nextId);

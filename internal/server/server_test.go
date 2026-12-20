@@ -58,7 +58,7 @@ func defaultRT(t *testing.T) rtFunc {
 				switch {
 				case name == "connection_ok":
 					answers[name] = map[string]any{"noul": 0.9}
-				case name == "matches_brief":
+				case name == "matches_brief" || name == "is_phone_screenshot":
 					answers[name] = map[string]any{"noul": 0.85}
 				case name == "moire_or_reflection" || name == "watermark_or_crop":
 					answers[name] = map[string]any{"noul": 0.05}
@@ -74,7 +74,7 @@ func defaultRT(t *testing.T) rtFunc {
 			return httpResp(200, resp, nil), nil
 		case strings.HasPrefix(r.URL.Path, "/v1/chat/completions"):
 			if strings.Contains(r.URL.Host, "generator") {
-				content := `{"checks":[{"name":"matches_brief","label":"核心匹配","type":"yesno"},{"name":"has_lamp","label":"有灯","type":"yesno"}]}`
+				content := `{"routing_mode":"or","checks":[{"name":"matches_brief","label":"画面中是否出现至少一名人物（单人或多人均算满足）","type":"yesno"},{"name":"has_lamp","label":"有灯","type":"yesno"}]}`
 				resp, _ := json.Marshal(map[string]any{
 					"choices": []any{map[string]any{"message": map[string]any{"content": content}}},
 				})
@@ -362,11 +362,12 @@ func TestLocalSourceFullFlow(t *testing.T) {
 	rec = e.do("POST", "/api/v1/rulesets/generate", map[string]any{"brief": "保留清晰的旅行照片"}, nil)
 	mustStatus(t, rec, 200)
 	var gen struct {
-		Checks []protocol.Check `json:"checks"`
+		Checks      []protocol.Check `json:"checks"`
+		RoutingMode string           `json:"routing_mode"`
 	}
 	decodeJSONBody(t, rec, &gen)
-	if len(gen.Checks) < 2 || gen.Checks[0].Name != "matches_brief" {
-		t.Fatalf("generated checks: %+v", gen.Checks)
+	if len(gen.Checks) < 2 || gen.Checks[0].Name != "matches_brief" || gen.RoutingMode != protocol.RoutingModeOr {
+		t.Fatalf("generated plan: mode=%q checks=%+v", gen.RoutingMode, gen.Checks)
 	}
 
 	// Ruleset CRUD.
@@ -2045,9 +2046,17 @@ func TestBatchOverrideAssetsEndpointAndCountsSSE(t *testing.T) {
 	var detail protocol.Asset
 	decodeJSONBody(t, rec, &detail)
 	if detail.Status != protocol.StatusFiltered || !detail.ManualOverride || detail.ReasonTag != "manual_batch" ||
-		detail.MatchScore == nil || *detail.MatchScore != 85 || detail.Scores["matches_brief"] != 85 ||
+		detail.MatchScore == nil || *detail.MatchScore != 80 || detail.Scores["matches_brief"] != 85 ||
 		detail.Decision == nil || len(detail.Decision.RawResponse) == 0 || !detail.Decision.ManualOverride {
-		t.Fatalf("batch override lost AI fields or manual flag: %+v", detail)
+		score := -1
+		if detail.MatchScore != nil {
+			score = *detail.MatchScore
+		}
+		rawlen := -1
+		if detail.Decision != nil {
+			rawlen = len(detail.Decision.RawResponse)
+		}
+		t.Fatalf("batch override lost AI fields or manual flag: score=%d matches=%v rawlen=%d %+v", score, detail.Scores["matches_brief"], rawlen, detail)
 	}
 	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", id3), nil, nil)
 	mustStatus(t, rec, 200)
@@ -2290,3 +2299,572 @@ func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing
 }
 
 func intPtr(v int) *int { return &v }
+
+func seedCalibrationSyntheticSource(t *testing.T, e *testEnv, sourceID string, rs *protocol.RuleSet) []int64 {
+	t.Helper()
+	ctx := context.Background()
+	ids := make([]int64, 0, 50)
+	seed := func(i int) {
+		t.Helper()
+		key := fmt.Sprintf("cal-%02d.jpg", i)
+		assetID, err := e.st.UpsertAsset(ctx, sourceID, protocol.AssetInput{
+			AssetKey: key, RelPath: "DCIM/" + key, Filename: key,
+			MediaType: protocol.MediaTypeImage, Size: int64(100 + i), Fingerprint: "fp-" + key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, assetID)
+		var scores map[string]float64
+		manual := false
+		manualStatus := ""
+		switch {
+		case i >= 1 && i <= 4:
+			scores = map[string]float64{"matches_brief": 45, "has_people": 95, "blurry_or_dark": 72}
+			manual = true
+			manualStatus = protocol.StatusKept
+		case i >= 5 && i <= 12:
+			scores = map[string]float64{"matches_brief": 45, "has_people": 94 - float64((i-5)%4), "blurry_or_dark": 72 - float64((i-5)%5)}
+		case i >= 13 && i <= 20:
+			scores = map[string]float64{"matches_brief": 82, "has_people": 90, "blurry_or_dark": 20}
+		case i >= 21 && i <= 49:
+			scores = map[string]float64{"matches_brief": 40 + float64(i%10), "has_people": 10 + float64(i%15), "blurry_or_dark": 20}
+		default:
+			scores = map[string]float64{"matches_brief": 60, "has_people": 75, "blurry_or_dark": 20}
+		}
+		st, sc, reason := decision.ApplyRoutingRule(*rs, scores)
+		d := &protocol.Decision{
+			AssetID: assetID, SourceID: sourceID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
+			AssetFingerprint: "fp-" + key, Status: st, MatchScore: &sc, ReasonTag: reason, Scores: scores,
+		}
+		if manual {
+			d.ManualOverride = true
+			d.Status = manualStatus
+			d.ReasonTag = "manual"
+		}
+		if err := e.st.UpsertDecision(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 50; i++ {
+		seed(i)
+	}
+	return ids
+}
+
+func TestActiveRuleCalibrationLifecycle(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx := context.Background()
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "cal-src", Name: "cal-src", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.do("PUT", "/api/v1/active-rule", map[string]any{
+		"name": "当前筛选规则", "brief": "有人物的包括多个人物",
+		"checks": []map[string]any{
+			{"name": "matches_brief", "label": "核心匹配", "type": "yesno", "enabled": true},
+			{"name": "has_people", "label": "画面中有人物", "type": "yesno", "enabled": true},
+			{"name": "blurry_or_dark", "label": "画面模糊或过暗", "type": "exclude", "tag": "BLUR", "enabled": true},
+		},
+		"keep_threshold": 75, "reject_threshold": 35, "exclude_threshold": 65,
+		"routing": map[string]any{"mode": "weighted"},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var rs protocol.RuleSet
+	decodeJSONBody(t, rec, &rs)
+	assetIDs := seedCalibrationSyntheticSource(t, e, "cal-src", &rs)
+
+	rec = e.do("POST", "/api/v1/active-rule/calibration/preview", map[string]any{"source_id": "cal-src"}, nil)
+	mustStatus(t, rec, 200)
+	var preview decision.CalibrationPreview
+	decodeJSONBody(t, rec, &preview)
+	if !preview.Ready || preview.ManualKeptCount != 4 || preview.ManualFilteredCount != 0 ||
+		preview.ChangedTotal <= 0 || preview.ProposedCalibration == nil || len(preview.SampleChanges) == 0 ||
+		len(preview.Transitions) == 0 || preview.Summary == "" {
+		t.Fatalf("calibration preview not ready: %+v", preview)
+	}
+	if len(preview.ProposedCalibration.RelaxedExcludes) != 1 || preview.ProposedCalibration.RelaxedExcludes[0] != "blurry_or_dark" {
+		t.Fatalf("expected relaxed exclude blurry_or_dark: %+v", preview.ProposedCalibration.RelaxedExcludes)
+	}
+	for _, sc := range preview.SampleChanges {
+		if sc.AssetID <= 0 || sc.Filename == "" || sc.MediaType != protocol.MediaTypeImage {
+			t.Fatalf("sample change missing enriched filename/media_type: %+v", sc)
+		}
+	}
+
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+	rec = e.do("POST", "/api/v1/active-rule/calibration/apply", map[string]any{"source_id": "cal-src"}, nil)
+	mustStatus(t, rec, 200)
+	var applyRes struct {
+		OK           bool             `json:"ok"`
+		RuleSet      protocol.RuleSet `json:"rule_set"`
+		ChangedTotal int              `json:"changed_total"`
+		Transitions  map[string]int   `json:"transitions"`
+		Summary      string           `json:"summary"`
+	}
+	decodeJSONBody(t, rec, &applyRes)
+	if !applyRes.OK || applyRes.RuleSet.Routing == nil || applyRes.RuleSet.Routing.Calibration == nil ||
+		applyRes.RuleSet.Routing.Calibration.ManualKeptCount != 4 || applyRes.RuleSet.Routing.Calibration.UpdatedAt == "" ||
+		applyRes.RuleSet.Signature == rs.Signature || applyRes.ChangedTotal <= 0 || applyRes.Summary == "" || len(applyRes.Transitions) == 0 {
+		t.Fatalf("calibration apply response wrong: %+v", applyRes)
+	}
+	appliedSig := applyRes.RuleSet.Signature
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var activeAfterApply protocol.RuleSet
+	decodeJSONBody(t, rec, &activeAfterApply)
+	if activeAfterApply.Signature != appliedSig || activeAfterApply.Routing == nil || activeAfterApply.Routing.Calibration == nil {
+		t.Fatalf("active rule after calibration apply mismatch: %+v", activeAfterApply)
+	}
+	// Manual override rows survive reroute and are never overwritten.
+	manualID := assetIDs[0]
+	manualDecision, err := e.st.GetDecision(ctx, manualID, appliedSig)
+	if err != nil || !manualDecision.ManualOverride || manualDecision.Status != protocol.StatusKept {
+		t.Fatalf("manual kept decision not preserved after apply: %+v err=%v", manualDecision, err)
+	}
+
+	rec = e.do("POST", "/api/v1/active-rule/calibration/reset", map[string]any{"source_id": "cal-src"}, nil)
+	mustStatus(t, rec, 200)
+	var resetRes struct {
+		OK      bool             `json:"ok"`
+		RuleSet protocol.RuleSet `json:"rule_set"`
+	}
+	decodeJSONBody(t, rec, &resetRes)
+	if !resetRes.OK || resetRes.RuleSet.Signature == appliedSig || resetRes.RuleSet.Routing == nil || resetRes.RuleSet.Routing.Calibration != nil {
+		t.Fatalf("calibration reset response wrong: %+v", resetRes)
+	}
+	manualAfterReset, err := e.st.GetDecision(ctx, manualID, resetRes.RuleSet.Signature)
+	if err != nil || !manualAfterReset.ManualOverride || manualAfterReset.Status != protocol.StatusKept {
+		t.Fatalf("manual kept decision not preserved after reset: %+v err=%v", manualAfterReset, err)
+	}
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		rerouted := eventsOfType(evs, "ruleset.rerouted", "")
+		sigs := map[string]bool{}
+		for _, ev := range rerouted {
+			data := eventDataObject(t, ev)
+			if s, ok := data["signature"].(string); ok {
+				sigs[s] = true
+			}
+		}
+		return sigs[appliedSig] && sigs[resetRes.RuleSet.Signature]
+	})
+	_ = evs
+}
+
+func TestActiveRuleScorePreservingAutoRerouteAndNonPreservingUpdate(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx := context.Background()
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "rr-src", Name: "rr-src", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	a1, err := e.st.UpsertAsset(ctx, "rr-src", protocol.AssetInput{AssetKey: "a1.jpg", RelPath: "a1.jpg", Filename: "a1.jpg", MediaType: "image", Size: 1, Fingerprint: "fp-a1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := e.st.UpsertAsset(ctx, "rr-src", protocol.AssetInput{AssetKey: "a2.jpg", RelPath: "a2.jpg", Filename: "a2.jpg", MediaType: "image", Size: 2, Fingerprint: "fp-a2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := e.do("PUT", "/api/v1/active-rule", map[string]any{
+		"name": "当前筛选规则", "brief": "有猫",
+		"checks": []map[string]any{
+			{"name": "matches_brief", "label": "核心匹配", "type": "yesno", "enabled": true},
+			{"name": "has_cat", "label": "画面中有猫", "type": "yesno", "enabled": true},
+		},
+		"keep_threshold": 75, "reject_threshold": 35, "exclude_threshold": 65,
+		"routing": map[string]any{"mode": "weighted"},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var base protocol.RuleSet
+	decodeJSONBody(t, rec, &base)
+	oldScore, manualScore := 10, 77
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: "rr-src", RuleSetID: base.ID, RuleSignature: base.Signature, AssetFingerprint: "fp-a1",
+		Status: protocol.StatusFiltered, MatchScore: &oldScore, ReasonTag: "OFF-BRIEF",
+		Scores: map[string]float64{"matches_brief": 60, "has_cat": 90},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a2, SourceID: "rr-src", RuleSetID: base.ID, RuleSignature: base.Signature, AssetFingerprint: "fp-a2",
+		Status: protocol.StatusKept, MatchScore: &manualScore, ReasonTag: "manual", ManualOverride: true,
+		Scores: map[string]float64{"matches_brief": 20, "has_cat": 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	// Score-preserving change: routing.mode weighted -> or. Old decisions reroute instantly.
+	next := base
+	next.Routing = &protocol.RoutingConfig{Mode: protocol.RoutingModeOr}
+	rec = e.do("PUT", "/api/v1/active-rule", next, nil)
+	mustStatus(t, rec, 200)
+	var active2 protocol.RuleSet
+	decodeJSONBody(t, rec, &active2)
+	if active2.Signature == base.Signature || active2.Routing == nil || active2.Routing.Mode != protocol.RoutingModeOr {
+		t.Fatalf("routing mode update failed: %+v", active2)
+	}
+	d1, err := e.st.GetDecision(ctx, a1, active2.Signature)
+	if err != nil || d1.Status != protocol.StatusKept || d1.MatchScore == nil || *d1.MatchScore != 90 || d1.ReasonTag != "HIGH MATCH" {
+		t.Fatalf("auto reroute on mode change wrong: %+v err=%v", d1, err)
+	}
+	if _, err := e.st.GetDecision(ctx, a1, base.Signature); err != store.ErrNotFound {
+		t.Fatalf("old signature row should have been migrated: %v", err)
+	}
+	d2, err := e.st.GetDecision(ctx, a2, active2.Signature)
+	if err != nil || d2.Status != protocol.StatusKept || !d2.ManualOverride || d2.MatchScore == nil || *d2.MatchScore != 77 {
+		t.Fatalf("manual override must survive auto reroute: %+v err=%v", d2, err)
+	}
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		hasActive, hasReroute := false, false
+		for _, ev := range eventsOfType(evs, "active_rule.updated", "") {
+			if eventDataObject(t, ev)["signature"] == active2.Signature {
+				hasActive = true
+			}
+		}
+		for _, ev := range eventsOfType(evs, "ruleset.rerouted", "") {
+			if eventDataObject(t, ev)["signature"] == active2.Signature {
+				hasReroute = true
+			}
+		}
+		return hasActive && hasReroute
+	})
+
+	// Score-preserving threshold change also auto-reroutes without a new task.
+	next2 := active2
+	next2.KeepThreshold = 95
+	rec = e.do("PUT", "/api/v1/active-rule", next2, nil)
+	mustStatus(t, rec, 200)
+	var active3 protocol.RuleSet
+	decodeJSONBody(t, rec, &active3)
+	if active3.Signature == active2.Signature || active3.KeepThreshold != 95 {
+		t.Fatalf("threshold update failed: %+v", active3)
+	}
+	d1, err = e.st.GetDecision(ctx, a1, active3.Signature)
+	if err != nil || d1.Status != protocol.StatusReview || d1.MatchScore == nil || *d1.MatchScore != 90 {
+		t.Fatalf("auto reroute on threshold change wrong: %+v err=%v", d1, err)
+	}
+	d2, err = e.st.GetDecision(ctx, a2, active3.Signature)
+	if err != nil || d2.Status != protocol.StatusKept || !d2.ManualOverride {
+		t.Fatalf("manual override must survive threshold auto reroute: %+v err=%v", d2, err)
+	}
+
+	// Prepare stale calibration on the active rule directly; a non-preserving
+	// PUT (new enabled check) must clear it and must not migrate old scores.
+	calActive, err := e.st.GetActiveRule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calActive.Routing = &protocol.RoutingConfig{
+		Mode: protocol.RoutingModeOr,
+		Calibration: &protocol.CalibrationModel{
+			Weights: map[string]float64{"has_cat": 1.5}, Bias: 0.1,
+			RelaxedExcludes: []string{"blurry"}, ManualKeptCount: 2,
+		},
+	}
+	if err := e.st.SaveActiveRule(ctx, calActive); err != nil {
+		t.Fatal(err)
+	}
+	calSig := calActive.Signature
+	// Seed an old decision at calibrated signature to verify non-migration.
+	seedScore := 55
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: "rr-src", RuleSetID: calActive.ID, RuleSignature: calSig, AssetFingerprint: "fp-a1",
+		Status: protocol.StatusReview, MatchScore: &seedScore, Scores: map[string]float64{"matches_brief": 60, "has_cat": 90},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nonPreserving := *calActive
+	nonPreserving.Checks = append(append([]protocol.Check(nil), calActive.Checks...), protocol.Check{Name: "new_extra", Label: "新增项", Type: protocol.CheckTypeYesNo, Enabled: true})
+	rec = e.do("PUT", "/api/v1/active-rule", nonPreserving, nil)
+	mustStatus(t, rec, 200)
+	var active4 protocol.RuleSet
+	decodeJSONBody(t, rec, &active4)
+	if active4.Signature == calSig || active4.Routing == nil || active4.Routing.Calibration != nil {
+		t.Fatalf("non-preserving update should clear calibration: %+v", active4)
+	}
+	oldDecision, err := e.st.GetDecision(ctx, a1, calSig)
+	if err != nil || oldDecision.Status != protocol.StatusReview || oldDecision.MatchScore == nil || *oldDecision.MatchScore != 55 {
+		t.Fatalf("non-preserving update must not migrate old scores: %+v err=%v", oldDecision, err)
+	}
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		for _, ev := range eventsOfType(evs, "active_rule.updated", "") {
+			if eventDataObject(t, ev)["signature"] == active4.Signature {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(20 * time.Millisecond)
+	for _, ev := range eventsOfType(col.snapshot(), "ruleset.rerouted", "") {
+		if eventDataObject(t, ev)["signature"] == active4.Signature {
+			t.Fatalf("non-preserving update must not emit ruleset.rerouted: %+v", ev)
+		}
+	}
+}
+
+func TestActiveRuleRerouteEndpointRoutingModeClearCalibrationAndInvalidMode(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx := context.Background()
+	active, err := e.st.GetActiveRule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.Routing = &protocol.RoutingConfig{
+		Mode: protocol.RoutingModeWeighted,
+		Calibration: &protocol.CalibrationModel{
+			Weights: map[string]float64{"matches_brief": 1.2}, Bias: 0.3, ManualKeptCount: 3,
+		},
+	}
+	if err := e.st.SaveActiveRule(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	oldSig := active.Signature
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+	rec := e.do("POST", "/api/v1/active-rule/reroute", map[string]any{
+		"routing_mode": "and", "keep_threshold": 82, "clear_calibration": true,
+	}, nil)
+	mustStatus(t, rec, 200)
+	var res struct {
+		OK      bool             `json:"ok"`
+		RuleSet protocol.RuleSet `json:"rule_set"`
+	}
+	decodeJSONBody(t, rec, &res)
+	if !res.OK || res.RuleSet.Signature == oldSig || res.RuleSet.KeepThreshold != 82 ||
+		res.RuleSet.Routing == nil || res.RuleSet.Routing.Mode != protocol.RoutingModeAnd || res.RuleSet.Routing.Calibration != nil {
+		t.Fatalf("reroute routing_mode response wrong: %+v", res)
+	}
+	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		for _, ev := range eventsOfType(evs, "ruleset.rerouted", "") {
+			if eventDataObject(t, ev)["signature"] == res.RuleSet.Signature {
+				return true
+			}
+		}
+		return false
+	})
+	// Invalid routing mode rejected without mutating active rule.
+	rec = e.do("POST", "/api/v1/active-rule/reroute", map[string]any{"routing_mode": "bogus"}, nil)
+	mustStatus(t, rec, 400)
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var still protocol.RuleSet
+	decodeJSONBody(t, rec, &still)
+	if still.Signature != res.RuleSet.Signature || still.Routing.Mode != protocol.RoutingModeAnd {
+		t.Fatalf("invalid reroute mutated active rule: %+v", still)
+	}
+}
+
+func TestActiveRuleCalibrationApplyWithLegacyNilRouting(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx := context.Background()
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "legacy-cal", Name: "legacy-cal", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := e.st.GetActiveRule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.Brief = "有人物的包括多个人物"
+	active.Checks = []protocol.Check{
+		{Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
+		{Name: "has_people", Label: "画面中有人物", Type: protocol.CheckTypeYesNo, Enabled: true},
+		{Name: "blurry_or_dark", Label: "画面模糊或过暗", Type: protocol.CheckTypeExclude, Enabled: true, Tag: "BLUR"},
+	}
+	active.Routing = nil
+	if err := e.st.SaveActiveRule(ctx, active); err != nil {
+		t.Fatal(err)
+	}
+	var storedRouting string
+	if err := e.st.ReadDB().QueryRowContext(ctx, `SELECT COALESCE(routing_config_json,'') FROM rule_sets WHERE id=?`, store.ActiveRuleSetID).Scan(&storedRouting); err != nil {
+		t.Fatal(err)
+	}
+	if storedRouting != "" {
+		t.Fatalf("expected legacy empty routing_config_json, got %q", storedRouting)
+	}
+	legacy, err := e.st.GetActiveRule(ctx)
+	if err != nil || legacy.Routing != nil {
+		t.Fatalf("legacy active rule should load with nil routing: %+v err=%v", legacy, err)
+	}
+	seedCalibrationSyntheticSource(t, e, "legacy-cal", legacy)
+
+	rec := e.do("POST", "/api/v1/active-rule/calibration/apply", map[string]any{"source_id": "legacy-cal"}, nil)
+	mustStatus(t, rec, 200)
+	var res struct {
+		OK           bool             `json:"ok"`
+		RuleSet      protocol.RuleSet `json:"rule_set"`
+		ChangedTotal int              `json:"changed_total"`
+	}
+	decodeJSONBody(t, rec, &res)
+	if !res.OK || res.RuleSet.Routing == nil || res.RuleSet.Routing.Mode != protocol.RoutingModeWeighted ||
+		res.RuleSet.Routing.Calibration == nil || res.RuleSet.Routing.Calibration.ManualKeptCount != 4 || res.ChangedTotal <= 0 {
+		t.Fatalf("calibration apply on legacy nil routing failed: %+v", res)
+	}
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var persisted protocol.RuleSet
+	decodeJSONBody(t, rec, &persisted)
+	if persisted.Routing == nil || persisted.Routing.Calibration == nil || persisted.Signature != res.RuleSet.Signature {
+		t.Fatalf("legacy calibration not persisted: %+v", persisted)
+	}
+}
+
+func delayedDecisionRT(t *testing.T, delay time.Duration) rtFunc {
+	t.Helper()
+	base := defaultRT(t)
+	return func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/v1/decisions") {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return base(r)
+	}
+}
+
+func waitTaskRunningProgress(t *testing.T, e *testEnv, taskID string, minDone int) protocol.ScreeningTask {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		tk, err := e.st.GetTask(context.Background(), taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tk.Status == protocol.TaskStatusDone {
+			t.Fatalf("task finished before concurrent update could be injected: %+v", tk)
+		}
+		if tk.Status == protocol.TaskStatusRunning && tk.DoneCount >= minDone {
+			return *tk
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for running task progress >=%d: %+v", minDone, tk)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+}
+
+func TestActiveRuleRerouteDuringRunningTaskSyncsTaskAndDecisions(t *testing.T) {
+	e := newEnv(t, delayedDecisionRT(t, 25*time.Millisecond))
+	src := createLocalSourceWithFiles(t, e, "r1.jpg", "r2.jpg", "r3.jpg", "r4.jpg", "r5.jpg", "r6.jpg", "r7.jpg", "r8.jpg")
+	rec := e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active1 protocol.RuleSet
+	decodeJSONBody(t, rec, &active1)
+
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active1.Signature,
+		"scope": map[string]any{"concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tk protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tk)
+	waitTaskRunningProgress(t, e, tk.ID, 2)
+
+	rec = e.do("POST", "/api/v1/active-rule/reroute", map[string]any{"routing_mode": "or"}, nil)
+	mustStatus(t, rec, 200)
+	var rerouteRes struct {
+		OK      bool             `json:"ok"`
+		RuleSet protocol.RuleSet `json:"rule_set"`
+	}
+	decodeJSONBody(t, rec, &rerouteRes)
+	if !rerouteRes.OK || rerouteRes.RuleSet.Signature == active1.Signature {
+		t.Fatalf("reroute during running task failed: %+v", rerouteRes)
+	}
+	newSig := rerouteRes.RuleSet.Signature
+
+	done := waitTask(t, e, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 8 || done.TotalCount != 8 || done.ErrorCount != 0 || done.RuleSignature != newSig {
+		t.Fatalf("task finished under stale signature: %+v", done)
+	}
+	if done.Scope.RuleSnapshot == nil || done.Scope.RuleSnapshot.Signature != newSig {
+		t.Fatalf("task snapshot not synced: %+v", done.Scope.RuleSnapshot)
+	}
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=100", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 8 || page.Counts.All != 8 || page.Counts.Pending != 0 {
+		t.Fatalf("expected 0 pending orphans after reroute, page=%+v counts=%+v", page, page.Counts)
+	}
+	for _, item := range page.Items {
+		rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", item.ID), nil, nil)
+		mustStatus(t, rec, 200)
+		var detail protocol.Asset
+		decodeJSONBody(t, rec, &detail)
+		if detail.Decision == nil || detail.Decision.RuleSignature != newSig || detail.Status == protocol.StatusPending {
+			t.Fatalf("asset %d straggler: %+v", item.ID, detail)
+		}
+	}
+}
+
+func TestCalibrationApplyDuringRunningTaskSyncsTaskAndDecisions(t *testing.T) {
+	e := newEnv(t, delayedDecisionRT(t, 25*time.Millisecond))
+	ctx := context.Background()
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "cal-src-run", Name: "cal-src-run", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.do("PUT", "/api/v1/active-rule", map[string]any{
+		"name": "当前筛选规则", "brief": "有人物的包括多个人物",
+		"checks": []map[string]any{
+			{"name": "matches_brief", "label": "核心匹配", "type": "yesno", "enabled": true},
+			{"name": "has_people", "label": "画面中有人物", "type": "yesno", "enabled": true},
+			{"name": "blurry_or_dark", "label": "画面模糊或过暗", "type": "exclude", "tag": "BLUR", "enabled": true},
+		},
+		"keep_threshold": 75, "reject_threshold": 35, "exclude_threshold": 65,
+		"routing": map[string]any{"mode": "weighted"},
+	}, nil)
+	mustStatus(t, rec, 200)
+	var active1 protocol.RuleSet
+	decodeJSONBody(t, rec, &active1)
+	seedCalibrationSyntheticSource(t, e, "cal-src-run", &active1)
+
+	src := createLocalSourceWithFiles(t, e, "c1.jpg", "c2.jpg", "c3.jpg", "c4.jpg", "c5.jpg", "c6.jpg", "c7.jpg", "c8.jpg")
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active1.Signature,
+		"scope": map[string]any{"concurrency": 2},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var tk protocol.ScreeningTask
+	decodeJSONBody(t, rec, &tk)
+	waitTaskRunningProgress(t, e, tk.ID, 2)
+
+	rec = e.do("POST", "/api/v1/active-rule/calibration/apply", map[string]any{"source_id": "cal-src-run"}, nil)
+	mustStatus(t, rec, 200)
+	var applyRes struct {
+		OK      bool             `json:"ok"`
+		RuleSet protocol.RuleSet `json:"rule_set"`
+	}
+	decodeJSONBody(t, rec, &applyRes)
+	if !applyRes.OK || applyRes.RuleSet.Routing == nil || applyRes.RuleSet.Routing.Calibration == nil ||
+		applyRes.RuleSet.Signature == active1.Signature {
+		t.Fatalf("calibration apply during running task failed: %+v", applyRes)
+	}
+	newSig := applyRes.RuleSet.Signature
+
+	done := waitTask(t, e, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 8 || done.TotalCount != 8 || done.ErrorCount != 0 || done.RuleSignature != newSig {
+		t.Fatalf("task finished under stale signature after calibration apply: %+v", done)
+	}
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=100", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if page.Total != 8 || page.Counts.All != 8 || page.Counts.Pending != 0 {
+		t.Fatalf("expected 0 pending orphans after calibration apply, page=%+v counts=%+v", page, page.Counts)
+	}
+	for _, item := range page.Items {
+		rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d", item.ID), nil, nil)
+		mustStatus(t, rec, 200)
+		var detail protocol.Asset
+		decodeJSONBody(t, rec, &detail)
+		if detail.Decision == nil || detail.Decision.RuleSignature != newSig || detail.Status == protocol.StatusPending {
+			t.Fatalf("asset %d straggler after calibration apply: %+v", item.ID, detail)
+		}
+	}
+}

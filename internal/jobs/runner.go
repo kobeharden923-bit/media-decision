@@ -36,6 +36,76 @@ type runHandle struct {
 	done   chan struct{}
 	mu     sync.Mutex
 	stop   string // "paused" or "cancelled"
+
+	ruleMu  sync.RWMutex
+	rule    protocol.RuleSet
+	oldSigs []string
+	taskRef *protocol.ScreeningTask
+}
+
+func cloneRuleSet(rs protocol.RuleSet) protocol.RuleSet {
+	out := rs
+	out.Checks = append([]protocol.Check(nil), rs.Checks...)
+	if rs.Routing != nil {
+		routing := *rs.Routing
+		if rs.Routing.Calibration != nil {
+			cal := *rs.Routing.Calibration
+			if rs.Routing.Calibration.Weights != nil {
+				cal.Weights = make(map[string]float64, len(rs.Routing.Calibration.Weights))
+				for k, v := range rs.Routing.Calibration.Weights {
+					cal.Weights[k] = v
+				}
+			}
+			if rs.Routing.Calibration.RelaxedExcludes != nil {
+				cal.RelaxedExcludes = append([]string(nil), rs.Routing.Calibration.RelaxedExcludes...)
+			}
+			routing.Calibration = &cal
+		}
+		out.Routing = &routing
+	}
+	return out
+}
+
+func (h *runHandle) currentRule() protocol.RuleSet {
+	h.ruleMu.RLock()
+	defer h.ruleMu.RUnlock()
+	return cloneRuleSet(h.rule)
+}
+
+func (h *runHandle) recordOldSigLocked(sig string) {
+	if sig == "" {
+		return
+	}
+	for _, existing := range h.oldSigs {
+		if existing == sig {
+			return
+		}
+	}
+	h.oldSigs = append(h.oldSigs, sig)
+}
+
+func (h *runHandle) syncRouting(oldSig string, next protocol.RuleSet) {
+	h.ruleMu.Lock()
+	defer h.ruleMu.Unlock()
+	if oldSig == "" || h.rule.Signature != oldSig {
+		return
+	}
+	h.recordOldSigLocked(oldSig)
+	h.rule = cloneRuleSet(next)
+	if h.taskRef != nil {
+		h.taskRef.RuleSetID = next.ID
+		h.taskRef.RuleSignature = next.Signature
+		snap := cloneRuleSet(next)
+		h.taskRef.Scope.RuleSnapshot = &snap
+	}
+}
+
+func (h *runHandle) drainOldSignatures() []string {
+	h.ruleMu.Lock()
+	defer h.ruleMu.Unlock()
+	out := append([]string(nil), h.oldSigs...)
+	h.oldSigs = nil
+	return out
 }
 
 func (h *runHandle) requestStop(reason string) bool {
@@ -60,6 +130,7 @@ type Runner struct {
 	Broker        *Broker
 	Previewer     Previewer
 	EngineFactory EngineFactory
+	Notify        Notifier
 
 	mu               sync.Mutex
 	runs             map[string]*runHandle
@@ -116,8 +187,7 @@ func (r *Runner) Start(ctx context.Context, taskID string) error {
 	}
 	var rs *protocol.RuleSet
 	if task.Scope.RuleSnapshot != nil && task.Scope.RuleSnapshot.Signature == task.RuleSignature {
-		snap := *task.Scope.RuleSnapshot
-		snap.Checks = append([]protocol.Check(nil), task.Scope.RuleSnapshot.Checks...)
+		snap := cloneRuleSet(*task.Scope.RuleSnapshot)
 		rs = &snap
 	} else {
 		rs, err = r.Store.GetRuleSetBySignature(ctx, task.RuleSignature)
@@ -134,7 +204,12 @@ func (r *Runner) Start(ctx context.Context, taskID string) error {
 	}
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	h := &runHandle{cancel: cancel, done: make(chan struct{})}
+	h := &runHandle{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		rule:    cloneRuleSet(*rs),
+		taskRef: task,
+	}
 	r.mu.Lock()
 	if r.runs == nil {
 		r.runs = map[string]*runHandle{}
@@ -145,8 +220,7 @@ func (r *Runner) Start(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task %s already running", taskID)
 	}
 	r.runs[taskID] = h
-	r.mu.Unlock()
-
+	h.ruleMu.Lock()
 	now := protocol.NowISO()
 	task.Status = protocol.TaskStatusRunning
 	if task.StartedAt == nil {
@@ -154,15 +228,19 @@ func (r *Runner) Start(ctx context.Context, taskID string) error {
 	}
 	task.FinishedAt = nil
 	if err := r.Store.UpdateTask(ctx, task); err != nil {
-		r.release(taskID, h)
+		h.ruleMu.Unlock()
+		delete(r.runs, taskID)
+		r.mu.Unlock()
 		cancel()
 		close(h.done)
 		return err
 	}
 	cp := *task
+	h.ruleMu.Unlock()
+	r.mu.Unlock()
 	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: task.ID, SourceID: task.SourceID, Task: &cp})
 
-	go r.run(runCtx, h, task, source, rs, cfg)
+	go r.run(runCtx, h, task, source, cfg)
 	return nil
 }
 
@@ -172,6 +250,27 @@ func (r *Runner) release(taskID string, h *runHandle) {
 		delete(r.runs, taskID)
 	}
 	r.mu.Unlock()
+}
+
+// SyncActiveRouting atomically switches every live run whose rule matches
+// oldSig onto next, and updates running/paused/queued tasks in SQLite so a
+// resumed task also writes directly to next.Signature.
+func (r *Runner) SyncActiveRouting(ctx context.Context, oldSig string, next protocol.RuleSet) error {
+	if r == nil || oldSig == "" || oldSig == next.Signature {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	for _, h := range r.runs {
+		h.syncRouting(oldSig, next)
+	}
+	r.mu.Unlock()
+	if r.Store != nil {
+		return r.Store.SyncActiveTaskRouting(ctx, oldSig, next)
+	}
+	return nil
 }
 
 func (r *Runner) Pause(ctx context.Context, taskID string) error {
@@ -258,10 +357,12 @@ type evalOutcome struct {
 	canceled bool
 }
 
-func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, rs *protocol.RuleSet, cfg protocol.Settings) {
+func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, cfg protocol.Settings) {
 	var stateMu sync.Mutex
 	engine := r.factory()(cfg)
+	h.ruleMu.RLock()
 	scope := task.Scope
+	h.ruleMu.RUnlock()
 	// Resuming a partially completed task must not recompute completed assets,
 	// even if the original scope requested a forced re-evaluation.
 	if task.DoneCount > 0 {
@@ -304,7 +405,8 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 		frameCount = 6
 	}
 
-	if n, err := r.Store.CountPendingAssetsForTask(context.Background(), task.SourceID, task.RuleSignature, scope); err == nil {
+	initialRS := h.currentRule()
+	if n, err := r.Store.CountPendingAssetsForTask(context.Background(), task.SourceID, initialRS.Signature, scope); err == nil {
 		stateMu.Lock()
 		task.TotalCount = task.DoneCount + n
 		stateMu.Unlock()
@@ -332,7 +434,9 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 			task.TotalCount = task.DoneCount
 		}
 		_ = r.Store.UpdateTaskProgress(context.Background(), task.ID, protocol.TaskStatusRunning, task.DoneCount, task.ErrorCount, task.TotalOutputTokens, task.AvgLatencyMs, task.LastError)
+		h.ruleMu.RLock()
 		cp := *task
+		h.ruleMu.RUnlock()
 		stateMu.Unlock()
 		r.publish(protocol.SSEEvent{Type: "task.progress", TaskID: task.ID, SourceID: task.SourceID, AssetID: a.ID, Task: &cp})
 		if o.decision != nil {
@@ -347,7 +451,8 @@ loop:
 		if ctx.Err() != nil {
 			break
 		}
-		batch, err := r.Store.ListPendingAssetsForTask(ctx, task.SourceID, task.RuleSignature, scope, 100, after)
+		curRS := h.currentRule()
+		batch, err := r.Store.ListPendingAssetsForTask(ctx, task.SourceID, curRS.Signature, scope, 100, after)
 		if err != nil {
 			if ctx.Err() == nil {
 				runErr = err
@@ -372,7 +477,7 @@ loop:
 					if ctx.Err() != nil {
 						continue
 					}
-					o := r.evalOne(ctx, task, source, rs, engine, cfg, a, width, frameCount)
+					o := r.evalOne(ctx, h, task, source, engine, cfg, a, width, frameCount)
 					record(o, a)
 				}
 			}()
@@ -415,14 +520,49 @@ loop:
 		task.FinishedAt = &now
 	}
 	task.Status = status
+
+	h.ruleMu.Lock()
+	finalRS := cloneRuleSet(h.rule)
+	oldSigs := append([]string(nil), h.oldSigs...)
+	h.oldSigs = nil
+	task.RuleSetID = finalRS.ID
+	task.RuleSignature = finalRS.Signature
+	snap := cloneRuleSet(finalRS)
+	task.Scope.RuleSnapshot = &snap
+	for _, oldSig := range oldSigs {
+		if oldSig != "" && oldSig != finalRS.Signature {
+			_ = r.Store.RerouteByRuleSet(context.Background(), oldSig, finalRS)
+		}
+	}
 	_ = r.Store.UpdateTask(context.Background(), task)
 	cp := *task
+	h.ruleMu.Unlock()
 	stateMu.Unlock()
 
 	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: task.ID, SourceID: task.SourceID, Task: &cp})
+	r.notifyTaskFinished(cp)
 	r.release(task.ID, h)
 	h.cancel()
 	close(h.done)
+}
+
+func (r *Runner) notifyTaskFinished(task protocol.ScreeningTask) {
+	if r.Notify == nil {
+		return
+	}
+	if task.Status != protocol.TaskStatusDone && task.Status != protocol.TaskStatusFailed {
+		return
+	}
+	notifyFn := r.Notify
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		n, ok := BuildTaskNotification(ctx, r.Store, task)
+		if !ok {
+			return
+		}
+		_ = notifyFn(ctx, n)
+	}()
 }
 
 func downsampleFrames(frames []string, n int) []string {
@@ -446,9 +586,24 @@ func downsampleFrames(frames []string, n int) []string {
 	return out
 }
 
-func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, source *protocol.Source, rs *protocol.RuleSet, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
+func (r *Runner) saveEvalDecision(ctx context.Context, asset protocol.Asset, saveRS protocol.RuleSet, d *protocol.Decision) (*protocol.Decision, bool, error) {
+	existing, err := r.Store.GetDecision(ctx, asset.ID, saveRS.Signature)
+	if err == nil && existing != nil && existing.ManualOverride {
+		return existing, true, nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, false, err
+	}
+	if err := r.Store.UpsertDecision(ctx, d); err != nil {
+		return nil, false, err
+	}
+	return d, false, nil
+}
+
+func (r *Runner) evalOne(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
 	start := time.Now()
 	dbCtx := context.WithoutCancel(ctx)
+	evalRS := h.currentRule()
 	var frames []string
 	var frameErr error
 	if source.Kind == protocol.SourceKindLocal {
@@ -496,16 +651,23 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 			return evalOutcome{canceled: true}
 		}
 		lat := int(time.Since(start) / time.Millisecond)
+		saveRS := h.currentRule()
 		d := &protocol.Decision{
-			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
-			RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
+			RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
 			Status: protocol.StatusError, ErrorMsg: frameErr.Error(), Scores: map[string]float64{}, LatencyMs: lat,
 		}
-		_ = r.Store.UpsertDecision(dbCtx, d)
-		return evalOutcome{decision: d, latency: lat, isError: true, errMsg: frameErr.Error()}
+		saved, skipped, err := r.saveEvalDecision(dbCtx, asset, saveRS, d)
+		if err != nil {
+			return evalOutcome{latency: lat, isError: true, errMsg: err.Error()}
+		}
+		if skipped {
+			return evalOutcome{decision: saved, latency: lat}
+		}
+		return evalOutcome{decision: saved, latency: lat, isError: true, errMsg: frameErr.Error()}
 	}
 
-	scores, raw, _, lat, err := engine.Evaluate(ctx, asset, *rs, frames)
+	scores, raw, _, lat, err := engine.Evaluate(ctx, asset, evalRS, frames)
 	if err != nil {
 		if ctx.Err() != nil {
 			return evalOutcome{canceled: true}
@@ -513,23 +675,35 @@ func (r *Runner) evalOne(ctx context.Context, task *protocol.ScreeningTask, sour
 		if lat == 0 {
 			lat = int(time.Since(start) / time.Millisecond)
 		}
+		saveRS := h.currentRule()
 		d := &protocol.Decision{
-			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
-			RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+			AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
+			RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
 			Status: protocol.StatusError, ErrorMsg: err.Error(), Scores: map[string]float64{}, RawResponse: raw, LatencyMs: lat, OutputTokens: 0,
 		}
-		_ = r.Store.UpsertDecision(dbCtx, d)
-		return evalOutcome{decision: d, latency: lat, tokens: 0, isError: true, errMsg: err.Error()}
+		saved, skipped, saveErr := r.saveEvalDecision(dbCtx, asset, saveRS, d)
+		if saveErr != nil {
+			return evalOutcome{latency: lat, isError: true, errMsg: saveErr.Error()}
+		}
+		if skipped {
+			return evalOutcome{decision: saved, latency: lat, tokens: 0}
+		}
+		return evalOutcome{decision: saved, latency: lat, tokens: 0, isError: true, errMsg: err.Error()}
 	}
-	status, score, reason := decision.ApplyRoutingRule(*rs, scores)
+	saveRS := h.currentRule()
+	status, score, reason := decision.ApplyRoutingRule(saveRS, scores)
 	d := &protocol.Decision{
-		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: task.RuleSetID,
-		RuleSignature: task.RuleSignature, AssetFingerprint: asset.Fingerprint,
+		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
+		RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
 		Status: status, MatchScore: &score, ReasonTag: reason, Scores: scores,
 		RawResponse: raw, LatencyMs: lat, OutputTokens: 0,
 	}
-	if e := r.Store.UpsertDecision(dbCtx, d); e != nil {
+	saved, skipped, e := r.saveEvalDecision(dbCtx, asset, saveRS, d)
+	if e != nil {
 		return evalOutcome{latency: lat, tokens: 0, isError: true, errMsg: e.Error()}
 	}
-	return evalOutcome{decision: d, latency: lat, tokens: 0}
+	if skipped {
+		return evalOutcome{decision: saved, latency: lat, tokens: 0}
+	}
+	return evalOutcome{decision: saved, latency: lat, tokens: 0}
 }

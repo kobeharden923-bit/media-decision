@@ -12,6 +12,8 @@ export const state = {
   selectedTemplateId: localStorage.getItem('decision_hub_template') || '',
   checksUndoStack: [],
   generatedCandidates: null,
+  generatedRoutingMode: null,
+  calibrationDismissedKey: '',
   scope: {
     sinceDays: '0',
     customDays: '',

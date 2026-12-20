@@ -91,8 +91,22 @@ func (m *mockEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protocol
 	m.active--
 	m.completed[a.ID]++
 	m.mu.Unlock()
+	scores := map[string]float64{"matches_brief": 85, "visual_quality": 75}
+	for _, c := range rs.Checks {
+		if !c.Enabled {
+			continue
+		}
+		switch c.Type {
+		case protocol.CheckTypeExclude:
+			scores[c.Name] = 5
+		case protocol.CheckTypeScore:
+			scores[c.Name] = 3
+		default:
+			scores[c.Name] = 85
+		}
+	}
 	raw := json.RawMessage(`{"answers":{"matches_brief":{"noul":0.85},"visual_quality":{"score":3}}}`)
-	return map[string]float64{"matches_brief": 85, "visual_quality": 75}, raw, 11, 3, nil
+	return scores, raw, 11, 3, nil
 }
 
 type collector struct {
@@ -248,7 +262,7 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if d.Status != protocol.StatusKept || d.MatchScore == nil || *d.MatchScore != 85 || d.OutputTokens != 0 {
+		if d.Status != protocol.StatusKept || d.MatchScore == nil || *d.MatchScore != 84 || d.OutputTokens != 0 {
 			t.Fatalf("decision wrong: %+v", d)
 		}
 		a, e := st.GetAsset(ctx, id)
@@ -748,6 +762,258 @@ func TestRunnerRuleSnapshotIsolatesPausedTaskFromActiveRuleEdit(t *testing.T) {
 	for _, c := range active.Checks {
 		if c.Name == "old_extra" {
 			t.Fatalf("active rule should no longer have old_extra: %+v", active.Checks)
+		}
+	}
+}
+
+func TestRunnerNotifiesOnDoneAndSkipsOnCancel(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "notify-src")
+	addAssets(t, ctx, st, "notify-src", protocol.SourceKindLocal, 3)
+	tk, _ := createTask(t, ctx, st, "notify-src", protocol.TaskStatusQueued, protocol.TaskScope{Concurrency: 2})
+
+	eng := newMockEngine()
+	pv := &mockPreviewer{}
+	r := NewRunner(st, NewBroker(), pv)
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng }
+
+	gotCh := make(chan TaskNotification, 2)
+	r.Notify = func(_ context.Context, n TaskNotification) error {
+		gotCh <- n
+		return nil
+	}
+
+	if err := r.Start(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
+
+	select {
+	case n := <-gotCh:
+		if n.Title != "Decision Hub" {
+			t.Fatalf("unexpected title: %q", n.Title)
+		}
+		if !strings.Contains(n.Subtitle, "筛选完成") || !strings.Contains(n.Subtitle, "notify-src") {
+			t.Fatalf("unexpected subtitle: %q", n.Subtitle)
+		}
+		if !strings.Contains(n.Body, "共处理 3 项") || !strings.Contains(n.Body, "保留 3") {
+			t.Fatalf("unexpected body: %q", n.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for done notification")
+	}
+
+	// Cancel must NOT trigger a desktop notification.
+	tk2, _ := createTask(t, ctx, st, "notify-src", protocol.TaskStatusQueued, protocol.TaskScope{Concurrency: 1, Force: true})
+	eng2 := newMockEngine()
+	eng2.delay = 200 * time.Millisecond
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng2 }
+	if err := r.Start(ctx, tk2.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if err := r.Cancel(ctx, tk2.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitTaskStatus(t, ctx, st, tk2.ID, protocol.TaskStatusCancelled)
+	select {
+	case n := <-gotCh:
+		t.Fatalf("did not expect notification on cancel, got %+v", n)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestBuildTaskNotificationFailedAndDarwinArgs(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "fail-src")
+	start := "2026-12-20T10:00:00+08:00"
+	end := "2026-12-20T10:02:05+08:00"
+
+	n, ok := BuildTaskNotification(ctx, st, protocol.ScreeningTask{
+		SourceID:   "fail-src",
+		Status:     protocol.TaskStatusFailed,
+		TotalCount: 10,
+		DoneCount:  4,
+		LastError:  "model \"d1\"\nconnection refused",
+		StartedAt:  &start,
+		FinishedAt: &end,
+	})
+	if !ok {
+		t.Fatal("expected failed notification")
+	}
+	if !strings.Contains(n.Subtitle, "筛选失败") || !strings.Contains(n.Body, "4/10") {
+		t.Fatalf("unexpected failed notification: %+v", n)
+	}
+	if strings.Contains(n.Body, "\n") {
+		t.Fatalf("expected newlines stripped in body: %q", n.Body)
+	}
+	if got := formatTaskDuration(&start, &end); got != "2分5秒" {
+		t.Fatalf("formatTaskDuration = %q, want 2分5秒", got)
+	}
+	args := darwinOsascriptArgs(n)
+	if len(args) < 3 || args[len(args)-3] != n.Body || args[len(args)-2] != n.Title || args[len(args)-1] != n.Subtitle {
+		t.Fatalf("unexpected osascript argv layout: %#v", args)
+	}
+}
+
+func TestRunnerSyncActiveRoutingWhileRunning(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "sync-run")
+	ids := addAssets(t, ctx, st, "sync-run", protocol.SourceKindLocal, 12)
+	tk, oldRS := createTask(t, ctx, st, "sync-run", protocol.TaskStatusQueued, protocol.TaskScope{Concurrency: 2})
+	oldSig := oldRS.Signature
+	newRS := *oldRS
+	newRS.Checks = append([]protocol.Check(nil), oldRS.Checks...)
+	newRS.KeepThreshold = 91
+	newRS.Signature = store.ComputeRuleSetSignature(newRS)
+	if newRS.Signature == oldSig {
+		t.Fatal("test setup: new rule signature must differ")
+	}
+	eng := newMockEngine()
+	eng.delay = 30 * time.Millisecond
+	r := NewRunner(st, NewBroker(), &mockPreviewer{})
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng }
+	if err := r.Start(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.Status == protocol.TaskStatusDone {
+			t.Fatalf("task finished before mid-run sync could be injected: %+v", cur)
+		}
+		if cur.DoneCount >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 3 completed assets: %+v", cur)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	// Place a manual override on a not-yet-evaluated asset under the target signature.
+	manualID := int64(0)
+	manualFP := ""
+	for i, id := range ids {
+		if _, err := st.GetDecision(ctx, id, oldSig); err == store.ErrNotFound {
+			manualID = id
+			manualFP = fmt.Sprintf("fp%d", i+1)
+			break
+		}
+	}
+	if manualID == 0 {
+		t.Fatal("could not find an unprocessed asset for manual override")
+	}
+	if err := st.OverrideDecision(ctx, manualID, "sync-run", newRS.ID, newRS.Signature, manualFP, protocol.StatusKept, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SyncActiveRouting(ctx, oldSig, newRS); err != nil {
+		t.Fatalf("SyncActiveRouting: %v", err)
+	}
+	if err := st.RerouteByRuleSet(ctx, oldSig, newRS); err != nil {
+		t.Fatalf("RerouteByRuleSet: %v", err)
+	}
+	done := waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 12 || done.ErrorCount != 0 || done.TotalCount != 12 || done.RuleSignature != newRS.Signature {
+		t.Fatalf("task final stats/signature wrong: %+v", done)
+	}
+	if done.Scope.RuleSnapshot == nil || done.Scope.RuleSnapshot.Signature != newRS.Signature || done.Scope.RuleSnapshot.KeepThreshold != 91 {
+		t.Fatalf("task rule snapshot not synced: %+v", done.Scope.RuleSnapshot)
+	}
+	for _, id := range ids {
+		d, err := st.GetDecision(ctx, id, newRS.Signature)
+		if err != nil {
+			t.Fatalf("asset %d missing decision on new signature: %v", id, err)
+		}
+		if _, err := st.GetDecision(ctx, id, oldSig); err != store.ErrNotFound {
+			t.Fatalf("asset %d still has old signature row: %v", id, err)
+		}
+		if id == manualID {
+			if !d.ManualOverride || d.Status != protocol.StatusKept || d.ReasonTag != "manual" {
+				t.Fatalf("manual override was clobbered: %+v", d)
+			}
+			continue
+		}
+		if d.ManualOverride || d.Status != protocol.StatusReview || d.MatchScore == nil || *d.MatchScore != 84 {
+			t.Fatalf("asset %d not routed with new rule: %+v", id, d)
+		}
+	}
+}
+
+func TestRunnerSyncActiveRoutingWhilePaused(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "sync-pause")
+	ids := addAssets(t, ctx, st, "sync-pause", protocol.SourceKindLocal, 12)
+	tk, oldRS := createTask(t, ctx, st, "sync-pause", protocol.TaskStatusQueued, protocol.TaskScope{Concurrency: 1})
+	oldSig := oldRS.Signature
+	newRS := *oldRS
+	newRS.Checks = append([]protocol.Check(nil), oldRS.Checks...)
+	newRS.KeepThreshold = 91
+	newRS.Signature = store.ComputeRuleSetSignature(newRS)
+	eng := newMockEngine()
+	eng.delay = 20 * time.Millisecond
+	r := NewRunner(st, NewBroker(), &mockPreviewer{})
+	r.EngineFactory = func(protocol.Settings) decision.Engine { return eng }
+	if err := r.Start(ctx, tk.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.DoneCount >= 2 && atomic.LoadInt64(&eng.totalCalls) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for partial run: %+v calls=%d", cur, atomic.LoadInt64(&eng.totalCalls))
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := r.Pause(pctx, tk.ID); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	paused, err := st.GetTask(ctx, tk.ID)
+	if err != nil || paused.Status != protocol.TaskStatusPaused {
+		t.Fatalf("expected paused task: %+v err=%v", paused, err)
+	}
+	if err := r.SyncActiveRouting(ctx, oldSig, newRS); err != nil {
+		t.Fatalf("SyncActiveRouting while paused: %v", err)
+	}
+	pausedAfter, err := st.GetTask(ctx, tk.ID)
+	if err != nil || pausedAfter.RuleSignature != newRS.Signature ||
+		pausedAfter.Scope.RuleSnapshot == nil || pausedAfter.Scope.RuleSnapshot.Signature != newRS.Signature {
+		t.Fatalf("paused task rule metadata not synced: %+v err=%v", pausedAfter, err)
+	}
+	if err := st.RerouteByRuleSet(ctx, oldSig, newRS); err != nil {
+		t.Fatalf("RerouteByRuleSet while paused: %v", err)
+	}
+	if err := r.Resume(ctx, tk.ID); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	done := waitTaskStatus(t, ctx, st, tk.ID, protocol.TaskStatusDone)
+	if done.DoneCount != 12 || done.ErrorCount != 0 || done.TotalCount != 12 || done.RuleSignature != newRS.Signature {
+		t.Fatalf("resumed task final stats/signature wrong: %+v", done)
+	}
+	for _, id := range ids {
+		d, err := st.GetDecision(ctx, id, newRS.Signature)
+		if err != nil {
+			t.Fatalf("asset %d missing decision on new signature: %v", id, err)
+		}
+		if d.Status != protocol.StatusReview || d.MatchScore == nil || *d.MatchScore != 84 {
+			t.Fatalf("asset %d not routed with new rule after resume: %+v", id, d)
+		}
+		if _, err := st.GetDecision(ctx, id, oldSig); err != store.ErrNotFound {
+			t.Fatalf("asset %d still has old signature row: %v", id, err)
 		}
 	}
 }

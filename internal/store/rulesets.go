@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"media-decision/internal/protocol"
@@ -30,18 +31,52 @@ func ComputeRuleSetSignature(rs protocol.RuleSet) string {
 		Tag     string `json:"tag"`
 		Enabled bool   `json:"enabled"`
 	}
+	type sigCalibration struct {
+		Weights         map[string]float64 `json:"weights,omitempty"`
+		Bias            float64            `json:"bias"`
+		RelaxedExcludes []string           `json:"relaxed_excludes,omitempty"`
+	}
+	type sigRouting struct {
+		Mode        string          `json:"mode,omitempty"`
+		Calibration *sigCalibration `json:"calibration,omitempty"`
+	}
 	type payload struct {
-		Brief            string     `json:"brief"`
-		Checks           []sigCheck `json:"checks"`
-		KeepThreshold    int        `json:"keep_threshold"`
-		RejectThreshold  int        `json:"reject_threshold"`
-		ExcludeThreshold int        `json:"exclude_threshold"`
+		Brief            string      `json:"brief"`
+		Checks           []sigCheck  `json:"checks"`
+		KeepThreshold    int         `json:"keep_threshold"`
+		RejectThreshold  int         `json:"reject_threshold"`
+		ExcludeThreshold int         `json:"exclude_threshold"`
+		Routing          *sigRouting `json:"routing,omitempty"`
 	}
 	p := payload{
 		Brief:            rs.Brief,
 		KeepThreshold:    rs.KeepThreshold,
 		RejectThreshold:  rs.RejectThreshold,
 		ExcludeThreshold: rs.ExcludeThreshold,
+	}
+	if rs.Routing != nil {
+		mode := strings.TrimSpace(strings.ToLower(rs.Routing.Mode))
+		if mode == protocol.RoutingModeAuto {
+			mode = protocol.RoutingModeWeighted
+		}
+		sr := &sigRouting{Mode: mode}
+		if rs.Routing.Calibration != nil {
+			cal := rs.Routing.Calibration
+			sc := &sigCalibration{Bias: cal.Bias}
+			if len(cal.Weights) > 0 {
+				sc.Weights = make(map[string]float64, len(cal.Weights))
+				for k, v := range cal.Weights {
+					sc.Weights[k] = v
+				}
+			}
+			if len(cal.RelaxedExcludes) > 0 {
+				sc.RelaxedExcludes = canonicalRelaxedExcludes(cal.RelaxedExcludes)
+			}
+			sr.Calibration = sc
+		}
+		if sr.Mode != "" || sr.Calibration != nil {
+			p.Routing = sr
+		}
 	}
 	for _, c := range rs.Checks {
 		p.Checks = append(p.Checks, sigCheck{
@@ -128,8 +163,81 @@ func NormalizeRuleSet(rs *protocol.RuleSet) error {
 	if rs.ExcludeThreshold < 1 || rs.ExcludeThreshold > 100 {
 		return fmt.Errorf("%w: exclude_threshold 需在 1-100 之间", ErrInvalidArgument)
 	}
+	if err := normalizeRoutingConfig(rs); err != nil {
+		return err
+	}
 	rs.Signature = ComputeRuleSetSignature(*rs)
 	return nil
+}
+
+func canonicalRelaxedExcludes(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeRoutingConfig(rs *protocol.RuleSet) error {
+	if rs.Routing == nil {
+		return nil
+	}
+	mode := strings.TrimSpace(strings.ToLower(rs.Routing.Mode))
+	switch mode {
+	case "", protocol.RoutingModeAuto, protocol.RoutingModeWeighted, protocol.RoutingModeOr, protocol.RoutingModeAnd, protocol.RoutingModePrimary:
+	default:
+		return fmt.Errorf("%w: routing.mode 非法: %s", ErrInvalidArgument, rs.Routing.Mode)
+	}
+	if mode == protocol.RoutingModeAuto {
+		mode = protocol.RoutingModeWeighted
+	}
+	rs.Routing.Mode = mode
+	if rs.Routing.Calibration != nil {
+		rs.Routing.Calibration.RelaxedExcludes = canonicalRelaxedExcludes(rs.Routing.Calibration.RelaxedExcludes)
+	}
+	return nil
+}
+
+func cloneRoutingConfig(in *protocol.RoutingConfig) *protocol.RoutingConfig {
+	if in == nil {
+		return nil
+	}
+	out := &protocol.RoutingConfig{Mode: in.Mode}
+	if in.Calibration != nil {
+		cal := *in.Calibration
+		if in.Calibration.Weights != nil {
+			cal.Weights = make(map[string]float64, len(in.Calibration.Weights))
+			for k, v := range in.Calibration.Weights {
+				cal.Weights[k] = v
+			}
+		}
+		if in.Calibration.RelaxedExcludes != nil {
+			cal.RelaxedExcludes = append([]string(nil), in.Calibration.RelaxedExcludes...)
+		}
+		out.Calibration = &cal
+	}
+	return out
+}
+
+func marshalRoutingConfig(rc *protocol.RoutingConfig) (string, error) {
+	if rc == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(rc)
+	return string(b), err
 }
 
 func defaultExcludeTag(name string) string {
@@ -155,15 +263,15 @@ type ruleSetScanner interface {
 	Scan(dest ...any) error
 }
 
-const ruleSetColumns = `id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, created_at, updated_at`
+const ruleSetColumns = `id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, COALESCE(routing_config_json,''), created_at, updated_at`
 
 func scanRuleSet(sc ruleSetScanner) (*protocol.RuleSet, error) {
 	var rs protocol.RuleSet
-	var checksJSON string
+	var checksJSON, routingJSON string
 	var builtin int
 	var created, updated sql.NullString
 	if err := sc.Scan(&rs.ID, &rs.Name, &rs.Brief, &checksJSON, &rs.KeepThreshold, &rs.RejectThreshold,
-		&rs.ExcludeThreshold, &rs.Signature, &builtin, &created, &updated); err != nil {
+		&rs.ExcludeThreshold, &rs.Signature, &builtin, &routingJSON, &created, &updated); err != nil {
 		return nil, err
 	}
 	rs.IsBuiltin = builtin != 0
@@ -178,6 +286,11 @@ func scanRuleSet(sc ruleSetScanner) (*protocol.RuleSet, error) {
 	if rs.Checks == nil {
 		rs.Checks = []protocol.Check{}
 	}
+	if strings.TrimSpace(routingJSON) != "" {
+		if err := json.Unmarshal([]byte(routingJSON), &rs.Routing); err != nil {
+			return nil, fmt.Errorf("decode routing_config_json: %w", err)
+		}
+	}
 	return &rs, nil
 }
 
@@ -186,15 +299,19 @@ func insertRuleSetTx(ctx context.Context, tx *sql.Tx, rs *protocol.RuleSet) erro
 	if err != nil {
 		return err
 	}
+	routingJSON, err := marshalRoutingConfig(rs.Routing)
+	if err != nil {
+		return err
+	}
 	builtin := 0
 	if rs.IsBuiltin {
 		builtin = 1
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO rule_sets
-		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, routing_config_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rs.ID, rs.Name, rs.Brief, string(checksJSON), rs.KeepThreshold, rs.RejectThreshold,
-		rs.ExcludeThreshold, rs.Signature, builtin, rs.CreatedAt, rs.UpdatedAt)
+		rs.ExcludeThreshold, rs.Signature, builtin, routingJSON, rs.CreatedAt, rs.UpdatedAt)
 	return err
 }
 
@@ -213,11 +330,15 @@ func (s *Store) CreateRuleSet(ctx context.Context, rs *protocol.RuleSet) error {
 	if err != nil {
 		return err
 	}
+	routingJSON, err := marshalRoutingConfig(rs.Routing)
+	if err != nil {
+		return err
+	}
 	_, err = s.writeDB.ExecContext(ctx, `INSERT INTO rule_sets
-		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, routing_config_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
 		rs.ID, rs.Name, rs.Brief, string(checksJSON), rs.KeepThreshold, rs.RejectThreshold,
-		rs.ExcludeThreshold, rs.Signature, rs.CreatedAt, rs.UpdatedAt)
+		rs.ExcludeThreshold, rs.Signature, routingJSON, rs.CreatedAt, rs.UpdatedAt)
 	if err != nil && isUniqueConstraint(err) {
 		return fmt.Errorf("%w: rule set id already exists", ErrConflict)
 	}
@@ -302,6 +423,7 @@ func (s *Store) GetActiveRule(ctx context.Context) (*protocol.RuleSet, error) {
 	active.Name = "当前筛选规则"
 	active.IsBuiltin = false
 	active.Checks = append([]protocol.Check(nil), def.Checks...)
+	active.Routing = cloneRoutingConfig(def.Routing)
 	if err := s.CreateRuleSet(ctx, &active); err != nil {
 		if errors.Is(err, ErrConflict) {
 			return s.GetRuleSet(ctx, ActiveRuleSetID)
@@ -332,16 +454,20 @@ func (s *Store) SaveActiveRule(ctx context.Context, rs *protocol.RuleSet) error 
 	if err != nil {
 		return err
 	}
+	routingJSON, err := marshalRoutingConfig(rs.Routing)
+	if err != nil {
+		return err
+	}
 	_, err = s.writeDB.ExecContext(ctx, `INSERT INTO rule_sets
-		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		(id, name, brief, checks_json, keep_threshold, reject_threshold, exclude_threshold, signature, is_builtin, routing_config_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name, brief = excluded.brief, checks_json = excluded.checks_json,
 			keep_threshold = excluded.keep_threshold, reject_threshold = excluded.reject_threshold,
 			exclude_threshold = excluded.exclude_threshold, signature = excluded.signature,
-			is_builtin = 0, updated_at = excluded.updated_at`,
+			is_builtin = 0, routing_config_json = excluded.routing_config_json, updated_at = excluded.updated_at`,
 		rs.ID, rs.Name, rs.Brief, string(checksJSON), rs.KeepThreshold, rs.RejectThreshold,
-		rs.ExcludeThreshold, rs.Signature, rs.CreatedAt, rs.UpdatedAt)
+		rs.ExcludeThreshold, rs.Signature, routingJSON, rs.CreatedAt, rs.UpdatedAt)
 	return err
 }
 
@@ -364,16 +490,20 @@ func (s *Store) UpdateRuleSet(ctx context.Context, rs *protocol.RuleSet) error {
 	if err != nil {
 		return err
 	}
+	routingJSON, err := marshalRoutingConfig(rs.Routing)
+	if err != nil {
+		return err
+	}
 	builtin := 0
 	if rs.IsBuiltin {
 		builtin = 1
 	}
 	res, err := s.writeDB.ExecContext(ctx, `UPDATE rule_sets SET
 		name = ?, brief = ?, checks_json = ?, keep_threshold = ?, reject_threshold = ?, exclude_threshold = ?,
-		signature = ?, is_builtin = ?, updated_at = ?
+		signature = ?, is_builtin = ?, routing_config_json = ?, updated_at = ?
 		WHERE id = ?`,
 		rs.Name, rs.Brief, string(checksJSON), rs.KeepThreshold, rs.RejectThreshold, rs.ExcludeThreshold,
-		rs.Signature, builtin, rs.UpdatedAt, rs.ID)
+		rs.Signature, builtin, routingJSON, rs.UpdatedAt, rs.ID)
 	if err != nil {
 		return err
 	}

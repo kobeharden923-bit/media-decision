@@ -47,6 +47,15 @@ const (
 	CheckTypeExclude = "exclude"
 )
 
+// Routing modes for multi-check decisions.
+const (
+	RoutingModeAuto     = "auto"
+	RoutingModeWeighted = "weighted"
+	RoutingModeOr       = "or"
+	RoutingModeAnd      = "and"
+	RoutingModePrimary  = "primary"
+)
+
 // Decision protocols.
 const (
 	ProtocolNativeDecision = "native_decision"
@@ -118,19 +127,38 @@ func (c *Check) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// CalibrationModel is an optional learned linear calibration of enabled check
+// scores on top of the rule's routing configuration.
+type CalibrationModel struct {
+	Weights             map[string]float64 `json:"weights,omitempty"`
+	Bias                float64            `json:"bias"`
+	RelaxedExcludes     []string           `json:"relaxed_excludes,omitempty"`
+	ManualKeptCount     int                `json:"manual_kept_count"`
+	ManualFilteredCount int                `json:"manual_filtered_count"`
+	Summary             string             `json:"summary,omitempty"`
+	UpdatedAt           string             `json:"updated_at,omitempty"`
+}
+
+// RoutingConfig controls how enabled checks are combined into a match score.
+type RoutingConfig struct {
+	Mode        string            `json:"mode,omitempty"`
+	Calibration *CalibrationModel `json:"calibration,omitempty"`
+}
+
 // RuleSet is a named set of checks and thresholds.
 type RuleSet struct {
-	ID               string  `json:"id"`
-	Name             string  `json:"name"`
-	Brief            string  `json:"brief"`
-	Checks           []Check `json:"checks"`
-	KeepThreshold    int     `json:"keep_threshold"`
-	RejectThreshold  int     `json:"reject_threshold"`
-	ExcludeThreshold int     `json:"exclude_threshold"`
-	Signature        string  `json:"signature"`
-	IsBuiltin        bool    `json:"is_builtin"`
-	CreatedAt        string  `json:"created_at"`
-	UpdatedAt        string  `json:"updated_at"`
+	ID               string         `json:"id"`
+	Name             string         `json:"name"`
+	Brief            string         `json:"brief"`
+	Checks           []Check        `json:"checks"`
+	KeepThreshold    int            `json:"keep_threshold"`
+	RejectThreshold  int            `json:"reject_threshold"`
+	ExcludeThreshold int            `json:"exclude_threshold"`
+	Signature        string         `json:"signature"`
+	IsBuiltin        bool           `json:"is_builtin"`
+	Routing          *RoutingConfig `json:"routing,omitempty"`
+	CreatedAt        string         `json:"created_at"`
+	UpdatedAt        string         `json:"updated_at"`
 }
 
 // Asset is a media file tracked by the hub. Decision fields are populated

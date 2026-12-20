@@ -6,6 +6,11 @@ let loadSeq = 0;
 let searchTimer = null;
 let checkFilterOpen = false;
 let sentinelObserver = null;
+let calibrationTimer = null;
+let calibrationSeq = 0;
+let calibrationPreview = null;
+let calibrationContext = null;
+let calibrationApplyBusy = false;
 
 function normalizeCounts(raw) {
   const c = raw || {};
@@ -528,6 +533,7 @@ async function batchOverride(status) {
     state.lastSelectedAssetId = null;
     commitSelection();
     toast(`已批量标记 ${res?.updated ?? ids.length} 项为「${statusText(status)}」`, 'success');
+    scheduleCalibrationPreview();
   } catch (err) {
     toast(`批量标记失败: ${err.message}`, 'error');
   }
@@ -614,7 +620,208 @@ function initSentinelObserver() {
   sentinelObserver.observe(sentinel);
 }
 
+function calibrationStatusLabel(status) {
+  return ({ kept: '已保留', review: '待复核', filtered: '已过滤', pending: '待处理', error: '错误' })[status] || status || '待处理';
+}
+
+function calibrationPreviewKey() {
+  const src = currentSource();
+  const rs = currentRuleSet();
+  if (!src || !rs) return '';
+  const p = calibrationPreview;
+  return `${src.id}|${rs.signature}|${Number(p?.manual_kept_count || 0) + Number(p?.manual_filtered_count || 0)}`;
+}
+
+function calibrationIsCurrent() {
+  if (!calibrationPreview || !calibrationContext) return false;
+  const src = currentSource();
+  const rs = currentRuleSet();
+  return Boolean(src && rs && calibrationContext.sourceId === src.id && calibrationContext.signature === rs.signature);
+}
+
+export function scheduleCalibrationPreview(delay = 250) {
+  if (calibrationTimer) {
+    clearTimeout(calibrationTimer);
+    calibrationTimer = null;
+  }
+  if (delay <= 0) {
+    fetchCalibrationPreview().catch(() => {});
+    return;
+  }
+  calibrationTimer = setTimeout(() => {
+    calibrationTimer = null;
+    fetchCalibrationPreview().catch(() => {});
+  }, delay);
+}
+
+async function fetchCalibrationPreview() {
+  const src = currentSource();
+  const rs = currentRuleSet();
+  if (!src || !rs?.id || !rs?.signature) {
+    calibrationPreview = null;
+    calibrationContext = null;
+    renderCalibrationBanner();
+    return;
+  }
+  const seq = ++calibrationSeq;
+  const sourceId = src.id;
+  const sig = rs.signature;
+  try {
+    const preview = await api('/api/v1/active-rule/calibration/preview', {
+      method: 'POST',
+      body: { source_id: sourceId },
+    });
+    if (seq !== calibrationSeq) return;
+    calibrationPreview = preview;
+    calibrationContext = { sourceId, signature: sig };
+    renderCalibrationBanner();
+  } catch {
+    if (seq !== calibrationSeq) return;
+    calibrationPreview = null;
+    calibrationContext = null;
+    renderCalibrationBanner();
+  }
+}
+
+function renderCalibrationBanner() {
+  const banner = document.getElementById('calibrationBanner');
+  if (!banner) return;
+  const p = calibrationPreview;
+  if (!calibrationIsCurrent() || !p?.ready || !(Number(p.changed_total) > 0)) {
+    banner.classList.add('hidden');
+    return;
+  }
+  const key = calibrationPreviewKey();
+  if (state.calibrationDismissedKey && state.calibrationDismissedKey === key) {
+    banner.classList.add('hidden');
+    return;
+  }
+  const summary = document.getElementById('calibrationBannerSummary');
+  if (summary) summary.textContent = p.summary || '根据人工校正自动优化检测项权重';
+  const meta = document.getElementById('calibrationBannerMeta');
+  if (meta) meta.textContent = `预计可自动重新归类其余 ${Number(p.changed_total || 0)} 张素材`;
+  banner.classList.remove('hidden');
+}
+
+function renderCalibrationPreviewModal() {
+  const body = document.getElementById('calibrationPreviewBody');
+  if (!body) return;
+  const p = calibrationPreview;
+  if (!calibrationIsCurrent() || !p?.ready) {
+    body.innerHTML = '<p class="muted">暂无可用校准建议。</p>';
+    return;
+  }
+  const pills = Object.entries(p.transitions || {}).length
+    ? Object.entries(p.transitions || {}).map(([key, n]) => {
+      const label = String(key).split('->').map((part) => calibrationStatusLabel(part.trim())).join(' → ');
+      return `<span class="transition-pill" title="${escapeHtml(key)}">${escapeHtml(label)} ×${Number(n) || 0}</span>`;
+    }).join('')
+    : '<span class="muted">预计状态无变化</span>';
+  const samples = (Array.isArray(p.sample_changes) ? p.sample_changes : []).map((sc) => {
+    const name = sc.filename || `#${sc.asset_id}`;
+    const thumb = withToken(`/api/v1/assets/${sc.asset_id}/thumb`);
+    return `<div class="calibration-sample-card">
+      <img src="${escapeHtml(thumb)}" alt="${escapeHtml(name)}" loading="lazy">
+      <div class="calibration-sample-info">
+        <strong title="${escapeHtml(name)}">${escapeHtml(name)}</strong>
+        <div class="calibration-sample-status">
+          <span class="badge badge-${escapeHtml(sc.old_status || 'pending')}">${escapeHtml(calibrationStatusLabel(sc.old_status))}</span>
+          <span>→</span>
+          <span class="badge badge-${escapeHtml(sc.new_status || 'pending')}">${escapeHtml(calibrationStatusLabel(sc.new_status))}</span>
+        </div>
+        <span>分数 ${Number(sc.old_score) || 0} → ${Number(sc.new_score) || 0}${sc.new_reason_tag ? ` · ${escapeHtml(sc.new_reason_tag)}` : ''}</span>
+        <span>${sc.media_type === 'video' ? '视频' : '图片'}</span>
+      </div>
+    </div>`;
+  }).join('');
+  body.innerHTML = `
+    <p class="calibration-summary">${escapeHtml(p.summary || '')}</p>
+    <div class="calibration-metrics">
+      <span>人工保留 ${Number(p.manual_kept_count || 0)} 项</span>
+      <span>人工过滤 ${Number(p.manual_filtered_count || 0)} 项</span>
+      <span>预计重新归类 ${Number(p.changed_total || 0)} 项</span>
+    </div>
+    <div class="transition-pills">${pills}</div>
+    ${samples ? `<div class="calibration-samples">${samples}</div>` : '<div class="muted">暂无示例素材</div>'}`;
+}
+
+function openCalibrationPreviewModal() {
+  if (!calibrationIsCurrent() || !calibrationPreview?.ready) return;
+  renderCalibrationPreviewModal();
+  document.getElementById('calibrationPreviewModal')?.classList.remove('hidden');
+}
+
+function emitRuleReplaced(rule) {
+  if (!rule) return;
+  state.activeRule = rule;
+  emit('active-rule-replaced', rule);
+  emit('ruleset-rerouted', rule);
+}
+
+async function applyCalibrationFromBanner() {
+  const src = currentSource();
+  if (!src || calibrationApplyBusy || !calibrationIsCurrent() || !calibrationPreview?.ready) return;
+  calibrationApplyBusy = true;
+  const btns = [...document.querySelectorAll('#calibrationApplyBtn, #calibrationPreviewConfirmBtn')];
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    const res = await api('/api/v1/active-rule/calibration/apply', {
+      method: 'POST',
+      body: { source_id: src.id },
+    });
+    if (res?.rule_set) emitRuleReplaced(res.rule_set);
+    document.getElementById('calibrationPreviewModal')?.classList.add('hidden');
+    calibrationPreview = null;
+    calibrationContext = null;
+    calibrationSeq++;
+    state.calibrationDismissedKey = '';
+    renderCalibrationBanner();
+    const changed = res?.changed_total != null ? `，自动重新归类 ${Number(res.changed_total)} 张素材` : '';
+    toast(`已应用自动校准${changed}`, 'success');
+  } catch (err) {
+    toast(`应用自动校准失败: ${err.message}`, 'error');
+  } finally {
+    calibrationApplyBusy = false;
+    btns.forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function resetActiveCalibration() {
+  const src = currentSource();
+  if (!src || calibrationApplyBusy) return;
+  calibrationApplyBusy = true;
+  const btn = document.getElementById('resetCalibrationRuleBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/v1/active-rule/calibration/reset', {
+      method: 'POST',
+      body: { source_id: src.id },
+    });
+    if (res?.rule_set) emitRuleReplaced(res.rule_set);
+    calibrationPreview = null;
+    calibrationContext = null;
+    calibrationSeq++;
+    state.calibrationDismissedKey = '';
+    renderCalibrationBanner();
+    toast('已重置自动校准，恢复基础分流规则', 'success');
+  } catch (err) {
+    toast(`重置自动校准失败: ${err.message}`, 'error');
+  } finally {
+    calibrationApplyBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 export function initGallery() {
+  document.getElementById('calibrationPreviewBtn')?.addEventListener('click', openCalibrationPreviewModal);
+  document.getElementById('calibrationApplyBtn')?.addEventListener('click', () => { applyCalibrationFromBanner(); });
+  document.getElementById('calibrationPreviewConfirmBtn')?.addEventListener('click', () => { applyCalibrationFromBanner(); });
+  document.getElementById('calibrationDismissBtn')?.addEventListener('click', () => {
+    const key = calibrationPreviewKey();
+    if (key) state.calibrationDismissedKey = key;
+    renderCalibrationBanner();
+  });
+  document.getElementById('resetCalibrationRuleBtn')?.addEventListener('click', () => { resetActiveCalibration(); });
   document.getElementById('statusTabs')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-status]');
     if (!btn) return;
@@ -712,10 +919,20 @@ export function initGallery() {
   on('source-changed', () => {
     renderBatchButtons();
     updateCheckFilterOptions();
+    calibrationPreview = null;
+    calibrationContext = null;
+    calibrationSeq++;
+    renderCalibrationBanner();
+    scheduleCalibrationPreview(0);
     loadAssets();
   });
   on('ruleset-changed', () => {
     updateCheckFilterOptions();
+    calibrationPreview = null;
+    calibrationContext = null;
+    calibrationSeq++;
+    renderCalibrationBanner();
+    scheduleCalibrationPreview(0);
     loadAssets();
   });
   on('ruleset-rerouted', () => {

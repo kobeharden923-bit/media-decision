@@ -34,6 +34,7 @@ func main() {
 	token := flag.String("token", "magpie", "magpie token")
 	authToken := flag.String("auth-token", "", "LAN auth token (optional)")
 	requireAuthLocalhost := flag.Bool("require-auth-localhost", false, "require auth token from localhost too")
+	noNotify := flag.Bool("no-notify", false, "disable desktop notifications on task completion")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
@@ -56,6 +57,9 @@ func main() {
 	broker := jobs.NewBroker()
 	previewer := media.NewPreviewer(filepath.Join(*dataDir, "previews"), cfg.PreviewCacheMaxMB)
 	runner := jobs.NewRunner(st, broker, previewer)
+	if !*noNotify {
+		runner.Notify = jobs.SendDesktopNotification
+	}
 	if err := runner.Recover(ctx); err != nil {
 		log.Fatalf("recover tasks: %v", err)
 	}

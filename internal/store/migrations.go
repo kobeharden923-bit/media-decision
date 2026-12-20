@@ -8,7 +8,7 @@ import (
 	"media-decision/internal/protocol"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 var migrationStatements = []string{
 	`CREATE TABLE IF NOT EXISTS settings (
@@ -67,6 +67,7 @@ var migrationStatements = []string{
 		exclude_threshold INTEGER NOT NULL DEFAULT 65,
 		signature TEXT NOT NULL,
 		is_builtin INTEGER NOT NULL DEFAULT 0,
+		routing_config_json TEXT NOT NULL DEFAULT '',
 		created_at TEXT,
 		updated_at TEXT
 	)`,
@@ -147,6 +148,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("migration failed: %w\n%s", err, stmt)
 		}
 	}
+	if err := ensureRoutingConfigColumnTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return err
 	}
@@ -154,6 +158,38 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ensureRoutingConfigColumnTx idempotently adds the v2 routing config column
+// to an existing v1 rule_sets table without touching any existing rows.
+func ensureRoutingConfigColumnTx(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(rule_sets)`)
+	if err != nil {
+		return err
+	}
+	hasColumn := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "routing_config_json" {
+			hasColumn = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if hasColumn {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `ALTER TABLE rule_sets ADD COLUMN routing_config_json TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // seedBuiltinRuleSets ensures the two built-in templates exist when the
@@ -215,6 +251,7 @@ func seedBuiltinRuleSetsTx(ctx context.Context, tx *sql.Tx) error {
 		active.CreatedAt = now
 		active.UpdatedAt = now
 		active.Checks = append([]protocol.Check(nil), builtin.Checks...)
+		active.Routing = cloneRoutingConfig(builtin.Routing)
 		active.Signature = ComputeRuleSetSignature(active)
 		if err := insertRuleSetTx(ctx, tx, &active); err != nil {
 			return fmt.Errorf("seed active rule set: %w", err)
@@ -233,6 +270,7 @@ func builtinRuleSets() []protocol.RuleSet {
 			RejectThreshold:  35,
 			ExcludeThreshold: 65,
 			IsBuiltin:        true,
+			Routing:          &protocol.RoutingConfig{Mode: protocol.RoutingModeWeighted},
 			Checks: []protocol.Check{
 				{ID: "matches_brief", Name: "matches_brief", Label: "核心匹配", Type: protocol.CheckTypeYesNo, Enabled: true},
 				{ID: "is_phone_screenshot", Name: "is_phone_screenshot", Label: "是否为手机系统截屏（含状态栏/界面元素）而非拍摄屏幕或普通照片", Type: protocol.CheckTypeYesNo, Enabled: true},

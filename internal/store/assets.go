@@ -346,3 +346,30 @@ func (s *Store) CountPendingAssetsForTask(ctx context.Context, source, sig strin
 	e := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*)`+from+` WHERE `+where, args...).Scan(&n)
 	return n, e
 }
+
+// GetAssetsByIDs batch-loads asset metadata for the given ids.
+func (s *Store) GetAssetsByIDs(ctx context.Context, ids []int64) (map[int64]protocol.Asset, error) {
+	out := map[int64]protocol.Asset{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		ph[i] = "?"
+		args[i] = id
+	}
+	rows, e := s.readDB.QueryContext(ctx, `SELECT `+assetCols+` FROM assets a WHERE a.id IN (`+strings.Join(ph, ",")+`)`, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		a, e := scanAsset(rows)
+		if e != nil {
+			return nil, e
+		}
+		out[a.ID] = *a
+	}
+	return out, rows.Err()
+}

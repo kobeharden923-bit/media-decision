@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"math"
+	"errors"
+	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
-	"strings"
 )
 
 func scanDecision(sc interface{ Scan(...any) error }) (*protocol.Decision, error) {
@@ -145,8 +145,21 @@ func (s *Store) RerouteByRuleSet(ctx context.Context, oldSig string, rs protocol
 	now := protocol.NowISO()
 	for _, d := range all {
 		if oldSig != rs.Signature {
-			// Drop any stale row already holding the target signature for
-			// this asset so the UPDATE below cannot hit UNIQUE(asset_id, rule_signature).
+			// If the target signature already has a manual override for this
+			// asset, preserve it untouched and drop the redundant old row.
+			var targetManualID int64
+			findErr := tx.QueryRowContext(ctx, `SELECT id FROM decisions WHERE asset_id=? AND rule_signature=? AND manual_override=1 AND id<>? LIMIT 1`, d.AssetID, rs.Signature, d.ID).Scan(&targetManualID)
+			if findErr == nil {
+				if _, e = tx.ExecContext(ctx, `DELETE FROM decisions WHERE id=?`, d.ID); e != nil {
+					return e
+				}
+				continue
+			}
+			if !errors.Is(findErr, sql.ErrNoRows) {
+				return findErr
+			}
+			// Drop any stale non-manual row already holding the target
+			// signature so the UPDATE below cannot hit UNIQUE(asset_id, rule_signature).
 			if _, e = tx.ExecContext(ctx, `DELETE FROM decisions WHERE asset_id=? AND rule_signature=? AND id<>?`, d.AssetID, rs.Signature, d.ID); e != nil {
 				return e
 			}
@@ -160,7 +173,16 @@ func (s *Store) RerouteByRuleSet(ctx context.Context, oldSig string, rs protocol
 			}
 			continue
 		}
-		status, score, reason := route(rs, d.Scores)
+		if d.Status == protocol.StatusError || len(d.Scores) == 0 {
+			// Preserve error decisions as errors instead of routing empty
+			// scores into a misleading filtered status.
+			_, e = tx.ExecContext(ctx, `UPDATE decisions SET status='error',rule_set_id=?,rule_signature=?,updated_at=? WHERE id=?`, rs.ID, rs.Signature, now, d.ID)
+			if e != nil {
+				return e
+			}
+			continue
+		}
+		status, score, reason := decision.ApplyRoutingRule(rs, d.Scores)
 		_, e = tx.ExecContext(ctx, `UPDATE decisions SET status=?,match_score=?,reason_tag=?,rule_set_id=?,rule_signature=?,updated_at=? WHERE id=?`, status, score, reason, rs.ID, rs.Signature, now, d.ID)
 		if e != nil {
 			return e
@@ -168,52 +190,22 @@ func (s *Store) RerouteByRuleSet(ctx context.Context, oldSig string, rs protocol
 	}
 	return tx.Commit()
 }
-func route(rs protocol.RuleSet, scores map[string]float64) (string, int, string) {
-	var p *protocol.Check
-	for i := range rs.Checks {
-		if rs.Checks[i].Enabled && rs.Checks[i].Name == "matches_brief" {
-			p = &rs.Checks[i]
-			break
+
+// ListDecisionsBySourceAndSignature returns all decisions for one source and
+// rule signature, ordered deterministically by asset id.
+func (s *Store) ListDecisionsBySourceAndSignature(ctx context.Context, sourceID, sig string) ([]protocol.Decision, error) {
+	rows, e := s.readDB.QueryContext(ctx, `SELECT `+decisionCols+` FROM decisions WHERE source_id=? AND rule_signature=? ORDER BY asset_id ASC, id ASC`, sourceID, sig)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []protocol.Decision{}
+	for rows.Next() {
+		d, e := scanDecision(rows)
+		if e != nil {
+			return nil, e
 		}
+		out = append(out, *d)
 	}
-	if p == nil {
-		for i := range rs.Checks {
-			if rs.Checks[i].Enabled && rs.Checks[i].Type != "exclude" {
-				p = &rs.Checks[i]
-				break
-			}
-		}
-	}
-	if p == nil && len(rs.Checks) > 0 {
-		p = &rs.Checks[0]
-	}
-	raw := 0.0
-	if p != nil {
-		raw = scores[p.Name]
-	}
-	score := int(math.Round(raw))
-	if p != nil && p.Type == protocol.CheckTypeScore {
-		score = int(math.Round(raw * 25))
-	}
-	top := 0.0
-	tag := ""
-	for _, c := range rs.Checks {
-		if c.Enabled && c.Type == protocol.CheckTypeExclude && scores[c.Name] > top {
-			top = scores[c.Name]
-			tag = c.Tag
-			if tag == "" {
-				tag = strings.ToUpper(c.Name)
-			}
-		}
-	}
-	if score >= rs.KeepThreshold && top < float64(rs.ExcludeThreshold-5) {
-		return protocol.StatusKept, score, "HIGH MATCH"
-	}
-	if score <= rs.RejectThreshold || top >= float64(rs.ExcludeThreshold) {
-		if top >= float64(rs.ExcludeThreshold-20) && tag != "" {
-			return protocol.StatusFiltered, score, tag
-		}
-		return protocol.StatusFiltered, score, "OFF-BRIEF"
-	}
-	return protocol.StatusReview, score, "BORDERLINE"
+	return out, rows.Err()
 }

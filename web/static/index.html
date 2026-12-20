@@ -127,6 +127,20 @@
             <h2>当前检测项与规则</h2>
             <span id="workingRuleDirtyBadge" class="badge badge-amber hidden">未应用</span>
           </div>
+          <div class="routing-control-row">
+            <label>分流策略
+              <select id="routingModeSelect" title="多检测项分流策略（修改后立即重算分流，不触发重新推理）">
+                <option value="weighted">综合加权（推荐）</option>
+                <option value="or">宽松召回 OR</option>
+                <option value="and">严格匹配 AND</option>
+                <option value="primary">仅核心匹配</option>
+              </select>
+            </label>
+            <div id="calibrationRuleBadge" class="calibration-rule-badge hidden">
+              <span id="calibrationRuleBadgeText"></span>
+              <button id="resetCalibrationRuleBtn" class="btn btn-mini" type="button">重置校准</button>
+            </div>
+          </div>
           <div class="form-grid compact">
             <label>Brief（筛选需求）
               <textarea id="ruleSetBrief" rows="3" placeholder="例如：手机截屏；保留清晰可读的界面截图"></textarea>
@@ -208,6 +222,19 @@
             <input id="checkFilterMin" type="number" step="1" min="0" max="100" placeholder="最低分">
             <button id="applyCheckFilterBtn" class="btn btn-mini btn-primary" type="button">应用</button>
             <button id="clearCheckFilterBtn" class="btn btn-mini" type="button">清除</button>
+          </div>
+        </div>
+
+        <div id="calibrationBanner" class="calibration-banner hidden" role="status">
+          <div class="calibration-banner-text">
+            <strong>自动校准建议</strong>
+            <span id="calibrationBannerSummary"></span>
+            <small id="calibrationBannerMeta"></small>
+          </div>
+          <div class="calibration-banner-actions">
+            <button id="calibrationPreviewBtn" class="btn btn-mini" type="button">预览变动</button>
+            <button id="calibrationApplyBtn" class="btn btn-mini btn-primary" type="button">一键应用</button>
+            <button id="calibrationDismissBtn" class="btn btn-mini" type="button">暂不</button>
           </div>
         </div>
 
@@ -354,6 +381,20 @@
         <aside id="previewSidebar" class="preview-sidebar">
           <div id="previewSidebarBody" class="preview-sidebar-body"></div>
         </aside>
+      </div>
+    </div>
+  </div>
+
+  <div id="calibrationPreviewModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="自动校准预览">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2>自动校准预览</h2>
+        <button class="icon-btn modal-close" data-close="calibrationPreviewModal" type="button">✕</button>
+      </div>
+      <div id="calibrationPreviewBody" class="modal-body calibration-preview-body"></div>
+      <div class="calibration-preview-foot">
+        <button id="calibrationPreviewCancelBtn" class="btn btn-ghost" data-close="calibrationPreviewModal" type="button">取消</button>
+        <button id="calibrationPreviewConfirmBtn" class="btn btn-primary" type="button">确认一键应用</button>
       </div>
     </div>
   </div>

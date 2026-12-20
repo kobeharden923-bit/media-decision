@@ -13,6 +13,29 @@ function numOr(v, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+const ROUTING_MODES = ['weighted', 'or', 'and', 'primary'];
+
+function normalizeRoutingMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'auto' || m === '') return 'weighted';
+  return ROUTING_MODES.includes(m) ? m : 'weighted';
+}
+
+function normalizeRouting(routing) {
+  const out = { mode: normalizeRoutingMode(routing?.mode) };
+  if (routing?.calibration) out.calibration = clone(routing.calibration);
+  return out;
+}
+
+function routingModeLabel(mode) {
+  return ({
+    weighted: '综合加权',
+    or: '宽松召回 OR',
+    and: '严格匹配 AND',
+    primary: '仅核心匹配',
+  })[normalizeRoutingMode(mode)] || '综合加权';
+}
+
 function blankWorkingRule() {
   return {
     id: state.activeRule?.id || '',
@@ -22,6 +45,7 @@ function blankWorkingRule() {
     keep_threshold: 75,
     reject_threshold: 35,
     exclude_threshold: 65,
+    routing: { mode: 'weighted' },
     signature: '',
   };
 }
@@ -35,6 +59,7 @@ function ensureWorkingRule() {
   state.workingRule.keep_threshold = numOr(state.workingRule.keep_threshold, 75);
   state.workingRule.reject_threshold = numOr(state.workingRule.reject_threshold, 35);
   state.workingRule.exclude_threshold = numOr(state.workingRule.exclude_threshold, 65);
+  state.workingRule.routing = normalizeRouting(state.workingRule.routing);
   return state.workingRule;
 }
 
@@ -48,6 +73,7 @@ function ruleContentSnapshot(rs) {
     keep_threshold: numOr(rs?.keep_threshold, 75),
     reject_threshold: numOr(rs?.reject_threshold, 35),
     exclude_threshold: numOr(rs?.exclude_threshold, 65),
+    routing: normalizeRouting(rs?.routing),
     checks: (Array.isArray(rs?.checks) ? rs.checks : []).map((c) => ({
       name: String(c.name || '').trim(),
       label: String(c.label || '').trim(),
@@ -174,9 +200,9 @@ function renderChecksList() {
       const disabledCls = c.enabled === false ? ' disabled' : '';
       const type = c.type || 'yesno';
       const typeOpts = [
-        ['yesno', '是非 yesno'],
-        ['score', '评分 score'],
-        ['exclude', '排除 exclude'],
+        ['yesno', '是非'],
+        ['score', '评分'],
+        ['exclude', '排除'],
       ].map(([v, label]) => `<option value="${v}"${type === v ? ' selected' : ''}>${label}</option>`).join('');
       const tagInput = type === 'exclude'
         ? `<input class="check-tag" data-field="tag" data-idx="${idx}" value="${escapeHtml(c.tag || '')}" placeholder="排除标签，如 MOIRE（大写，≤12 字符）" autocomplete="off">`
@@ -185,11 +211,11 @@ function renderChecksList() {
         <input type="checkbox" data-field="enabled" data-idx="${idx}" ${c.enabled === false ? '' : 'checked'} title="启用/停用">
         <div class="check-main">
           <div class="check-line">
-            <input class="check-label" data-field="label" data-idx="${idx}" value="${escapeHtml(c.label || '')}" placeholder="中文说明 / label" autocomplete="off">
+            <textarea class="check-label" rows="2" data-field="label" data-idx="${idx}" placeholder="中文说明 / label" title="${escapeHtml(c.label || '')}">${escapeHtml(c.label || '')}</textarea>
           </div>
           <div class="check-line">
-            <input class="check-name" data-field="name" data-idx="${idx}" value="${escapeHtml(c.name || '')}" placeholder="snake_case" autocomplete="off">
-            <select data-field="type" data-idx="${idx}" title="检测项类型">${typeOpts}</select>
+            <input class="check-name" data-field="name" data-idx="${idx}" value="${escapeHtml(c.name || '')}" placeholder="snake_case" title="${escapeHtml(c.name || '')}" autocomplete="off">
+            <select class="check-type" data-field="type" data-idx="${idx}" title="检测项类型（是非 yesno / 评分 score / 排除 exclude）">${typeOpts}</select>
           </div>
           ${tagInput}
         </div>
@@ -211,10 +237,15 @@ function renderGeneratedPreview() {
     return;
   }
   box.classList.remove('hidden');
+  const recommendedMode = normalizeRoutingMode(state.generatedRoutingMode || 'weighted');
   box.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
       <strong>候选检测项（${list.length}）</strong>
       <button class="btn btn-mini" type="button" data-gen-action="dismiss">关闭</button>
+    </div>
+    <div class="generated-routing" style="display:flex;align-items:center;gap:5px;margin-bottom:5px;font-size:10px;color:var(--text-secondary);">
+      <span class="badge badge-muted">推荐分流</span>
+      <span>${escapeHtml(routingModeLabel(recommendedMode))}（${escapeHtml(recommendedMode)}）</span>
     </div>
     ${list.map((c) => `<div class="cand-item">
       <span class="badge badge-muted">${escapeHtml(c.type)}</span>
@@ -225,6 +256,25 @@ function renderGeneratedPreview() {
       <button class="btn btn-mini btn-soft" type="button" data-gen-action="replace">替换当前检测项</button>
       <button class="btn btn-mini" type="button" data-gen-action="append">追加到列表</button>
     </div>`;
+}
+
+function renderRoutingControls() {
+  const rs = ensureWorkingRule();
+  const sel = document.getElementById('routingModeSelect');
+  if (sel) sel.value = normalizeRoutingMode(rs.routing?.mode);
+  const badge = document.getElementById('calibrationRuleBadge');
+  const text = document.getElementById('calibrationRuleBadgeText');
+  const cal = state.activeRule?.routing?.calibration;
+  if (!badge || !text) return;
+  if (cal) {
+    const n = Number(cal.manual_kept_count || 0) + Number(cal.manual_filtered_count || 0);
+    badge.classList.remove('hidden');
+    text.textContent = `已按 ${n} 次校正自动优化`;
+    badge.title = cal.summary || '';
+  } else {
+    badge.classList.add('hidden');
+    badge.removeAttribute('title');
+  }
 }
 
 export function renderRulesets() {
@@ -238,6 +288,7 @@ export function renderRulesets() {
   if (keep) keep.value = rs.keep_threshold;
   if (reject) reject.value = rs.reject_threshold;
   if (exclude) exclude.value = rs.exclude_threshold;
+  renderRoutingControls();
   renderChecksList();
   renderRatio();
   renderGeneratedPreview();
@@ -281,6 +332,10 @@ function applyGenerated(mode) {
   const incoming = list.map(sanitizeIncomingCandidate);
   if (mode === 'replace') {
     rs.checks = incoming.slice(0, 8);
+    rs.routing = normalizeRouting({
+      ...(rs.routing || {}),
+      mode: normalizeRoutingMode(state.generatedRoutingMode || 'weighted'),
+    });
   } else {
     const existing = new Set(rs.checks.map((c) => c.name));
     for (const c of incoming) {
@@ -294,6 +349,7 @@ function applyGenerated(mode) {
     }
   }
   state.generatedCandidates = null;
+  state.generatedRoutingMode = null;
   markWorkingDirty(true);
   renderRulesets();
 }
@@ -340,6 +396,7 @@ async function runActiveReroute() {
         draft.keep_threshold = updated.keep_threshold;
         draft.reject_threshold = updated.reject_threshold;
         draft.exclude_threshold = updated.exclude_threshold;
+        draft.routing = normalizeRouting(updated.routing || draft.routing);
         state.thresholdDirty = false;
       }
     }
@@ -361,6 +418,35 @@ function scheduleReroute() {
   rerouteTimer = setTimeout(runActiveReroute, 420);
 }
 
+async function changeRoutingMode(mode) {
+  cancelPendingReroute();
+  if (rerouting) return;
+  const normalizedMode = normalizeRoutingMode(mode);
+  const activeSigBefore = state.activeRule?.signature || '';
+  rerouting = true;
+  try {
+    const res = await api('/api/v1/active-rule/reroute', {
+      method: 'POST',
+      body: { routing_mode: normalizedMode, clear_calibration: true },
+    });
+    const updated = res?.rule_set;
+    if (!updated || !updated.signature) throw new Error('服务器未返回更新后的当前规则');
+    if (state.activeRule?.signature && state.activeRule.signature !== activeSigBefore) return;
+    state.activeRule = clone(updated);
+    state.workingRule = clone(updated);
+    state.workingDirty = false;
+    state.thresholdDirty = false;
+    renderRulesets();
+    emit('ruleset-rerouted', updated);
+    toast(`分流策略已切换为「${routingModeLabel(normalizedMode)}」`, 'success');
+  } catch (err) {
+    toast(`切换分流策略失败: ${err.message}`, 'error');
+    renderRulesets();
+  } finally {
+    rerouting = false;
+  }
+}
+
 function buildWorkingPayload(rs, nameOverride) {
   return {
     name: nameOverride || rs.name || '当前筛选规则',
@@ -376,6 +462,7 @@ function buildWorkingPayload(rs, nameOverride) {
     keep_threshold: numOr(rs.keep_threshold, 75),
     reject_threshold: numOr(rs.reject_threshold, 35),
     exclude_threshold: numOr(rs.exclude_threshold, 65),
+    routing: normalizeRouting(rs.routing),
   };
 }
 
@@ -431,6 +518,7 @@ export async function loadActiveRule(notify = true) {
   state.thresholdDirty = false;
   state.checksUndoStack = [];
   state.generatedCandidates = null;
+  state.generatedRoutingMode = null;
   if (state.ruleSets.length && !state.ruleSets.some((r) => r.id === state.selectedTemplateId)) {
     const match = state.ruleSets.find((r) => ruleContentSnapshot(r) === ruleContentSnapshot(state.workingRule));
     const preferred = match || state.ruleSets.find((r) => r.id === 'builtin-phone-screenshot') || state.ruleSets[0];
@@ -466,12 +554,14 @@ async function selectTemplate(id) {
     keep_threshold: numOr(tpl.keep_threshold, 75),
     reject_threshold: numOr(tpl.reject_threshold, 35),
     exclude_threshold: numOr(tpl.exclude_threshold, 65),
+    routing: normalizeRouting(tpl.routing),
     signature: '',
   };
   state.workingDirty = false;
   state.thresholdDirty = false;
   state.checksUndoStack = [];
   state.generatedCandidates = null;
+  state.generatedRoutingMode = null;
   renderRulesets();
   const applied = await applyWorkingRule({ silent: true });
   if (!applied) {
@@ -567,8 +657,9 @@ async function generateChecks() {
     const checks = Array.isArray(res?.checks) ? res.checks : [];
     if (!checks.length) throw new Error('模型没有返回可用检测项');
     state.generatedCandidates = checks;
+    state.generatedRoutingMode = normalizeRoutingMode(res?.routing_mode || 'weighted');
     renderGeneratedPreview();
-    toast(`已生成 ${checks.length} 个候选检测项，请选择替换或追加`, 'success');
+    toast(`已生成 ${checks.length} 个候选检测项（推荐分流：${routingModeLabel(state.generatedRoutingMode)}），请选择替换或追加`, 'success');
   } catch (err) {
     toast(`生成检测项失败: ${err.message}`, 'error');
   } finally {
@@ -711,5 +802,28 @@ export function initRulesets() {
     deleteTemplate().catch((err) => toast(`删除模板失败: ${err.message}`, 'error'));
   });
 
+  document.getElementById('routingModeSelect')?.addEventListener('change', (e) => {
+    const mode = normalizeRoutingMode(e.target.value);
+    const rs = ensureWorkingRule();
+    rs.routing = normalizeRouting({ ...(rs.routing || {}), mode });
+    delete rs.routing.calibration;
+    if (state.workingDirty || state.thresholdDirty) {
+      markWorkingDirty(true);
+      renderRoutingControls();
+      return;
+    }
+    renderRoutingControls();
+    changeRoutingMode(mode).catch((err) => toast(`切换分流策略失败: ${err.message}`, 'error'));
+  });
+  on('active-rule-replaced', (rule) => {
+    if (!rule) return;
+    cancelPendingReroute();
+    state.activeRule = clone(rule);
+    if (!state.workingDirty && !state.thresholdDirty) {
+      state.workingRule = clone(rule);
+      state.checksUndoStack = [];
+    }
+    renderRulesets();
+  });
   on('render-ruleset', renderRulesets);
 }

@@ -1,7 +1,7 @@
 import { state, on, emit, resolveConfirm, toast } from './state.js';
 import { initSources, loadSources } from './sources.js';
 import { initRulesets, loadRuleSets, loadActiveRule, renderRulesets } from './rulesets.js';
-import { initGallery, loadAssets, updateCheckFilterOptions } from './gallery.js';
+import { initGallery, loadAssets, updateCheckFilterOptions, scheduleCalibrationPreview } from './gallery.js';
 import { initInspector, closePreview } from './inspector.js';
 import { initTasks, loadTasks, renderTaskUI, connectSSE } from './tasks.js';
 import { initCleanup, openCleanupModal } from './cleanup.js';
@@ -27,7 +27,7 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    for (const id of ['cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'confirmModal', 'previewModal']) {
+    for (const id of ['cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'calibrationPreviewModal', 'confirmModal', 'previewModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {
         if (id === 'previewModal') closePreview();
@@ -84,6 +84,7 @@ async function bootstrap() {
   if (state.currentSourceId) {
     await loadTasks();
     await loadAssets();
+    scheduleCalibrationPreview(0);
   }
   // Keep task UI in sync when switching sources/rulesets.
   on('source-changed', () => renderTaskUI());
