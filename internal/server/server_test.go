@@ -2153,3 +2153,140 @@ func TestCreateTaskScopeAssetIDsForceOnlyRescreensSelectedAssets(t *testing.T) {
 		t.Fatalf("unselected asset old decision should remain intact: %+v", oldDetail)
 	}
 }
+
+func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	ctx := context.Background()
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "mob-cancel", Name: "mob-cancel", Kind: protocol.SourceKindMobile}); err != nil {
+		t.Fatal(err)
+	}
+	seedAsset := func(key string) int64 {
+		t.Helper()
+		id, err := e.st.UpsertAsset(ctx, "mob-cancel", protocol.AssetInput{
+			AssetKey: key, RelPath: "DCIM/" + key, Filename: key,
+			MediaType: protocol.MediaTypeImage, Size: 10, Fingerprint: "fp-" + key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	assetID := seedAsset("IMG_1001.JPG")
+	asset2ID := seedAsset("IMG_1002.JPG")
+	rs, err := e.st.GetActiveRule(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldSig = "old-cancel-sig"
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: rs.ID, RuleSignature: rs.Signature,
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusKept, MatchScore: intPtr(91),
+		Scores: map[string]float64{"matches_brief": 91}, ReasonTag: "HIGH MATCH",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: "old-template", RuleSignature: oldSig,
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusReview, MatchScore: intPtr(55),
+		Scores: map[string]float64{"matches_brief": 55},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	createIntent := func(assetID int64, key string) int64 {
+		t.Helper()
+		if err := e.st.CreateDeleteIntent(ctx, &protocol.DeleteIntent{
+			SourceID: "mob-cancel", AssetID: assetID, AssetKey: key, Reason: "mobile-cleanup",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		list, err := e.st.ListDeleteIntents(ctx, "mob-cancel", protocol.IntentStatePending)
+		if err != nil || len(list) == 0 {
+			t.Fatalf("pending list: %+v err=%v", list, err)
+		}
+		for _, it := range list {
+			if it.AssetID == assetID {
+				return it.ID
+			}
+		}
+		t.Fatalf("pending intent for asset %d not found", assetID)
+		return 0
+	}
+	intentID := createIntent(assetID, "IMG_1001.JPG")
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec := e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/delete-intents/%d/cancel", "mob-cancel", intentID), nil, nil)
+	mustStatus(t, rec, 200)
+	var res struct {
+		OK           bool   `json:"ok"`
+		IntentID     int64  `json:"intent_id"`
+		AssetID      int64  `json:"asset_id"`
+		AssetKey     string `json:"asset_key"`
+		Status       string `json:"status"`
+		PendingCount int    `json:"pending_count"`
+	}
+	decodeJSONBody(t, rec, &res)
+	if !res.OK || res.IntentID != intentID || res.AssetID != assetID || res.AssetKey != "IMG_1001.JPG" ||
+		res.Status != protocol.StatusPending || res.PendingCount != 0 {
+		t.Fatalf("cancel response mismatch: %+v", res)
+	}
+	if _, err := e.st.GetDecision(ctx, assetID, rs.Signature); err != store.ErrNotFound {
+		t.Fatalf("active decision should be reset/deleted, got %v", err)
+	}
+	if old, err := e.st.GetDecision(ctx, assetID, oldSig); err != nil || old.Status != protocol.StatusReview || old.MatchScore == nil || *old.MatchScore != 55 {
+		t.Fatalf("historical decision must remain: %+v err=%v", old, err)
+	}
+	if list, err := e.st.ListDeleteIntents(ctx, "mob-cancel", protocol.IntentStatePending); err != nil || len(list) != 0 {
+		t.Fatalf("pending intents after cancel: %+v err=%v", list, err)
+	}
+
+	evs := waitForEvents(t, col, 2*time.Second, func(ev []protocol.SSEEvent) bool {
+		return len(eventsOfType(ev, "delete_intents.changed", "mob-cancel")) >= 1 &&
+			len(eventsOfType(ev, "decision.updated", "mob-cancel")) >= 1
+	})
+	changed := eventsOfType(evs, "delete_intents.changed", "mob-cancel")[0]
+	changedData := eventDataObject(t, changed)
+	if changedData["source_id"] != "mob-cancel" || int(changedData["pending_count"].(float64)) != 0 {
+		t.Fatalf("delete_intents.changed payload: %+v", changedData)
+	}
+	updated := eventsOfType(evs, "decision.updated", "mob-cancel")[0]
+	if updated.AssetID != assetID || updated.Decision == nil {
+		t.Fatalf("decision.updated event missing decision/asset: %+v", updated)
+	}
+	d := updated.Decision
+	if d.AssetID != assetID || d.SourceID != "mob-cancel" || d.RuleSetID != rs.ID || d.RuleSignature != rs.Signature ||
+		d.Status != protocol.StatusPending || d.MatchScore != nil || d.ReasonTag != "" || d.ManualOverride ||
+		d.Scores == nil || len(d.Scores) != 0 {
+		t.Fatalf("decision.updated pending payload mismatch: %+v", d)
+	}
+	// Asset detail now exposes pending with no active decision.
+	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_signature=%s", assetID, rs.Signature), nil, nil)
+	mustStatus(t, rec, 200)
+	var detail protocol.Asset
+	decodeJSONBody(t, rec, &detail)
+	if detail.Status != protocol.StatusPending || detail.Decision != nil {
+		t.Fatalf("asset should be pending after cancel: %+v", detail)
+	}
+
+	// 404: unknown intent.
+	rec = e.do("POST", "/api/v1/mobile/mob-cancel/delete-intents/999999/cancel", nil, nil)
+	mustStatus(t, rec, 404)
+	// 409: non-pending intent.
+	intent2 := createIntent(asset2ID, "IMG_1002.JPG")
+	if err := e.st.ResolveDeleteIntent(ctx, intent2, protocol.IntentStateFailed, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.do("POST", fmt.Sprintf("/api/v1/mobile/%s/delete-intents/%d/cancel", "mob-cancel", intent2), nil, nil)
+	mustStatus(t, rec, 409)
+	// 400: invalid intent id and non-mobile source.
+	rec = e.do("POST", "/api/v1/mobile/mob-cancel/delete-intents/not-a-number/cancel", nil, nil)
+	mustStatus(t, rec, 400)
+	if err := e.st.CreateSource(ctx, &protocol.Source{ID: "local-cancel", Name: "local-cancel", Kind: protocol.SourceKindLocal, RootPath: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	rec = e.do("POST", "/api/v1/mobile/local-cancel/delete-intents/1/cancel", nil, nil)
+	mustStatus(t, rec, 400)
+}
+
+func intPtr(v int) *int { return &v }

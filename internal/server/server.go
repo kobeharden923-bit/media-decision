@@ -178,6 +178,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/mobile/{source_id}/streams/{stream_id}", s.handleMobileStreamPush)
 	mux.HandleFunc("GET /api/v1/mobile/{source_id}/delete-intents", s.handleListDeleteIntents)
 	mux.HandleFunc("POST /api/v1/mobile/{source_id}/delete-intents/ack", s.handleMobileAck)
+	mux.HandleFunc("POST /api/v1/mobile/{source_id}/delete-intents/{intent_id}/cancel", s.handleMobileCancelDeleteIntent)
 
 	// Settings & proxy
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)

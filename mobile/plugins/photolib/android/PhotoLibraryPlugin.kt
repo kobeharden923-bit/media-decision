@@ -13,6 +13,8 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -406,12 +408,35 @@ class PhotoLibraryPlugin : MyGoPlugin {
     private fun imageFrame(ctx: Context, uri: Uri, maxWidth: Int): String {
         var bitmap: Bitmap? = null
         try {
-            bitmap = if (Build.VERSION.SDK_INT >= 29) {
-                loadThumbnailApi29(ctx, uri, maxWidth)
+            if (Build.VERSION.SDK_INT >= 29) {
+                val thumb = loadThumbnailApi29(ctx, uri, maxWidth)
+                val thumbLongest = maxOf(thumb.width, thumb.height)
+                val minAcceptable = maxOf(64, (maxWidth * 0.6).toInt())
+                var useFallback = false
+                if (thumbLongest < minAcceptable) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    try {
+                        ctx.contentResolver.openInputStream(uri)?.use {
+                            BitmapFactory.decodeStream(it, null, bounds)
+                        }
+                    } catch (_: Exception) {
+                        // If original dimensions cannot be probed keep the thumbnail.
+                    }
+                    val originalLongest = maxOf(bounds.outWidth, bounds.outHeight)
+                    if (originalLongest > thumbLongest) {
+                        useFallback = true
+                    }
+                }
+                if (useFallback) {
+                    thumb.recycle()
+                    bitmap = decodeSampledBitmap(ctx, uri, maxWidth)
+                } else {
+                    bitmap = thumb
+                }
             } else {
-                decodeSampledBitmap(ctx, uri, maxWidth)
+                bitmap = decodeSampledBitmap(ctx, uri, maxWidth)
             }
-            return compressJpeg(bitmap)
+            return compressJpeg(bitmap ?: throw IllegalStateException("image unavailable"))
         } finally {
             bitmap?.recycle()
         }
@@ -425,6 +450,19 @@ class PhotoLibraryPlugin : MyGoPlugin {
 
     private fun decodeSampledBitmap(ctx: Context, uri: Uri, maxWidth: Int): Bitmap {
         val resolver = ctx.contentResolver
+        var orientation = ExifInterface.ORIENTATION_NORMAL
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                val exif = ExifInterface(input)
+                orientation = exif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        } catch (_: Exception) {
+            // PNG/WebP or streams without EXIF metadata fall back to normal orientation.
+            orientation = ExifInterface.ORIENTATION_NORMAL
+        }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IllegalStateException("invalid image")
@@ -435,6 +473,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             ?: throw IllegalStateException("image decode failed")
+        var result = decoded
         val longest = maxOf(decoded.width, decoded.height)
         if (longest > maxWidth && longest > 0) {
             val scale = maxWidth.toDouble() / longest
@@ -442,9 +481,32 @@ class PhotoLibraryPlugin : MyGoPlugin {
             val h = maxOf(1, (decoded.height * scale).toInt())
             val scaled = Bitmap.createScaledBitmap(decoded, w, h, true)
             if (scaled !== decoded) decoded.recycle()
-            return scaled
+            result = scaled
         }
-        return decoded
+        return applyExifOrientation(result, orientation)
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.setRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.setRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (transformed !== bitmap) bitmap.recycle()
+        return transformed
     }
 
     private fun videoFrames(ctx: Context, uri: Uri, maxWidth: Int, count: Int): Pair<List<String>, Double> {
@@ -576,7 +638,10 @@ class PhotoLibraryPlugin : MyGoPlugin {
                             line.substring(idx + 1).trim()
                     }
                 }
-                if ((headers["x-stream-token"] ?: "") != token) {
+                val uri = Uri.parse("http://127.0.0.1$target")
+                val headerToken = headers["x-stream-token"] ?: ""
+                val queryToken = uri.getQueryParameter("token") ?: ""
+                if (headerToken != token && queryToken != token) {
                     writeEmptyResponse(output, 403, "Forbidden")
                     return
                 }
@@ -584,7 +649,6 @@ class PhotoLibraryPlugin : MyGoPlugin {
                     writeEmptyResponse(output, 405, "Method Not Allowed")
                     return
                 }
-                val uri = Uri.parse("http://127.0.0.1$target")
                 if (uri.path != "/media") {
                     writeEmptyResponse(output, 404, "Not Found")
                     return
@@ -638,6 +702,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
                         val range = parseRangeHeader(rangeHeader, totalSize)
                         if (range == null) {
                             val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                                "Access-Control-Allow-Origin: *\r\n" +
                                 "Content-Range: bytes */$totalSize\r\n" +
                                 "Connection: close\r\n\r\n"
                             output.write(resp.toByteArray())
@@ -655,6 +720,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
                     sb.append(if (status == 206) "206 Partial Content" else "200 OK")
                     sb.append("\r\n")
                     sb.append("Content-Type: $mimeType\r\n")
+                    sb.append("Access-Control-Allow-Origin: *\r\n")
                     sb.append("Accept-Ranges: bytes\r\n")
                     sb.append("Content-Length: $contentLen\r\n")
                     if (contentRange.isNotEmpty()) sb.append("Content-Range: $contentRange\r\n")
@@ -748,7 +814,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
     }
 
     private fun writeEmptyResponse(output: OutputStream, status: Int, reason: String) {
-        val resp = "HTTP/1.1 $status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        val resp = "HTTP/1.1 $status $reason\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         output.write(resp.toByteArray())
         output.flush()
     }

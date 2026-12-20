@@ -334,6 +334,9 @@ export function connectSSE() {
     scheduleRefresh(200);
     emit('cleanup-refresh');
   });
+  sse.addEventListener('delete_intents.changed', () => {
+    emit('cleanup-refresh');
+  });
   sse.addEventListener('mobile.presence', (e) => {
     try {
       const evt = JSON.parse(e.data);

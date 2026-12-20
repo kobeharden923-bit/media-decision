@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	mp "media-decision/mobileapi/protocol"
@@ -56,6 +57,45 @@ func (b *Bridge) GetPendingDeletes(ctx context.Context) (PendingDeletes, error) 
 		intents = []mp.DeleteIntent{}
 	}
 	return PendingDeletes{SourceID: sourceID, Count: len(intents), Intents: intents}, nil
+}
+
+// CancelDeleteResult is returned when a pending delete intent is cancelled and
+// the asset is reset to pending under the currently active rule signature.
+type CancelDeleteResult struct {
+	OK           bool   `json:"ok"`
+	IntentID     int64  `json:"intent_id"`
+	AssetID      int64  `json:"asset_id"`
+	AssetKey     string `json:"asset_key"`
+	Status       string `json:"status"`
+	PendingCount int    `json:"pending_count"`
+}
+
+// CancelPendingDelete asks the Hub to cancel one pending delete intent and
+// reset that asset to pending for the active rule signature.
+func (b *Bridge) CancelPendingDelete(ctx context.Context, intentID int64) (CancelDeleteResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if intentID <= 0 {
+		return CancelDeleteResult{}, errors.New("invalid intent id")
+	}
+	cfg := b.cfgStore.Get()
+	if strings.TrimSpace(cfg.HubURL) == "" {
+		return CancelDeleteResult{}, errors.New("尚未配置 Hub 地址")
+	}
+	sourceID, err := b.findSourceID(ctx, cfg)
+	if err != nil {
+		return CancelDeleteResult{}, err
+	}
+	if sourceID == "" {
+		return CancelDeleteResult{}, errors.New("尚未找到手机源，请先完成同步")
+	}
+	endpoint := "/api/v1/mobile/" + url.PathEscape(sourceID) + "/delete-intents/" + strconv.FormatInt(intentID, 10) + "/cancel"
+	var res CancelDeleteResult
+	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodPost, endpoint, nil, &res); err != nil {
+		return CancelDeleteResult{}, err
+	}
+	return res, nil
 }
 
 // ExecutePendingDeletes asks the phone to move pending-delete assets to the

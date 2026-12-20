@@ -595,3 +595,46 @@ func (s *Server) handleMobileAck(w http.ResponseWriter, r *http.Request) {
 	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: changedData})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "processed": len(acks)})
 }
+
+func (s *Server) handleMobileCancelDeleteIntent(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("source_id")
+	src, err := s.Store.GetSource(r.Context(), sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if src.Kind != protocol.SourceKindMobile {
+		writeError(w, http.StatusBadRequest, "source is not a mobile source", "invalid_argument")
+		return
+	}
+	intentID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("intent_id")), 10, 64)
+	if err != nil || intentID <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid intent_id", "invalid_argument")
+		return
+	}
+	rs, err := s.Store.GetActiveRule(r.Context())
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	assetID, assetKey, err := s.Store.CancelDeleteIntentAndResetDecision(r.Context(), sourceID, intentID, rs.Signature)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	list, _ := s.Store.ListDeleteIntents(r.Context(), sourceID, protocol.IntentStatePending)
+	pendingCount := len(list)
+	changedData, _ := json.Marshal(map[string]any{"source_id": sourceID, "pending_count": pendingCount})
+	s.publish(protocol.SSEEvent{Type: "delete_intents.changed", SourceID: sourceID, Data: changedData})
+	dec := &protocol.Decision{
+		AssetID: assetID, SourceID: sourceID,
+		RuleSetID: rs.ID, RuleSignature: rs.Signature,
+		Status: protocol.StatusPending, MatchScore: nil, ReasonTag: "",
+		Scores: map[string]float64{}, ManualOverride: false,
+	}
+	s.publish(protocol.SSEEvent{Type: "decision.updated", SourceID: sourceID, AssetID: assetID, Decision: dec})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "intent_id": intentID, "asset_id": assetID, "asset_key": assetKey,
+		"status": protocol.StatusPending, "pending_count": pendingCount,
+	})
+}

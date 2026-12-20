@@ -2447,3 +2447,275 @@ func TestNativeDeviceInfoDefaultNameAndCustomNamePreserved(t *testing.T) {
 		t.Fatalf("direct sync source name mismatch: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+type noStreamPhotoLibrary struct {
+	PhotoLibrary
+}
+
+func TestLocalMediaEndpointAndRangeProxy(t *testing.T) {
+	now := time.Now().Unix()
+	image := NativeAsset{LocalID: "image:501", Filename: "PIC.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 10}
+	video := NativeAsset{LocalID: "video:502", Filename: "CLIP.MP4", AlbumName: "DCIM", MediaType: mp.MediaTypeVideo, Size: 1000, TakenAt: now - 20, Duration: 5}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{image, video}, nil)
+	defer h.lib.Close()
+	videoBytes := make([]byte, 1000)
+	for i := range videoBytes {
+		videoBytes[i] = byte(i % 251)
+	}
+	h.lib.SetMediaData("video:502", videoBytes, "video/mp4")
+
+	// GET /_mobile/local/media-endpoint lazily starts and returns loopback endpoint.
+	req := httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/media-endpoint", nil)
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("media-endpoint code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var ep struct {
+		OK      bool   `json:"ok"`
+		BaseURL string `json:"base_url"`
+		Token   string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil {
+		t.Fatal(err)
+	}
+	if !ep.OK || !strings.HasPrefix(ep.BaseURL, "http://127.0.0.1:") || ep.Token == "" {
+		t.Fatalf("unexpected media endpoint: %+v", ep)
+	}
+	// Lazy cache returns the same endpoint on repeated calls.
+	rec2 := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/media-endpoint", nil))
+	var ep2 struct {
+		OK      bool   `json:"ok"`
+		BaseURL string `json:"base_url"`
+		Token   string `json:"token"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &ep2)
+	if ep2.BaseURL != ep.BaseURL || ep2.Token != ep.Token {
+		t.Fatalf("media endpoint should be cached: %+v vs %+v", ep, ep2)
+	}
+
+	// Direct loopback URL also accepts ?token= query auth and emits CORS header.
+	directReq, err := http.NewRequest(http.MethodGet, ep.BaseURL+"/media?localId=video%3A502&token="+ep.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directResp, err := http.DefaultClient.Do(directReq)
+	if err != nil {
+		t.Fatalf("direct loopback media: %v", err)
+	}
+	directBody, _ := io.ReadAll(directResp.Body)
+	directResp.Body.Close()
+	if directResp.StatusCode != http.StatusOK || !bytes.Equal(directBody, videoBytes) ||
+		directResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("direct loopback response code=%d len=%d cors=%q", directResp.StatusCode, len(directBody), directResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+
+	// GET /_mobile/local/media forwards Range and returns true 206 Partial Content.
+	req = httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/media?id=video%3A502", nil)
+	req.Header.Set("Range", "bytes=20-49")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("media range code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), videoBytes[20:50]) {
+		t.Fatalf("media range body mismatch len=%d", rec.Body.Len())
+	}
+	if rec.Header().Get("Content-Range") != "bytes 20-49/1000" ||
+		rec.Header().Get("Content-Length") != "30" ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "video/mp4") ||
+		rec.Header().Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("media range headers: %+v", rec.Header())
+	}
+
+	// HEAD is forwarded without a body.
+	req = httptest.NewRequest(http.MethodHead, "http://mobile.local/_mobile/local/media?id=video%3A502", nil)
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("Content-Length") != "1000" {
+		t.Fatalf("media HEAD code=%d len=%d headers=%+v", rec.Code, rec.Body.Len(), rec.Header())
+	}
+}
+
+func TestLocalMediaEndpointUnsupportedFallsBackToThumb(t *testing.T) {
+	asset := NativeAsset{LocalID: "image:601", Filename: "FALLBACK.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: time.Now().Unix()}
+	inner := NewMockPhotoLibrary(asset)
+	inner.SetFrames("image:601", [][]byte{[]byte("fallback-thumb-720")}, 0)
+	store, err := NewConfigStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBridge(store, &noStreamPhotoLibrary{PhotoLibrary: inner})
+	proxy := NewHubProxy(b, ui.StaticFS())
+
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/media-endpoint", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unsupported endpoint code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var ep map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &ep); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := ep["ok"].(bool); ok {
+		t.Fatalf("unsupported provider should return ok=false: %+v", ep)
+	}
+
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/media?id=image%3A601", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "fallback-thumb-720" || rec.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("fallback media code=%d body=%q headers=%+v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	reqs := inner.FramesRequests()
+	if len(reqs) == 0 || reqs[len(reqs)-1].MaxWidth != 720 {
+		t.Fatalf("fallback GetLocalThumb should request 720px: %+v", reqs)
+	}
+
+	rec = httptest.NewRecorder()
+	proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "http://mobile.local/_mobile/local/media?id=image%3A601", nil))
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("Content-Length") != "18" {
+		t.Fatalf("fallback HEAD code=%d len=%d headers=%+v", rec.Code, rec.Body.Len(), rec.Header())
+	}
+}
+
+func TestCancelDeleteIntentEndToEndViaProxy(t *testing.T) {
+	now := time.Now().Unix()
+	assets := []NativeAsset{
+		{LocalID: "cancel-1", Filename: "C1.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10},
+		{LocalID: "cancel-2", Filename: "C2.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20},
+	}
+	h := newHarness(t, DefaultConfig(), assets, nil)
+	ctx := context.Background()
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	srcID := h.b.Config().SourceID
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=20", nil, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("list assets: %s", rec.Body.String())
+	}
+	var page mp.AssetPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) != 2 {
+		t.Fatalf("assets: %+v err=%v", page, err)
+	}
+	assetByKey := map[string]mp.Asset{}
+	items := make([]map[string]any, 0, 2)
+	for _, a := range page.Items {
+		assetByKey[a.AssetKey] = a
+		items = append(items, map[string]any{"asset_id": a.ID, "reason": "cancel-e2e"})
+	}
+	rec = callHub(t, h.env.Handler, http.MethodPost, "/api/v1/sources/"+srcID+"/delete-intents", map[string]any{"items": items}, "secret-token")
+	if rec.Code != 201 {
+		t.Fatalf("create intents: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		Intents []mp.DeleteIntent `json:"intents"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || len(created.Intents) != 2 {
+		t.Fatalf("created intents: %+v err=%v", created, err)
+	}
+	first, second := created.Intents[0], created.Intents[1]
+
+	// JSON body cancel.
+	body, _ := json.Marshal(map[string]any{"intent_id": first.ID})
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel via JSON code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var cancelRes CancelDeleteResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelRes); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelRes.OK || cancelRes.IntentID != first.ID || cancelRes.AssetID != first.AssetID ||
+		cancelRes.AssetKey != first.AssetKey || cancelRes.Status != "pending" || cancelRes.PendingCount != 1 {
+		t.Fatalf("cancel JSON result mismatch: %+v", cancelRes)
+	}
+	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/mobile/"+srcID+"/delete-intents?state=pending", nil, "secret-token")
+	var pending []mp.DeleteIntent
+	_ = json.Unmarshal(rec.Body.Bytes(), &pending)
+	if len(pending) != 1 || pending[0].ID != second.ID {
+		t.Fatalf("pending after JSON cancel: %+v", pending)
+	}
+
+	// Query fallback (?intent_id=...) with empty body for old WebView.
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://mobile.local/_mobile/deletes/cancel?intent_id=%d", second.ID), nil)
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel via query code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cancelRes); err != nil {
+		t.Fatal(err)
+	}
+	if !cancelRes.OK || cancelRes.IntentID != second.ID || cancelRes.PendingCount != 0 {
+		t.Fatalf("cancel query result mismatch: %+v", cancelRes)
+	}
+	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/mobile/"+srcID+"/delete-intents?state=pending", nil, "secret-token")
+	pending = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &pending)
+	if len(pending) != 0 {
+		t.Fatalf("pending after query cancel: %+v", pending)
+	}
+
+	// 400 invalid/missing intent id.
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", strings.NewReader("{}"))
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing intent id code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 404 unknown intent.
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", strings.NewReader(`{"intent_id":999999}`))
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown intent code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 409 non-pending intent.
+	a1 := assetByKey["cancel-1"]
+	rec = callHub(t, h.env.Handler, http.MethodPost, "/api/v1/sources/"+srcID+"/delete-intents", map[string]any{"asset_id": a1.ID, "reason": "cancel-conflict"}, "secret-token")
+	if rec.Code != 201 {
+		t.Fatalf("create conflict intent: %s", rec.Body.String())
+	}
+	created.Intents = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	intent3 := created.Intents[0]
+	rec = callHub(t, h.env.Handler, http.MethodPost, "/api/v1/mobile/"+srcID+"/delete-intents/ack", map[string]any{
+		"acks": []map[string]any{{"intent_id": intent3.ID, "asset_key": intent3.AssetKey, "status": "failed", "error": "x"}},
+	}, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("ack conflict intent: %s", rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", strings.NewReader(fmt.Sprintf(`{"intent_id":%d}`, intent3.ID)))
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("non-pending intent code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCancelDeleteIntentProxyMapsHubUnavailableTo502(t *testing.T) {
+	now := time.Now().Unix()
+	asset := NativeAsset{LocalID: "cancel-502", Filename: "C502.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 100, TakenAt: now - 10}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{asset}, func(base *handlerTransport) http.RoundTripper {
+		return rtFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/cancel") {
+				return nil, errors.New("hub down")
+			}
+			return base.RoundTrip(req)
+		})
+	})
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", strings.NewReader(`{"intent_id":123}`))
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("hub unavailable code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

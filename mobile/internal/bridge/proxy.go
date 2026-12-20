@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -190,6 +191,79 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
+	case r.URL.Path == "/_mobile/local/media-endpoint":
+		if r.Method != http.MethodGet {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		if _, ok := p.bridge.lib.(MediaStreamProvider); !ok {
+			writeJSONResp(w, http.StatusOK, map[string]any{"ok": false})
+			return
+		}
+		ep, err := p.bridge.ensureMediaServer(r.Context())
+		if err != nil {
+			writeErrResp(w, http.StatusBadGateway, err.Error(), "media_server_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{
+			"ok": true, "base_url": ep.BaseURL, "token": ep.Token,
+		})
+	case r.URL.Path == "/_mobile/local/media":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		q := r.URL.Query()
+		id := strings.TrimSpace(q.Get("id"))
+		if id == "" {
+			writeErrResp(w, http.StatusBadRequest, "missing id parameter", "invalid_argument")
+			return
+		}
+		if _, ok := p.bridge.lib.(MediaStreamProvider); !ok {
+			data, err := p.bridge.GetLocalThumb(r.Context(), id, q.Get("type"), 720)
+			if err != nil {
+				writeErrResp(w, http.StatusNotFound, err.Error(), "thumb_failed")
+				return
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "private, max-age=3600")
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(data)
+			}
+			return
+		}
+		ep, err := p.bridge.ensureMediaServer(r.Context())
+		if err != nil {
+			writeErrResp(w, http.StatusBadGateway, err.Error(), "media_server_failed")
+			return
+		}
+		target := strings.TrimRight(ep.BaseURL, "/") + "/media?localId=" + url.QueryEscape(id)
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+		if err != nil {
+			writeErrResp(w, http.StatusBadGateway, err.Error(), "media_request_failed")
+			return
+		}
+		upReq.Header.Set("X-Stream-Token", ep.Token)
+		if rg := r.Header.Get("Range"); rg != "" {
+			upReq.Header.Set("Range", rg)
+		}
+		resp, err := loopbackStreamClient.Do(upReq)
+		if err != nil {
+			writeErrResp(w, http.StatusBadGateway, err.Error(), "media_stream_failed")
+			return
+		}
+		defer resp.Body.Close()
+		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, resp.Body)
+		}
 	case r.URL.Path == "/_mobile/qr/decode":
 		if r.Method != http.MethodPost {
 			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
@@ -290,6 +364,49 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := p.bridge.ExecutePendingDeletes(r.Context())
 		if err != nil {
+			writeErrResp(w, http.StatusBadGateway, err.Error(), "hub_error")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, res)
+	case r.URL.Path == "/_mobile/deletes/cancel":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		var payload struct {
+			IntentID int64 `json:"intent_id"`
+		}
+		bodyErr := decodeOptionalJSON(r, &payload)
+		intentID := payload.IntentID
+		if intentID <= 0 {
+			if raw := strings.TrimSpace(r.URL.Query().Get("intent_id")); raw != "" {
+				if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+					intentID = n
+				}
+			}
+		}
+		if intentID <= 0 {
+			if bodyErr != nil {
+				writeErrResp(w, http.StatusBadRequest, bodyErr.Error(), "invalid_json")
+				return
+			}
+			writeErrResp(w, http.StatusBadRequest, "missing or invalid intent_id", "invalid_argument")
+			return
+		}
+		res, err := p.bridge.CancelPendingDelete(r.Context(), intentID)
+		if err != nil {
+			var he *hubHTTPError
+			if errors.As(err, &he) {
+				switch he.Status {
+				case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusBadGateway:
+					typ := he.Type
+					if typ == "" {
+						typ = "hub_error"
+					}
+					writeErrResp(w, he.Status, he.Message, typ)
+					return
+				}
+			}
 			writeErrResp(w, http.StatusBadGateway, err.Error(), "hub_error")
 			return
 		}

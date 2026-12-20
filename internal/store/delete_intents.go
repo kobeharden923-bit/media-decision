@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"media-decision/internal/protocol"
 )
 
@@ -91,3 +92,40 @@ func (s *Store) AckDeleteIntents(ctx context.Context, source string, acks []prot
 	return tx.Commit()
 }
 func stateNow() string { return protocol.NowISO() }
+
+// CancelDeleteIntentAndResetDecision removes one pending delete intent and, when
+// activeRuleSignature is non-empty, deletes only that asset's decision for the
+// currently active rule signature so the asset returns to pending. Historical
+// decisions under other rule signatures are preserved. Both changes happen in
+// one write transaction.
+func (s *Store) CancelDeleteIntentAndResetDecision(ctx context.Context, sourceID string, intentID int64, activeRuleSignature string) (int64, string, error) {
+	tx, e := s.writeDB.BeginTx(ctx, nil)
+	if e != nil {
+		return 0, "", e
+	}
+	defer tx.Rollback()
+	var assetID int64
+	var assetKey, state string
+	e = tx.QueryRowContext(ctx, `SELECT asset_id, asset_key, state FROM delete_intents WHERE id=? AND source_id=?`, intentID, sourceID).Scan(&assetID, &assetKey, &state)
+	if errors.Is(e, sql.ErrNoRows) {
+		return 0, "", ErrNotFound
+	}
+	if e != nil {
+		return 0, "", e
+	}
+	if state != protocol.IntentStatePending {
+		return 0, "", ErrConflict
+	}
+	if _, e = tx.ExecContext(ctx, `DELETE FROM delete_intents WHERE id=? AND source_id=?`, intentID, sourceID); e != nil {
+		return 0, "", e
+	}
+	if activeRuleSignature != "" {
+		if _, e = tx.ExecContext(ctx, `DELETE FROM decisions WHERE asset_id=? AND rule_signature=?`, assetID, activeRuleSignature); e != nil {
+			return 0, "", e
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		return 0, "", e
+	}
+	return assetID, assetKey, nil
+}

@@ -269,7 +269,18 @@ html, body {
   gap: 8px;
 }
 .empty-icon { font-size: 28px; }
-.more-wrap { padding-bottom: 8px; }
+.gallery-stream-status {
+  min-height: 34px;
+  padding: 4px 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.gallery-stream-status .btn { min-height: 30px; padding: 4px 12px; }
+.gallery-sentinel { width: 100%; height: 1px; }
 
 /* Deletes sticky CTA */
 #tabDeletes { padding-bottom: 72px; }
@@ -520,11 +531,84 @@ input:focus, select:focus, textarea:focus {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
-.lightbox-top span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.lightbox-body { flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 8px; }
-#lightboxImg { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; }
-.lightbox-meta { padding: 10px 14px; font-size: 12px; color: #CBD5E1; border-top: 1px solid rgba(255, 255, 255, 0.12); }
+.lightbox-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.lightbox-counter {
+  flex-shrink: 0;
+  font-size: 12px !important;
+  font-variant-numeric: tabular-nums;
+  color: #94A3B8;
+  font-weight: 600;
+}
+.lightbox-heading #lightboxTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 14px;
+}
+.lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.lightbox-top span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lightbox-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 8px 44px;
+}
+.lightbox-stage {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.18s ease;
+  will-change: transform;
+  touch-action: pan-y;
+}
+#lightboxImg { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; display: block; }
+#lightboxVideo { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; background: #000; display: block; }
+#lightboxVideo.hidden, #lightboxImg.hidden { display: none !important; }
+.lightbox-nav {
+  appearance: none;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 36px;
+  height: 56px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.55);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.lightbox-nav:disabled { opacity: 0.25; }
+.lightbox-prev { left: 4px; }
+.lightbox-next { right: 4px; }
+.lightbox-meta { padding: 10px 14px; font-size: 12px; color: #CBD5E1; border-top: 1px solid rgba(255, 255, 255, 0.12); flex-shrink: 0; }
 
 /* Toast */
 .toast-container {

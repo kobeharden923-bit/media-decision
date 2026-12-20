@@ -429,12 +429,12 @@ final class PhotoLibraryPlugin: MyGoPlugin {
 
     private func sendEmptyError(_ fd: Int32, _ status: Int, _ reason: String) {
         let body = reason
-        let response = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        let response = "HTTP/1.1 \(status) \(reason)\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
         _ = sendString(fd, response)
     }
 
     private func sendRangeNotSatisfiable(_ fd: Int32, totalSize: Int64) {
-        let response = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let response = "HTTP/1.1 416 Range Not Satisfiable\r\nAccess-Control-Allow-Origin: *\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         _ = sendString(fd, response)
     }
 
@@ -582,7 +582,10 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             }
         }
         guard let req = readHTTPRequest(fd) else { return }
-        if (req.headers["x-stream-token"] ?? "") != token {
+        let comps = URLComponents(string: "http://127.0.0.1" + req.target)
+        let headerToken = req.headers["x-stream-token"] ?? ""
+        let queryToken = comps?.queryItems?.first(where: { $0.name == "token" })?.value ?? ""
+        if headerToken != token && queryToken != token {
             sendEmptyError(fd, 403, "Forbidden")
             return
         }
@@ -590,7 +593,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             sendEmptyError(fd, 405, "Method Not Allowed")
             return
         }
-        guard let comps = URLComponents(string: "http://127.0.0.1" + req.target),
+        guard let comps = comps,
               comps.path == "/media",
               let localID = comps.queryItems?.first(where: { $0.name == "localId" })?.value,
               !localID.isEmpty else {
@@ -633,7 +636,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 let contentLen = total > 0 ? end - start + 1 : 0
                 let status = range != nil ? 206 : 200
                 var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
-                head += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+                head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
                 if status == 206 {
                     head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
                 }
@@ -674,7 +677,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         // Unknown resource size with no Range: stream without Content-Length
         // until completion closes the socket.
         if total <= 0 && rangeHeader.isEmpty {
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
             if !sendString(fd, head) { return }
             if req.method == "HEAD" { return }
             closeInCompletion = true
@@ -714,7 +717,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         let contentLen = total > 0 ? end - start + 1 : 0
         let status = range != nil ? 206 : 200
         var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
-        head += "Content-Type: \(mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+        head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
         if status == 206 {
             head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
         }

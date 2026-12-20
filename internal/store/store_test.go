@@ -287,3 +287,95 @@ func TestSettingsDefaultsAndPreserveSavedValues(t *testing.T) {
 		t.Fatalf("SaveSettings zero max_width -> %d err=%v want 256", got.MaxWidth, e)
 	}
 }
+
+func TestCancelDeleteIntentAndResetDecision(t *testing.T) {
+	s, e := Open(":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if e := s.CreateSource(ctx, &protocol.Source{ID: "mob-reset", Name: "mob-reset", Kind: protocol.SourceKindMobile}); e != nil {
+		t.Fatal(e)
+	}
+	seedAsset := func(key string) int64 {
+		t.Helper()
+		id, err := s.UpsertAsset(ctx, "mob-reset", protocol.AssetInput{
+			AssetKey: key, RelPath: "DCIM/" + key, Filename: key,
+			MediaType: protocol.MediaTypeImage, Size: 10, Fingerprint: "fp-" + key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	assetID := seedAsset("IMG_1.JPG")
+	asset2ID := seedAsset("IMG_2.JPG")
+	const activeSig = "active-rule-sig"
+	const oldSig = "historical-rule-sig"
+	mkDecision := func(assetID int64, sig, status string, score int) {
+		t.Helper()
+		sc := intp(score)
+		if err := s.UpsertDecision(ctx, &protocol.Decision{
+			AssetID: assetID, SourceID: "mob-reset", RuleSetID: "active-rule", RuleSignature: sig,
+			AssetFingerprint: "fp", Status: status, MatchScore: sc,
+			Scores: map[string]float64{"matches_brief": float64(score)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkDecision(assetID, activeSig, protocol.StatusKept, 88)
+	mkDecision(assetID, oldSig, protocol.StatusReview, 55)
+
+	createIntent := func(assetID int64, key string) int64 {
+		t.Helper()
+		if err := s.CreateDeleteIntent(ctx, &protocol.DeleteIntent{
+			SourceID: "mob-reset", AssetID: assetID, AssetKey: key, Reason: "test",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.ListDeleteIntents(ctx, "mob-reset", protocol.IntentStatePending)
+		if err != nil || len(list) == 0 {
+			t.Fatalf("list pending intents: %+v err=%v", list, err)
+		}
+		for _, it := range list {
+			if it.AssetID == assetID {
+				return it.ID
+			}
+		}
+		t.Fatalf("pending intent for asset %d not found", assetID)
+		return 0
+	}
+
+	intentID := createIntent(assetID, "IMG_1.JPG")
+	gotAssetID, gotKey, err := s.CancelDeleteIntentAndResetDecision(ctx, "mob-reset", intentID, activeSig)
+	if err != nil {
+		t.Fatalf("cancel intent: %v", err)
+	}
+	if gotAssetID != assetID || gotKey != "IMG_1.JPG" {
+		t.Fatalf("cancel result asset=%d key=%q want %d / IMG_1.JPG", gotAssetID, gotKey, assetID)
+	}
+	if list, err := s.ListDeleteIntents(ctx, "mob-reset", protocol.IntentStatePending); err != nil || len(list) != 0 {
+		t.Fatalf("pending intents after cancel=%+v err=%v", list, err)
+	}
+	if _, err := s.GetDecision(ctx, assetID, activeSig); err != ErrNotFound {
+		t.Fatalf("active decision should be deleted, got err=%v", err)
+	}
+	old, err := s.GetDecision(ctx, assetID, oldSig)
+	if err != nil || old.Status != protocol.StatusReview || old.MatchScore == nil || *old.MatchScore != 55 {
+		t.Fatalf("historical decision should remain untouched: %+v err=%v", old, err)
+	}
+
+	// Cancelling the same (already deleted) intent returns ErrNotFound.
+	if _, _, err := s.CancelDeleteIntentAndResetDecision(ctx, "mob-reset", intentID, activeSig); err != ErrNotFound {
+		t.Fatalf("missing intent err=%v want ErrNotFound", err)
+	}
+	// Non-pending intent returns ErrConflict.
+	intent2 := createIntent(asset2ID, "IMG_2.JPG")
+	if err := s.ResolveDeleteIntent(ctx, intent2, protocol.IntentStateCancelled, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CancelDeleteIntentAndResetDecision(ctx, "mob-reset", intent2, activeSig); err != ErrConflict {
+		t.Fatalf("non-pending intent err=%v want ErrConflict", err)
+	}
+}

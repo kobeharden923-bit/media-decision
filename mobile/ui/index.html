@@ -67,9 +67,11 @@
           <div id="galleryEmptyText">当前相册暂无照片或视频</div>
         </div>
 
-        <div id="galleryMoreWrap" class="more-wrap hidden">
-          <button id="galleryLoadMoreBtn" class="btn btn-soft btn-block" type="button">加载更多</button>
+        <div id="galleryStreamStatus" class="gallery-stream-status">
+          <span id="galleryStreamText">正在加载相册…</span>
+          <button id="galleryRetryBtn" class="btn btn-soft btn-sm hidden" type="button">重试</button>
         </div>
+        <div id="gallerySentinel" class="gallery-sentinel" aria-hidden="true"></div>
       </section>
 
       <!-- Tab 2: Web 复检后的待删确认队列 -->
@@ -216,14 +218,25 @@
     </div>
   </div>
 
-  <!-- 大图预览 -->
+  <!-- 统一全屏预览（相册原图/视频 + 待删取消） -->
   <div id="lightboxModal" class="lightbox hidden" role="dialog" aria-modal="true">
     <div class="lightbox-top">
-      <span id="lightboxTitle">预览</span>
-      <button id="lightboxCloseBtn" class="btn btn-ghost-light btn-sm" type="button">关闭</button>
+      <div class="lightbox-heading">
+        <span id="lightboxCounter" class="lightbox-counter">1 / 1</span>
+        <span id="lightboxTitle">预览</span>
+      </div>
+      <div class="lightbox-actions">
+        <button id="lightboxCancelDeleteBtn" class="btn btn-danger btn-sm hidden" type="button">取消待删</button>
+        <button id="lightboxCloseBtn" class="btn btn-ghost-light btn-sm" type="button">关闭</button>
+      </div>
     </div>
     <div class="lightbox-body">
-      <img id="lightboxImg" src="" alt="预览图">
+      <button id="lightboxPrevBtn" class="lightbox-nav lightbox-prev" type="button" aria-label="上一项">‹</button>
+      <div id="lightboxStage" class="lightbox-stage">
+        <img id="lightboxImg" src="" alt="预览图">
+        <video id="lightboxVideo" class="hidden" controls playsinline preload="metadata"></video>
+      </div>
+      <button id="lightboxNextBtn" class="lightbox-nav lightbox-next" type="button" aria-label="下一项">›</button>
     </div>
     <div id="lightboxMeta" class="lightbox-meta"></div>
   </div>

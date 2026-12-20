@@ -16,11 +16,25 @@ const state = {
   deletePollTimer: null,
   legacyVisibilityBound: false,
   finishingSync: false,
+  galleryLoadSeq: 0,
+  loadingMore: false,
+  galleryError: '',
+  galleryObserver: null,
+  lightboxOpen: false,
+  lightboxMode: '',
+  lightboxIndex: 0,
+  lightboxLoadSeq: 0,
+  lightboxMediaEndpoint: undefined,
+  lightboxMediaEndpointPromise: null,
+  lightboxCancelBusy: false,
+  lightboxTouch: null,
   qrStream: null,
   qrTimer: null,
   qrDecoding: false,
   nativeEventBound: false,
 };
+
+const isAndroidWebView = typeof window.mygoAndroid !== 'undefined';
 
 function $(id) {
   return document.getElementById(id);
@@ -98,6 +112,7 @@ function switchTab(tab) {
   if (tab === 'gallery') {
     $('headerTitle').textContent = '相册';
     $('headerSub').textContent = state.status?.configured ? `已配对 · ${state.status.device_name || '本机'}` : '本机照片与视频（未配对 Hub）';
+    setTimeout(() => { maybeLoadMoreIfNear(); }, 0);
   } else if (tab === 'deletes') {
     $('headerTitle').textContent = '待删';
     $('headerSub').textContent = 'Web 控制台复检后下发到这里确认';
@@ -292,66 +307,174 @@ async function loadLocalAlbums(silent = false) {
   }
 }
 
+function dedupeLocalAssets(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || !item.local_id || seen.has(item.local_id)) continue;
+    seen.add(item.local_id);
+    out.push(item);
+  }
+  return out;
+}
+
+function syncTilePendingBadge(tile) {
+  if (!tile) return;
+  const localId = tile.dataset.localId || '';
+  const isPending = state.pendingDeleteKeys.has(localId);
+  let pendingBadge = tile.querySelector('.tile-pending-del');
+  let syncedDot = tile.querySelector('.tile-synced');
+  if (isPending) {
+    if (!pendingBadge) {
+      pendingBadge = document.createElement('span');
+      pendingBadge.className = 'tile-badge tile-pending-del';
+      pendingBadge.textContent = '待删';
+      tile.appendChild(pendingBadge);
+    }
+    if (syncedDot) syncedDot.remove();
+  } else {
+    if (pendingBadge) pendingBadge.remove();
+    if (tile.dataset.synced === '1' && !syncedDot) {
+      syncedDot = document.createElement('span');
+      syncedDot.className = 'tile-badge tile-synced';
+      syncedDot.title = '已同步';
+      tile.appendChild(syncedDot);
+    } else if (tile.dataset.synced !== '1' && syncedDot) {
+      syncedDot.remove();
+    }
+  }
+}
+
+function createGalleryTile(item) {
+  const tile = document.createElement('div');
+  tile.className = 'media-tile';
+  tile.dataset.localId = item.local_id;
+  tile.dataset.synced = item.synced ? '1' : '0';
+
+  const img = document.createElement('img');
+  img.loading = 'lazy';
+  img.alt = item.filename || item.local_id;
+  img.src = thumbUrl(item.local_id, item.media_type, 256);
+  tile.appendChild(img);
+
+  if (item.media_type === 'video') {
+    const vid = document.createElement('span');
+    vid.className = 'tile-badge tile-video';
+    vid.textContent = formatDuration(item.duration);
+    tile.appendChild(vid);
+  }
+  syncTilePendingBadge(tile);
+  tile.addEventListener('click', () => openGalleryLightbox(item.local_id));
+  return tile;
+}
+
+function appendGalleryTiles(newItems) {
+  const grid = $('galleryGrid');
+  if (!grid || !Array.isArray(newItems) || newItems.length === 0) return;
+  const frag = document.createDocumentFragment();
+  for (const item of newItems) {
+    if (!item || !item.local_id) continue;
+    frag.appendChild(createGalleryTile(item));
+  }
+  grid.appendChild(frag);
+  if (state.assets.length > 0) $('galleryEmpty')?.classList.add('hidden');
+}
+
 function renderGalleryGrid() {
   const grid = $('galleryGrid');
+  if (!grid) return;
   grid.replaceChildren();
 
   if (state.assets.length === 0) {
-    $('galleryEmpty').classList.remove('hidden');
-    $('galleryEmptyText').textContent = state.permission === 'denied'
-      ? '请先授予相册权限后再浏览本机照片'
-      : '当前相册暂无照片或视频';
+    $('galleryEmpty')?.classList.remove('hidden');
+    const emptyText = $('galleryEmptyText');
+    if (emptyText) {
+      emptyText.textContent = state.permission === 'denied'
+        ? '请先授予相册权限后再浏览本机照片'
+        : '当前相册暂无照片或视频';
+    }
+    renderGalleryStreamStatus();
     return;
   }
-  $('galleryEmpty').classList.add('hidden');
+  $('galleryEmpty')?.classList.add('hidden');
+  appendGalleryTiles(state.assets);
+  renderGalleryStreamStatus();
+}
 
-  const frag = document.createDocumentFragment();
-  for (const item of state.assets) {
-    const tile = document.createElement('div');
-    tile.className = 'media-tile';
+function syncGalleryPendingBadges() {
+  document.querySelectorAll('#galleryGrid .media-tile').forEach((tile) => syncTilePendingBadge(tile));
+}
 
-    const img = document.createElement('img');
-    img.loading = 'lazy';
-    img.alt = item.filename || item.local_id;
-    img.src = thumbUrl(item.local_id, item.media_type, 256);
-    tile.appendChild(img);
-
-    if (state.pendingDeleteKeys.has(item.local_id)) {
-      const delBadge = document.createElement('span');
-      delBadge.className = 'tile-badge tile-pending-del';
-      delBadge.textContent = '待删';
-      tile.appendChild(delBadge);
-    } else if (item.synced) {
-      const dot = document.createElement('span');
-      dot.className = 'tile-badge tile-synced';
-      dot.title = '已同步';
-      tile.appendChild(dot);
-    }
-
-    if (item.media_type === 'video') {
-      const vid = document.createElement('span');
-      vid.className = 'tile-badge tile-video';
-      vid.textContent = formatDuration(item.duration);
-      tile.appendChild(vid);
-    }
-
-    tile.addEventListener('click', () => openLightbox({
-      title: item.filename || item.local_id,
-      src: thumbUrl(item.local_id, item.media_type, 720),
-      meta: `${albumLabel(item.album_name)} · ${item.media_type === 'video' ? '视频 ' + formatDuration(item.duration) : '照片'} · ${item.width}×${item.height} · ${formatBytes(item.size)}`,
-    }));
-    frag.appendChild(tile);
+function renderGalleryStreamStatus() {
+  const text = $('galleryStreamText');
+  const retry = $('galleryRetryBtn');
+  if (!text) return;
+  const n = state.assets.length;
+  if (state.galleryError) {
+    text.textContent = `加载失败：${state.galleryError}`;
+    retry?.classList.remove('hidden');
+    return;
   }
-  grid.appendChild(frag);
+  retry?.classList.add('hidden');
+  if (state.loadingMore) {
+    text.textContent = n > 0 ? '正在继续加载…' : '正在加载相册…';
+  } else if (state.hasMore) {
+    text.textContent = n > 0 ? `已加载 ${n} 项，上滑继续加载` : '正在准备相册…';
+  } else if (n > 0) {
+    text.textContent = `已加载全部 ${n} 项`;
+  } else {
+    text.textContent = '暂无照片或视频';
+  }
+}
+
+function maybeLoadMoreIfNear() {
+  if (state.tab !== 'gallery' || state.loadingMore || state.galleryError || !state.hasMore) return;
+  const host = document.querySelector('.tab-host');
+  const sentinel = $('gallerySentinel');
+  if (!host || !sentinel) return;
+  const hostRect = host.getBoundingClientRect();
+  const sentinelRect = sentinel.getBoundingClientRect();
+  if (sentinelRect.top <= hostRect.bottom + 300 && sentinelRect.bottom >= hostRect.top - 300) {
+    loadLocalAssets(false).catch(() => {});
+  }
+}
+
+function initGalleryStreamObserver() {
+  if (state.galleryObserver) {
+    state.galleryObserver.disconnect();
+    state.galleryObserver = null;
+  }
+  if (typeof IntersectionObserver === 'undefined') return;
+  const root = document.querySelector('.tab-host');
+  const sentinel = $('gallerySentinel');
+  if (!root || !sentinel) return;
+  state.galleryObserver = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) {
+      maybeLoadMoreIfNear();
+    }
+  }, { root, rootMargin: '300px 0px' });
+  state.galleryObserver.observe(sentinel);
 }
 
 async function loadLocalAssets(reset = true) {
+  if (!reset && (state.loadingMore || !state.hasMore)) return;
+  const seq = ++state.galleryLoadSeq;
+  const requestOffset = reset ? 0 : state.offset;
   if (reset) {
     state.offset = 0;
     state.assets = [];
+    state.hasMore = false;
+    state.galleryError = '';
+    if (state.lightboxOpen && state.lightboxMode === 'gallery') closeLightbox();
+    state.loadingMore = true;
+    renderGalleryGrid();
+  } else {
+    state.loadingMore = true;
+    state.galleryError = '';
+    renderGalleryStreamStatus();
   }
   const p = new URLSearchParams({
-    offset: String(state.offset),
+    offset: String(requestOffset),
     limit: '60',
   });
   if (state.activeAlbum === null) {
@@ -360,30 +483,83 @@ async function loadLocalAssets(reset = true) {
     p.set('all', '0');
     p.set('album', state.activeAlbum);
   }
-  const resp = await api(`/_mobile/local/assets?${p.toString()}`);
-  renderPermissionBanners(resp.permission);
-  const items = Array.isArray(resp.items) ? resp.items : [];
-  state.assets = reset ? items : state.assets.concat(items);
-  state.offset = state.assets.length;
-  state.hasMore = !!resp.has_more;
-  $('galleryMoreWrap').classList.toggle('hidden', !state.hasMore);
-  renderGalleryGrid();
+  try {
+    const resp = await api(`/_mobile/local/assets?${p.toString()}`);
+    if (seq !== state.galleryLoadSeq) return;
+    renderPermissionBanners(resp.permission);
+    const items = Array.isArray(resp.items) ? resp.items : [];
+    if (reset) {
+      state.assets = dedupeLocalAssets(items);
+      state.offset = requestOffset + items.length;
+      state.hasMore = !!resp.has_more && items.length > 0;
+      renderGalleryGrid();
+    } else {
+      const existing = new Set(state.assets.map((a) => a.local_id));
+      const newItems = [];
+      for (const item of items) {
+        if (!item || !item.local_id || existing.has(item.local_id)) continue;
+        existing.add(item.local_id);
+        newItems.push(item);
+      }
+      state.assets.push(...newItems);
+      state.offset = requestOffset + items.length;
+      state.hasMore = !!resp.has_more && items.length > 0;
+      appendGalleryTiles(newItems);
+      if (state.lightboxOpen && state.lightboxMode === 'gallery') renderLightboxChrome();
+    }
+    state.galleryError = '';
+  } catch (err) {
+    if (seq !== state.galleryLoadSeq) return;
+    state.galleryError = err?.message || String(err);
+    throw err;
+  } finally {
+    if (seq === state.galleryLoadSeq) {
+      state.loadingMore = false;
+      renderGalleryStreamStatus();
+      if (!state.galleryError) {
+        setTimeout(() => { maybeLoadMoreIfNear(); }, 0);
+      }
+    }
+  }
+}
+
+function syncDeleteLightboxAfterPendingRefresh(activeDeleteId) {
+  if (!state.lightboxOpen || state.lightboxMode !== 'deletes' || state.lightboxCancelBusy) return;
+  if (state.pendingDeletes.length === 0) {
+    closeLightbox();
+    return;
+  }
+  if (activeDeleteId === null) return;
+  const newIdx = state.pendingDeletes.findIndex((it) => it.id === activeDeleteId);
+  if (newIdx >= 0) {
+    state.lightboxIndex = newIdx;
+    renderLightboxChrome();
+  } else {
+    state.lightboxIndex = Math.min(state.lightboxIndex, state.pendingDeletes.length - 1);
+    renderLightboxCurrent();
+  }
 }
 
 async function loadPendingDeletes() {
+  const activeDeleteId = (state.lightboxOpen && state.lightboxMode === 'deletes') ? (currentLightboxItem()?.id ?? null) : null;
   if (!state.status?.configured) {
     state.pendingDeletes = [];
     state.pendingDeleteKeys = new Set();
+    if (state.status) state.status.pending_deletes_count = 0;
     renderDeletes();
+    syncGalleryPendingBadges();
+    syncDeleteLightboxAfterPendingRefresh(activeDeleteId);
     return;
   }
   const data = await api('/_mobile/deletes/pending');
   const intents = Array.isArray(data?.intents) ? data.intents : [];
   state.pendingDeletes = intents;
   state.pendingDeleteKeys = new Set(intents.map((it) => it.asset_key));
+  if (state.status) state.status.pending_deletes_count = intents.length;
   updateDeleteBadge(intents.length);
   renderDeletes();
-  renderGalleryGrid();
+  syncGalleryPendingBadges();
+  syncDeleteLightboxAfterPendingRefresh(activeDeleteId);
 }
 
 function renderDeletes() {
@@ -410,11 +586,12 @@ function renderDeletes() {
   for (const it of list) {
     const tile = document.createElement('div');
     tile.className = 'media-tile';
+    tile.dataset.intentId = String(it.id);
 
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.alt = it.filename || it.asset_key;
-    img.src = thumbUrl(it.asset_key, '', 256);
+    img.src = thumbUrl(it.asset_key, it.media_type || '', 256);
     img.onerror = () => {
       if (it.asset_id && !img.dataset.fallbackUsed) {
         img.dataset.fallbackUsed = '1';
@@ -428,12 +605,7 @@ function renderDeletes() {
     footer.textContent = it.filename || it.asset_key;
     tile.appendChild(footer);
 
-    tile.addEventListener('click', () => openLightbox({
-      title: it.filename || it.asset_key,
-      src: thumbUrl(it.asset_key, '', 720),
-      fallbackSrc: it.asset_id ? `/api/v1/assets/${it.asset_id}/thumb` : '',
-      meta: `${it.rel_path || it.asset_key}${it.reason ? ' · ' + it.reason : ''}`,
-    }));
+    tile.addEventListener('click', () => openDeleteLightbox(it.id));
     frag.appendChild(tile);
   }
   grid.appendChild(frag);
@@ -657,19 +829,421 @@ function connectSSE() {
   state.sse = es;
 }
 
-function openLightbox({ title, src, fallbackSrc = '', meta = '' }) {
+function currentLightboxList() {
+  return state.lightboxMode === 'deletes' ? state.pendingDeletes : state.assets;
+}
+
+function currentLightboxItem() {
+  const list = currentLightboxList();
+  return Array.isArray(list) ? list[state.lightboxIndex] || null : null;
+}
+
+function lightboxItemLocalId(item, mode) {
+  if (!item) return '';
+  return mode === 'deletes' ? (item.asset_key || '') : (item.local_id || '');
+}
+
+function lightboxItemMediaType(item, mode, localId) {
+  const mt = String(item?.media_type || '').toLowerCase();
+  if (mt === 'video' || String(localId || '').startsWith('video:')) return 'video';
+  return mt || 'image';
+}
+
+function lightboxItemTitle(item, mode) {
+  return item?.filename || item?.asset_key || item?.local_id || (mode === 'deletes' ? '待删素材' : '预览');
+}
+
+function lightboxItemMeta(item, mode) {
+  if (!item) return '';
+  if (mode === 'deletes') {
+    return `${item.rel_path || item.asset_key || item.local_id || ''}${item.reason ? ' · ' + item.reason : ''}`;
+  }
+  const kind = item.media_type === 'video' ? `视频 ${formatDuration(item.duration)}` : '照片';
+  return `${albumLabel(item.album_name)} · ${kind} · ${item.width ?? 0}×${item.height ?? 0} · ${formatBytes(item.size)}`;
+}
+
+function lightboxStreamUrl(ep, localId) {
+  return `${ep.base_url}/media?localId=${encodeURIComponent(localId)}&token=${encodeURIComponent(ep.token)}`;
+}
+
+function lightboxProxyMediaUrl(localId, mediaType = '') {
+  const base = `/_mobile/local/media?id=${encodeURIComponent(localId)}`;
+  return mediaType ? `${base}&type=${encodeURIComponent(mediaType)}` : base;
+}
+
+function lightboxAssetThumbUrl(assetId) {
+  return `/api/v1/assets/${encodeURIComponent(assetId)}/thumb`;
+}
+
+function getLightboxMediaEndpoint() {
+  if (state.lightboxMediaEndpoint !== undefined) return Promise.resolve(state.lightboxMediaEndpoint);
+  if (state.lightboxMediaEndpointPromise) return state.lightboxMediaEndpointPromise;
+  state.lightboxMediaEndpointPromise = api('/_mobile/local/media-endpoint')
+    .then((res) => {
+      if (res?.ok && res.base_url && res.token) {
+        state.lightboxMediaEndpoint = {
+          base_url: String(res.base_url).replace(/\/+$/, ''),
+          token: String(res.token),
+        };
+      } else {
+        state.lightboxMediaEndpoint = null;
+      }
+      return state.lightboxMediaEndpoint;
+    })
+    .catch(() => {
+      state.lightboxMediaEndpoint = null;
+      return null;
+    })
+    .finally(() => {
+      state.lightboxMediaEndpointPromise = null;
+    });
+  return state.lightboxMediaEndpointPromise;
+}
+
+function stopLightboxVideo() {
+  const video = $('lightboxVideo');
+  if (!video) return;
+  video.onerror = null;
+  video.classList.add('hidden');
+  try { video.pause(); } catch { /* ignore */ }
+  video.removeAttribute('src');
+  video.removeAttribute('poster');
+  try { video.load(); } catch { /* ignore */ }
+}
+
+function closeLightbox() {
+  const modal = $('lightboxModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  state.lightboxLoadSeq++;
+  stopLightboxVideo();
   const img = $('lightboxImg');
-  img.dataset.fallbackUsed = '';
-  img.onerror = () => {
-    if (fallbackSrc && !img.dataset.fallbackUsed) {
-      img.dataset.fallbackUsed = '1';
-      img.src = fallbackSrc;
+  if (img) {
+    img.onerror = null;
+    img.removeAttribute('src');
+  }
+  modal.classList.add('hidden');
+  state.lightboxOpen = false;
+  state.lightboxMode = '';
+  state.lightboxIndex = 0;
+  state.lightboxCancelBusy = false;
+  state.lightboxTouch = null;
+  const stage = $('lightboxStage');
+  if (stage) {
+    stage.style.transition = 'none';
+    stage.style.transform = 'translateX(0)';
+  }
+}
+
+function openGalleryLightbox(localId) {
+  const idx = state.assets.findIndex((a) => a.local_id === localId);
+  if (idx >= 0) openLightbox('gallery', idx);
+}
+
+function openDeleteLightbox(intentId) {
+  const idx = state.pendingDeletes.findIndex((it) => it.id === intentId);
+  if (idx >= 0) openLightbox('deletes', idx);
+}
+
+function openLightbox(mode, index) {
+  const list = mode === 'deletes' ? state.pendingDeletes : state.assets;
+  if (!Array.isArray(list) || list.length === 0) return;
+  const modal = $('lightboxModal');
+  if (!modal) return;
+  state.lightboxMode = mode === 'deletes' ? 'deletes' : 'gallery';
+  state.lightboxOpen = true;
+  state.lightboxIndex = Math.max(0, Math.min(Number(index) || 0, list.length - 1));
+  state.lightboxCancelBusy = false;
+  state.lightboxTouch = null;
+  const stage = $('lightboxStage');
+  if (stage) {
+    stage.style.transition = 'none';
+    stage.style.transform = 'translateX(0)';
+  }
+  modal.classList.remove('hidden');
+  renderLightboxCurrent();
+}
+
+function renderLightboxChrome() {
+  if (!state.lightboxOpen) return;
+  const list = currentLightboxList();
+  const item = currentLightboxItem();
+  if (!item || !Array.isArray(list) || list.length === 0) {
+    closeLightbox();
+    return;
+  }
+  state.lightboxIndex = Math.max(0, Math.min(state.lightboxIndex, list.length - 1));
+  const counter = $('lightboxCounter');
+  if (counter) counter.textContent = `${state.lightboxIndex + 1} / ${list.length}`;
+  const title = $('lightboxTitle');
+  if (title) title.textContent = lightboxItemTitle(item, state.lightboxMode);
+  const meta = $('lightboxMeta');
+  if (meta) meta.textContent = lightboxItemMeta(item, state.lightboxMode);
+  const cancelBtn = $('lightboxCancelDeleteBtn');
+  if (cancelBtn) {
+    cancelBtn.classList.toggle('hidden', state.lightboxMode !== 'deletes');
+    cancelBtn.disabled = state.lightboxCancelBusy;
+    cancelBtn.textContent = state.lightboxCancelBusy ? '取消中…' : '取消待删';
+  }
+  const prevBtn = $('lightboxPrevBtn');
+  if (prevBtn) prevBtn.disabled = state.lightboxIndex <= 0;
+  const nextBtn = $('lightboxNextBtn');
+  if (nextBtn) {
+    const canLoadMore = state.lightboxMode === 'gallery' && state.hasMore;
+    nextBtn.disabled = state.lightboxIndex >= list.length - 1 && !canLoadMore;
+  }
+}
+
+async function setupLightboxImage({ item, seq, mode, localId, mediaType }) {
+  stopLightboxVideo();
+  const img = $('lightboxImg');
+  if (!img) return;
+  img.classList.remove('hidden');
+  img.onerror = null;
+  const placeholder = thumbUrl(localId, mediaType, 256);
+  const fallback720 = thumbUrl(localId, mediaType, 720);
+  img.src = placeholder;
+  let candidates = [];
+  if (isAndroidWebView) {
+    candidates = [
+      lightboxProxyMediaUrl(localId, mediaType),
+      fallback720,
+    ];
+    if (mode === 'deletes' && item.asset_id) candidates.push(lightboxAssetThumbUrl(item.asset_id));
+  } else {
+    const ep = await getLightboxMediaEndpoint();
+    if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+    candidates = [
+      ...(ep?.base_url && ep?.token ? [lightboxStreamUrl(ep, localId)] : []),
+      lightboxProxyMediaUrl(localId, mediaType),
+      fallback720,
+    ];
+    if (mode === 'deletes' && item.asset_id) candidates.push(lightboxAssetThumbUrl(item.asset_id));
+  }
+  if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+  let idx = 0;
+  const tryNext = () => {
+    if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+    if (idx >= candidates.length) return;
+    const next = candidates[idx++];
+    img.dataset.fallbackStep = String(idx);
+    img.src = next;
+  };
+  img.onerror = tryNext;
+  tryNext();
+}
+
+async function setupLightboxVideo({ item, seq, mode, localId, mediaType }) {
+  stopLightboxVideo();
+  const img = $('lightboxImg');
+  if (img) {
+    img.onerror = null;
+    img.classList.add('hidden');
+    img.removeAttribute('src');
+  }
+  const video = $('lightboxVideo');
+  if (!video) return;
+  video.classList.remove('hidden');
+  const poster = thumbUrl(localId, mediaType || 'video', 256);
+  video.setAttribute('poster', poster);
+  video.onerror = null;
+  const fallbackToImage = () => {
+    if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+    setupLightboxImage({ item, seq, mode, localId, mediaType }).catch(() => {});
+  };
+  if (isAndroidWebView) {
+    let stage = 0;
+    const tryAndroid = () => {
+      if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+      if (stage === 0) {
+        stage = 1;
+        video.onerror = tryAndroid;
+        video.src = lightboxProxyMediaUrl(localId, 'video');
+        video.load();
+        return;
+      }
+      if (stage === 1) {
+        stage = 2;
+        getLightboxMediaEndpoint().then((ep) => {
+          if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+          if (ep?.base_url && ep?.token) {
+            video.onerror = tryAndroid;
+            video.src = lightboxStreamUrl(ep, localId);
+            video.load();
+            return;
+          }
+          fallbackToImage();
+        }).catch(() => { fallbackToImage(); });
+        return;
+      }
+      fallbackToImage();
+    };
+    tryAndroid();
+    return;
+  }
+  const ep = await getLightboxMediaEndpoint();
+  if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+  const candidates = [
+    ...(ep?.base_url && ep?.token ? [lightboxStreamUrl(ep, localId)] : []),
+    lightboxProxyMediaUrl(localId, 'video'),
+  ];
+  let idx = 0;
+  const tryNext = () => {
+    if (seq !== state.lightboxLoadSeq || !state.lightboxOpen) return;
+    if (idx >= candidates.length) {
+      fallbackToImage();
+      return;
+    }
+    const next = candidates[idx++];
+    video.onerror = tryNext;
+    video.src = next;
+    video.load();
+  };
+  tryNext();
+}
+
+function renderLightboxCurrent() {
+  if (!state.lightboxOpen) return;
+  const list = currentLightboxList();
+  if (!Array.isArray(list) || list.length === 0) {
+    closeLightbox();
+    return;
+  }
+  state.lightboxIndex = Math.max(0, Math.min(state.lightboxIndex, list.length - 1));
+  const item = list[state.lightboxIndex];
+  if (!item) {
+    closeLightbox();
+    return;
+  }
+  const mode = state.lightboxMode;
+  const seq = ++state.lightboxLoadSeq;
+  const localId = lightboxItemLocalId(item, mode);
+  const mediaType = lightboxItemMediaType(item, mode, localId);
+  renderLightboxChrome();
+  if (mediaType === 'video') {
+    setupLightboxVideo({ item, seq, mode, localId, mediaType }).catch(() => {});
+  } else {
+    setupLightboxImage({ item, seq, mode, localId, mediaType }).catch(() => {});
+  }
+  if (mode === 'gallery') maybePreloadGalleryForLightbox();
+}
+
+function maybePreloadGalleryForLightbox() {
+  if (!state.lightboxOpen || state.lightboxMode !== 'gallery') return;
+  if (!state.hasMore || state.loadingMore) return;
+  if (state.lightboxIndex >= state.assets.length - 5) {
+    loadLocalAssets(false)
+      .then(() => {
+        if (state.lightboxOpen && state.lightboxMode === 'gallery') renderLightboxChrome();
+      })
+      .catch(() => {});
+  }
+}
+
+async function navigateLightbox(delta) {
+  if (!state.lightboxOpen || state.lightboxCancelBusy) return;
+  const list = currentLightboxList();
+  let next = state.lightboxIndex + delta;
+  if (next < 0) return;
+  if (next >= list.length) {
+    if (state.lightboxMode === 'gallery' && state.hasMore) {
+      await loadLocalAssets(false).catch(() => {});
+      if (!state.lightboxOpen || state.lightboxMode !== 'gallery') return;
+      if (next >= state.assets.length) return;
+    } else {
+      return;
+    }
+  }
+  state.lightboxIndex = next;
+  renderLightboxCurrent();
+}
+
+async function cancelLightboxDelete() {
+  if (!state.lightboxOpen || state.lightboxMode !== 'deletes' || state.lightboxCancelBusy) return;
+  const item = currentLightboxItem();
+  if (!item || !item.id) return;
+  const curIdx = state.lightboxIndex;
+  state.lightboxCancelBusy = true;
+  renderLightboxChrome();
+  try {
+    await api('/_mobile/deletes/cancel', {
+      method: 'POST',
+      body: { intent_id: item.id },
+    });
+    state.pendingDeletes = state.pendingDeletes.filter((it) => it.id !== item.id);
+    state.pendingDeleteKeys = new Set(state.pendingDeletes.map((it) => it.asset_key));
+    if (state.status) state.status.pending_deletes_count = state.pendingDeletes.length;
+    updateDeleteBadge(state.pendingDeletes.length);
+    renderDeletes();
+    syncGalleryPendingBadges();
+    state.lightboxCancelBusy = false;
+    if (state.pendingDeletes.length === 0) {
+      closeLightbox();
+      toast('已取消待删，素材已重置为未评估', 'success');
+      toast('待删列表已清空', 'info');
+      return;
+    }
+    state.lightboxIndex = Math.min(curIdx, state.pendingDeletes.length - 1);
+    renderLightboxCurrent();
+    toast('已取消待删，素材已重置为未评估', 'success');
+  } catch (err) {
+    state.lightboxCancelBusy = false;
+    if (state.lightboxOpen) renderLightboxChrome();
+    toast(`取消待删失败：${err?.message || err}`, 'error');
+  }
+}
+
+function bindLightboxGestures() {
+  const stage = $('lightboxStage');
+  if (!stage) return;
+  stage.addEventListener('touchstart', (e) => {
+    if (!state.lightboxOpen || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const video = $('lightboxVideo');
+    if (video && !video.classList.contains('hidden')) {
+      const rect = video.getBoundingClientRect();
+      if (t.clientY >= rect.bottom - 56 && t.clientY <= rect.bottom &&
+        t.clientX >= rect.left && t.clientX <= rect.right) {
+        return;
+      }
+    }
+    state.lightboxTouch = { startX: t.clientX, startY: t.clientY, dx: 0, active: true, moved: false };
+    stage.style.transition = 'none';
+  }, { passive: true });
+  stage.addEventListener('touchmove', (e) => {
+    const gesture = state.lightboxTouch;
+    if (!gesture?.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - gesture.startX;
+    const dy = t.clientY - gesture.startY;
+    if (!gesture.moved) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dy) > Math.abs(dx)) {
+        gesture.active = false;
+        return;
+      }
+      gesture.moved = true;
+    }
+    gesture.dx = dx;
+    stage.style.transform = `translateX(${dx}px)`;
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  const finishTouch = (e) => {
+    const gesture = state.lightboxTouch;
+    if (!gesture?.active) {
+      state.lightboxTouch = null;
+      return;
+    }
+    const touch = e.changedTouches && e.changedTouches[0];
+    const dx = touch ? touch.clientX - gesture.startX : gesture.dx;
+    state.lightboxTouch = null;
+    stage.style.transition = 'transform 0.18s ease';
+    stage.style.transform = 'translateX(0)';
+    if (Math.abs(dx) >= 50) {
+      navigateLightbox(dx < 0 ? 1 : -1).catch(() => {});
     }
   };
-  img.src = src;
-  $('lightboxTitle').textContent = title || '预览';
-  $('lightboxMeta').textContent = meta || '';
-  $('lightboxModal').classList.remove('hidden');
+  stage.addEventListener('touchend', finishTouch, { passive: true });
+  stage.addEventListener('touchcancel', finishTouch, { passive: true });
 }
 
 // --- QR Pairing (live camera + image picker fallback) ---
@@ -863,8 +1437,14 @@ function bindEvents() {
     await refreshStatus(false);
   });
 
-  $('galleryLoadMoreBtn').addEventListener('click', () => {
-    loadLocalAssets(false).catch((err) => toast(err.message, 'error'));
+  initGalleryStreamObserver();
+  document.querySelector('.tab-host')?.addEventListener('scroll', () => {
+    maybeLoadMoreIfNear();
+  }, { passive: true });
+  $('galleryRetryBtn')?.addEventListener('click', () => {
+    if (state.loadingMore) return;
+    const reset = state.assets.length === 0;
+    loadLocalAssets(reset).catch(() => {});
   });
 
   $('openAlbumsModalBtn').addEventListener('click', () => openAlbumsModal().catch((err) => toast(err.message, 'error')));
@@ -928,7 +1508,25 @@ function bindEvents() {
     }
   });
 
-  $('lightboxCloseBtn').addEventListener('click', () => $('lightboxModal').classList.add('hidden'));
+  $('lightboxCloseBtn')?.addEventListener('click', closeLightbox);
+  $('lightboxCancelDeleteBtn')?.addEventListener('click', () => cancelLightboxDelete());
+  $('lightboxPrevBtn')?.addEventListener('click', () => navigateLightbox(-1).catch(() => {}));
+  $('lightboxNextBtn')?.addEventListener('click', () => navigateLightbox(1).catch(() => {}));
+  bindLightboxGestures();
+  document.addEventListener('keydown', (e) => {
+    const modal = $('lightboxModal');
+    if (!modal || modal.classList.contains('hidden')) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeLightbox();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      navigateLightbox(-1).catch(() => {});
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      navigateLightbox(1).catch(() => {});
+    }
+  });
 
   // Poll pending deletes periodically while user is viewing the deletes tab.
   setInterval(() => {

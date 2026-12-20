@@ -567,7 +567,8 @@ func (m *MockPhotoLibrary) StartMediaServer(ctx context.Context) (MediaStreamEnd
 	token := hex.EncodeToString(tok[:])
 	mux := http.NewServeMux()
 	mux.HandleFunc("/media", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Stream-Token") != token {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Header.Get("X-Stream-Token") != token && r.URL.Query().Get("token") != token {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
