@@ -652,7 +652,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 let chunkSize = 64 * 1024
                 while remaining > 0 {
                     let want = Int(min(Int64(chunkSize), remaining))
-                    guard let data = try? handle.read(upToCount: want), let d = data, !d.isEmpty else { break }
+                    guard let d = try? handle.read(upToCount: want), !d.isEmpty else { break }
                     if !sendAll(fd, d) { break }
                     remaining -= Int64(d.count)
                 }
@@ -688,7 +688,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 options: options,
                 dataReceivedHandler: { data in
                     if data.isEmpty { return }
-                    if !sendAll(fd, data) {
+                    if !self.sendAll(fd, data) {
                         if let id = requestID {
                             manager.cancelDataRequest(id)
                         } else {
@@ -750,7 +750,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 let sliceEnd = Int(min(end, chunkEnd) - chunkStart + 1)
                 if sliceStart < sliceEnd && sliceEnd <= data.count {
                     let sub = data.subdata(in: sliceStart..<sliceEnd)
-                    if sendAll(fd, sub) {
+                    if self.sendAll(fd, sub) {
                         sent += Int64(sub.count)
                         if sent >= contentLen {
                             if let id = requestID {
