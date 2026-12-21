@@ -139,6 +139,7 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
       ? {
         asset_ids: ids,
         force: true,
+        sort: state.gallery.sort || undefined,
         concurrency: cfg.concurrency || undefined,
         frame_count: cfg.frame_count || undefined,
         max_width: cfg.max_width || undefined,
@@ -149,6 +150,7 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
         media_type: state.scope.mediaType || undefined,
         vision_filter: state.scope.visionFilter || undefined,
         force: !state.scope.unprocessedOnly,
+        sort: state.gallery.sort || undefined,
         concurrency: cfg.concurrency || undefined,
         frame_count: cfg.frame_count || undefined,
         max_width: cfg.max_width || undefined,
@@ -168,6 +170,11 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
       },
     });
     state.task = task;
+    emit('task-screening-started', {
+      sourceId: src.id,
+      force: Boolean(scope.force),
+      assetIds: Array.isArray(scope.asset_ids) ? scope.asset_ids : null,
+    });
     if (ids) {
       toast(needApply ? `已应用最新检测项并启动重筛（${ids.length} 项）` : `已启动重筛（${ids.length} 项）`, 'success');
     } else {
@@ -273,6 +280,17 @@ export function connectSSE() {
       emit('sse-decision', evt);
     } catch { /* ignore */ }
   });
+  sse.addEventListener('asset.evaluating', (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      if (evt.source_id && evt.source_id !== state.currentSourceId) return;
+      emit('sse-evaluating', {
+        source_id: evt.source_id,
+        task_id: evt.task_id,
+        asset_id: evt.asset_id,
+      });
+    } catch { /* ignore */ }
+  });
   sse.addEventListener('source.scanned', (e) => {
     try {
       const evt = JSON.parse(e.data);
@@ -346,6 +364,11 @@ export function connectSSE() {
   sse.addEventListener('vision.indexing', (e) => {
     try {
       emit('vision-status', ssePayload(JSON.parse(e.data)));
+    } catch { /* ignore malformed event */ }
+  });
+  sse.addEventListener('embed.indexing', (e) => {
+    try {
+      emit('embed-status', ssePayload(JSON.parse(e.data)));
     } catch { /* ignore malformed event */ }
   });
   sse.addEventListener('mobile.presence', (e) => {

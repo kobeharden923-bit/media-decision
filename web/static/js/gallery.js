@@ -13,8 +13,186 @@ let calibrationContext = null;
 let calibrationApplyBusy = false;
 let rescueSeq = 0;
 let rescueMatches = [];
-let rescueMeta = { seedsCount: 0, label: '', seedIds: [] };
+let rescueMeta = { seedsCount: 0, label: '', seedIds: [], engine: '' };
 let rescueBusy = false;
+const cardPulseTimers = new WeakMap();
+const activePulseCards = new Set();
+const CARD_STATUS_CLASSES = ['status-kept', 'status-review', 'status-filtered', 'status-error', 'status-pending'];
+let evaluatingIds = new Set();
+let latestEvaluatingAssetId = null;
+let followScreening = false;
+let followPausedByUser = false;
+let lastFollowScrollAt = 0;
+let followLoadAttempts = 0;
+let programmaticScrollUntil = 0;
+let forceRescreenState = null;
+
+function maskPendingIfForceRescreen(item) {
+  if (!item || !forceRescreenState || !isTaskRunning()) return item;
+  const id = Number(item.id);
+  if (forceRescreenState.targetIds && !forceRescreenState.targetIds.has(id)) return item;
+  if (forceRescreenState.decidedIds.has(id)) return item;
+  item.status = 'pending';
+  item.match_score = null;
+  item.reason_tag = '';
+  item.manual_override = false;
+  item.error_msg = '';
+  item.scores = {};
+  item.decision = null;
+  item.latency_ms = 0;
+  return item;
+}
+
+function cardStatusClass(status) {
+  switch (status) {
+    case 'kept': return 'status-kept';
+    case 'review': return 'status-review';
+    case 'filtered': return 'status-filtered';
+    case 'error': return 'status-error';
+    default: return 'status-pending';
+  }
+}
+
+function isTaskRunning() {
+  return Boolean(state.task && ['running', 'queued'].includes(state.task.status));
+}
+
+function setScreeningFollowPillVisible(visible) {
+  const pill = document.getElementById('screeningFollowPill');
+  if (pill) pill.classList.toggle('hidden', !visible);
+}
+
+function clearCardPulse(card) {
+  if (!card) return;
+  const timer = cardPulseTimers.get(card);
+  if (timer) {
+    clearTimeout(timer);
+    cardPulseTimers.delete(card);
+  }
+  activePulseCards.delete(card);
+  card.classList.remove('just-decided');
+}
+
+function clearAllPulseTimers() {
+  for (const card of Array.from(activePulseCards)) {
+    const timer = cardPulseTimers.get(card);
+    if (timer) clearTimeout(timer);
+    cardPulseTimers.delete(card);
+    card.classList.remove('just-decided');
+  }
+  activePulseCards.clear();
+  document.querySelectorAll('#galleryGrid .asset-card').forEach((card) => {
+    const timer = cardPulseTimers.get(card);
+    if (timer) {
+      clearTimeout(timer);
+      cardPulseTimers.delete(card);
+    }
+    card.classList.remove('just-decided');
+  });
+}
+
+function clearAllLiveAnimations() {
+  evaluatingIds = new Set();
+  latestEvaluatingAssetId = null;
+  clearAllPulseTimers();
+  document.querySelectorAll('#galleryGrid .asset-card').forEach((card) => {
+    card.classList.remove('is-evaluating', 'just-decided');
+  });
+  followScreening = false;
+  followPausedByUser = false;
+  followLoadAttempts = 0;
+  programmaticScrollUntil = 0;
+  forceRescreenState = null;
+  setScreeningFollowPillVisible(false);
+}
+
+function followActiveCard(assetId, { force = false } = {}) {
+  if (!followScreening || followPausedByUser || !isTaskRunning()) return;
+  const previewModal = document.getElementById('previewModal');
+  if (previewModal && !previewModal.classList.contains('hidden')) return;
+  if (state.gallery.semanticActive) return;
+  const id = Number(assetId);
+  if (!id) return;
+  const grid = document.getElementById('galleryGrid');
+  const card = grid ? grid.querySelector(`.asset-card[data-asset-id="${id}"]`) : null;
+  if (card) {
+    followLoadAttempts = 0;
+    const area = document.getElementById('galleryArea');
+    if (!area) return;
+    const now = Date.now();
+    if (!force && now - lastFollowScrollAt < 280) return;
+    const areaRect = area.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const cardCenter = cardRect.top + cardRect.height / 2;
+    const middleTop = areaRect.top + areaRect.height * 0.3;
+    const middleBottom = areaRect.top + areaRect.height * 0.7;
+    const inMiddleBand = cardCenter >= middleTop && cardCenter <= middleBottom;
+    if (inMiddleBand && !force) return;
+    lastFollowScrollAt = now;
+    programmaticScrollUntil = now + 500;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    return;
+  }
+  const g = state.gallery;
+  if (g.hasMore && !g.loadingMore && !g.loading && g.items.length < 1500 && followLoadAttempts < 12) {
+    followLoadAttempts++;
+    loadMoreAssets();
+  }
+}
+
+function pauseFollowByUser() {
+  if (!followScreening || followPausedByUser || !isTaskRunning()) return;
+  followPausedByUser = true;
+  setScreeningFollowPillVisible(true);
+}
+
+function applyScreeningStarted(payload) {
+  if (payload?.sourceId && payload.sourceId !== state.currentSourceId) return;
+  clearAllLiveAnimations();
+  followScreening = true;
+  followPausedByUser = false;
+  followLoadAttempts = 0;
+  lastFollowScrollAt = 0;
+  setScreeningFollowPillVisible(false);
+  if (payload?.force === true) {
+    const rawIds = Array.isArray(payload.assetIds) ? payload.assetIds : null;
+    const targetIds = rawIds && rawIds.length
+      ? new Set(rawIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0))
+      : null;
+    forceRescreenState = { targetIds, decidedIds: new Set() };
+    for (const item of state.gallery.items || []) {
+      if (targetIds && !targetIds.has(Number(item.id))) continue;
+      const oldStatus = item.status || 'pending';
+      item.status = 'pending';
+      item.match_score = null;
+      item.reason_tag = '';
+      item.manual_override = false;
+      item.error_msg = '';
+      item.scores = {};
+      item.decision = null;
+      item.latency_ms = 0;
+      if (oldStatus !== 'pending') adjustCounts(oldStatus, 'pending');
+      updateCardDOM(item);
+    }
+    renderStatusTabs();
+  }
+}
+
+function applySseEvaluating(payload) {
+  if (!payload) return;
+  if (payload.source_id && payload.source_id !== state.currentSourceId) return;
+  const id = Number(payload.asset_id ?? payload.assetId ?? 0);
+  if (!id) return;
+  if (isTaskRunning() && !followScreening && !followPausedByUser) followScreening = true;
+  evaluatingIds.add(id);
+  latestEvaluatingAssetId = id;
+  const card = document.querySelector(`#galleryGrid .asset-card[data-asset-id="${id}"]`);
+  if (card) {
+    clearCardPulse(card);
+    card.classList.add('is-evaluating');
+  }
+  followActiveCard(id);
+}
 
 function normalizeCounts(raw) {
   const c = raw || {};
@@ -103,11 +281,45 @@ function renderBatchButtons() {
   if (intentBtn) intentBtn.classList.toggle('hidden', isLocal);
 }
 
+export function renderSemanticControls() {
+  const g = state.gallery;
+  const input = document.getElementById('gallerySearch');
+  const btn = document.getElementById('semanticSearchToggle');
+  const available = Boolean(state.currentSourceId && state.embedStatus?.available);
+  if (btn) {
+    btn.classList.toggle('hidden', !available);
+    const on = Boolean(g.semanticMode && available);
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.textContent = on ? '语义搜 · 开' : '语义搜';
+  }
+  if (input) {
+    input.placeholder = g.semanticMode && available
+      ? '输入任意中文/英文画面描述做语义秒搜（回车搜索）…'
+      : '搜索文件名 / 路径 / OCR 文字 / 原因标签…';
+  }
+}
+
 function renderStreamStatus() {
   const text = document.getElementById('galleryStreamText');
   const retry = document.getElementById('galleryRetryBtn');
   if (!text) return;
   const g = state.gallery;
+  if (g.semanticActive || g.semanticMode) {
+    if (g.semanticError) {
+      text.textContent = `语义搜失败：${g.semanticError}`;
+    } else if (g.semanticLoading || g.loading) {
+      text.textContent = '正在语义搜索…';
+    } else if (g.semanticActive) {
+      text.textContent = `语义搜到 ${g.semanticTotal} 项（已显示 ${g.items.length} 项 · 已索引 ${g.semanticIndexed} 项）`;
+    } else if (!state.currentSourceId) {
+      text.textContent = '';
+    } else {
+      text.textContent = '输入画面描述后回车开始语义秒搜（清空输入恢复普通浏览）';
+    }
+    if (retry) retry.classList.toggle('hidden', !(g.semanticError || g.error));
+    return;
+  }
   if (g.error) {
     text.textContent = `加载失败：${g.error}`;
   } else if (g.loading || g.loadingMore) {
@@ -161,10 +373,27 @@ function renderSelectionState() {
   });
 }
 
-function updateCardDOM(item) {
+function updateCardDOM(item, { pulse = false } = {}) {
   if (!item) return;
   const card = document.querySelector(`#galleryGrid .asset-card[data-asset-id="${item.id}"]`);
   if (!card) return;
+  for (const cls of CARD_STATUS_CLASSES) card.classList.remove(cls);
+  card.classList.add(cardStatusClass(item.status));
+  if (!evaluatingIds.has(Number(item.id))) card.classList.remove('is-evaluating');
+  if (pulse && ['kept', 'review', 'filtered'].includes(item.status)) {
+    clearCardPulse(card);
+    void card.offsetWidth;
+    card.classList.add('just-decided');
+    const timer = setTimeout(() => {
+      card.classList.remove('just-decided');
+      cardPulseTimers.delete(card);
+      activePulseCards.delete(card);
+    }, 1200);
+    cardPulseTimers.set(card, timer);
+    activePulseCards.add(card);
+  } else if (!['kept', 'review', 'filtered'].includes(item.status)) {
+    clearCardPulse(card);
+  }
   const scoreEl = card.querySelector('.asset-score');
   if (scoreEl) {
     const score = item.match_score === null || item.match_score === undefined ? '—' : String(item.match_score);
@@ -197,12 +426,21 @@ function cardHTML(a) {
   const reasonHtml = reason ? `${escapeHtml(reason)}${a.manual_override ? ' · 人工' : ''}` : '';
   const typeLabel = a.media_type === 'video' ? '▶ 视频' : '▧ 图片';
   const duration = a.media_type === 'video' && a.duration > 0 ? ` · ${Number(a.duration).toFixed(1)}s` : '';
-  return `<article class="asset-card${selected ? ' selected' : ''}" data-asset-id="${a.id}">
+  const semRaw = a.semantic_score;
+  const semNum = semRaw === null || semRaw === undefined ? NaN : Number(semRaw);
+  const semanticBadge = Number.isFinite(semNum)
+    ? `<span class="semantic-badge">语义 ${Math.max(0, Math.min(100, Math.round(semNum)))}%</span>`
+    : '';
+  const cardClasses = ['asset-card', cardStatusClass(a.status)];
+  if (selected) cardClasses.push('selected');
+  if (evaluatingIds.has(Number(a.id))) cardClasses.push('is-evaluating');
+  return `<article class="${cardClasses.join(' ')}" data-asset-id="${a.id}">
     <div class="asset-thumb">
       <label class="asset-check" title="选择">
         <input type="checkbox" data-select-asset="${a.id}" ${selected ? 'checked' : ''}>
       </label>
       <span class="asset-score">${escapeHtml(score)}</span>
+      ${semanticBadge}
       <span class="asset-type">${typeLabel}</span>
       <img src="${thumb}" loading="lazy" alt="${escapeHtml(a.filename)}" onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<span class=&quot;thumb-placeholder&quot;>▧</span>')">
     </div>
@@ -229,7 +467,17 @@ function renderAllCards() {
     if (empty) empty.classList.add('hidden');
   } else {
     grid.innerHTML = '';
-    if (empty) empty.classList.toggle('hidden', Boolean(g.loading || g.error));
+    if (empty) {
+      if (g.semanticMode) {
+        empty.textContent = g.semanticLoading
+          ? '正在语义搜索…'
+          : (g.semanticQuery ? '没有找到语义相关的素材' : '输入任意中文 / 英文画面描述后回车开始语义秒搜');
+      } else {
+        empty.textContent = '当前筛选条件下没有素材';
+      }
+      empty.classList.toggle('hidden', Boolean(g.loading || g.error) && !g.semanticMode);
+      if (g.semanticMode && !g.semanticLoading && !g.semanticActive && !g.error) empty.classList.remove('hidden');
+    }
   }
   renderSelectionState();
   renderStreamStatus();
@@ -268,6 +516,7 @@ function galleryQueryParams(page, pageSize) {
 
 function maybeAutoLoadMore() {
   const g = state.gallery;
+  if (g.semanticActive) return;
   if (!g.hasMore || g.loading || g.loadingMore || g.error) return;
   const area = document.getElementById('galleryArea');
   const sentinel = document.getElementById('gallerySentinel');
@@ -277,8 +526,99 @@ function maybeAutoLoadMore() {
   if (s.top <= a.bottom + 260) loadMoreAssets();
 }
 
+export async function runSemanticSearch({ keepSelection = false } = {}) {
+  const g = state.gallery;
+  const input = document.getElementById('gallerySearch');
+  const rawQuery = String(input?.value ?? g.semanticQuery ?? '').trim();
+  if (!rawQuery) {
+    g.semanticActive = false;
+    g.semanticQuery = '';
+    g.semanticLoading = false;
+    g.semanticError = '';
+    g.q = '';
+    renderSemanticControls();
+    return loadAssets();
+  }
+  if (!state.currentSourceId) {
+    toast('请先选择媒体源', 'warn');
+    return;
+  }
+  if (!state.embedStatus?.available) {
+    toast('本地 SigLIP 2 图文向量尚不可用', 'warn');
+    return;
+  }
+  clearTimeout(searchTimer);
+  const seq = ++loadSeq;
+  g.semanticMode = true;
+  g.semanticActive = true;
+  g.semanticQuery = rawQuery;
+  g.q = rawQuery;
+  g.semanticLoading = true;
+  g.semanticError = '';
+  g.loading = true;
+  g.loadingMore = false;
+  g.hasMore = false;
+  g.error = '';
+  g.page = 1;
+  if (!keepSelection) {
+    state.selected.clear();
+    state.lastSelectedAssetId = null;
+  }
+  const area = document.getElementById('galleryArea');
+  if (area) area.scrollTop = 0;
+  renderSemanticControls();
+  renderAllCards();
+  renderSelectionState();
+  try {
+    const res = await api('/api/v1/assets/semantic-search', {
+      method: 'POST',
+      body: {
+        source_id: state.currentSourceId,
+        query: rawQuery,
+        limit: 120,
+        status: ['kept', 'review', 'filtered', 'pending'].includes(g.statusTab) ? g.statusTab : 'all',
+      },
+    });
+    if (seq !== loadSeq) return;
+    const items = Array.isArray(res?.items) ? res.items : [];
+    g.items = items;
+    g.total = Number(res?.total ?? items.length);
+    g.semanticTotal = Number(res?.total ?? items.length);
+    g.semanticIndexed = Number(res?.indexed_count ?? 0);
+    g.semanticModelId = res?.model_id || '';
+    g.semanticLoading = false;
+    g.loading = false;
+    g.semanticError = '';
+    g.error = '';
+    const loadedIds = new Set(g.items.map((a) => a.id));
+    for (const id of [...state.selected]) {
+      if (!loadedIds.has(id)) state.selected.delete(id);
+    }
+    renderAllCards();
+    renderSelectionState();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    g.semanticLoading = false;
+    g.loading = false;
+    g.semanticError = err?.message || String(err);
+    g.items = [];
+    g.total = 0;
+    g.semanticTotal = 0;
+    renderSemanticControls();
+    renderAllCards();
+    renderSelectionState();
+    toast(`语义搜索失败: ${g.semanticError}`, 'error');
+  }
+}
+
 export async function loadAssets({ reset = true } = {}) {
   if (!reset) return loadMoreAssets();
+  const gBefore = state.gallery;
+  const inputBefore = document.getElementById('gallerySearch');
+  const semanticVal = String(inputBefore?.value ?? '').trim();
+  if (gBefore.semanticMode && gBefore.semanticActive && semanticVal) {
+    return runSemanticSearch({ keepSelection: false });
+  }
   const seq = ++loadSeq;
   const g = state.gallery;
   g.items = [];
@@ -337,6 +677,7 @@ export async function loadAssets({ reset = true } = {}) {
 
 export async function loadMoreAssets() {
   const g = state.gallery;
+  if (g.semanticActive) return;
   if (!state.currentSourceId || g.loading || g.loadingMore || !g.hasMore || g.error) return;
   const seq = ++loadSeq;
   g.loadingMore = true;
@@ -347,19 +688,22 @@ export async function loadMoreAssets() {
     if (seq !== loadSeq) return;
     const fetched = Array.isArray(page?.items) ? page.items : [];
     const existing = new Set(g.items.map((a) => a.id));
-    const newItems = fetched.filter((a) => !existing.has(a.id));
+    const newItems = fetched.filter((a) => !existing.has(a.id)).map(maskPendingIfForceRescreen);
     if (newItems.length) {
       g.items.push(...newItems);
       appendCards(newItems);
     }
     g.total = Number(page?.total ?? g.total);
     g.page = Number(page?.page || nextPage);
-    if (page?.counts) g.counts = normalizeCounts(page.counts);
+    if (page?.counts && !forceRescreenState) g.counts = normalizeCounts(page.counts);
     g.hasMore = g.items.length < g.total && fetched.length > 0;
     g.loadingMore = false;
     renderStatusTabs();
     renderSelectionState();
     renderStreamStatus();
+    if (latestEvaluatingAssetId && followScreening && !followPausedByUser && isTaskRunning()) {
+      followActiveCard(latestEvaluatingAssetId);
+    }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => maybeAutoLoadMore());
     else maybeAutoLoadMore();
   } catch (err) {
@@ -374,6 +718,10 @@ export async function loadMoreAssets() {
 export async function refreshInPlace() {
   if (!state.currentSourceId) {
     await loadAssets({ reset: true });
+    return;
+  }
+  if (state.gallery.semanticActive && state.gallery.semanticQuery) {
+    await runSemanticSearch({ keepSelection: true });
     return;
   }
   const seq = ++loadSeq;
@@ -429,6 +777,14 @@ function adjustCounts(oldStatus, newStatus) {
 function applyDecisionToGallery(assetId, decision) {
   const id = Number(assetId);
   if (!id || !decision) return;
+  if (forceRescreenState) forceRescreenState.decidedIds.add(id);
+  evaluatingIds.delete(id);
+  if (latestEvaluatingAssetId === id) {
+    const remaining = Array.from(evaluatingIds);
+    latestEvaluatingAssetId = remaining.length ? remaining[remaining.length - 1] : null;
+  }
+  const existingCard = document.querySelector(`#galleryGrid .asset-card[data-asset-id="${id}"]`);
+  if (existingCard) existingCard.classList.remove('is-evaluating');
   const item = state.gallery.items.find((a) => a.id === id);
   if (!item) return;
   const oldStatus = item.status || 'pending';
@@ -441,7 +797,11 @@ function applyDecisionToGallery(assetId, decision) {
   if (Object.prototype.hasOwnProperty.call(decision, 'latency_ms')) item.latency_ms = decision.latency_ms;
   adjustCounts(oldStatus, item.status || 'pending');
   renderStatusTabs();
-  updateCardDOM(item);
+  const running = isTaskRunning();
+  const manualOverride = Boolean(decision.manual_override);
+  const isSemanticSkip = item.reason_tag === 'SEMANTIC-SKIP';
+  updateCardDOM(item, { pulse: running || manualOverride });
+  if (running && !isSemanticSkip) followActiveCard(id);
   emit('gallery-item-updated', item);
 }
 
@@ -456,7 +816,7 @@ function applyBatchStatusToGallery(ids, status) {
     item.reason_tag = 'manual_batch';
     item.manual_override = true;
     adjustCounts(oldStatus, status);
-    updateCardDOM(item);
+    updateCardDOM(item, { pulse: true });
     emit('gallery-item-updated', item);
   }
   renderStatusTabs();
@@ -575,6 +935,8 @@ function rescueApplyAllState() {
     const parts = [];
     if (rescueMeta.seedsCount) parts.push(`种子 ${rescueMeta.seedsCount} 个`);
     if (rescueMeta.label) parts.push(rescueMeta.label);
+    if (rescueMeta.engine === 'siglip2') parts.push('SigLIP 2');
+    else if (rescueMeta.engine === 'vision') parts.push('Apple Vision');
     parts.push(`待处理 ${rescueMatches.length} 项`);
     info.textContent = parts.join(' · ');
   }
@@ -592,7 +954,7 @@ async function loadSimilarRescue(seedIds, label) {
   const seq = ++rescueSeq;
   const body = document.getElementById('similarRescueBody');
   rescueMatches = [];
-  rescueMeta = { seedsCount: 0, label, seedIds };
+  rescueMeta = { seedsCount: 0, label, seedIds, engine: '' };
   rescueApplyAllState();
   if (!body) return;
   if (!state.currentSourceId) {
@@ -617,6 +979,7 @@ async function loadSimilarRescue(seedIds, label) {
     });
     if (seq !== rescueSeq) return;
     rescueMeta.seedsCount = Number(res?.seeds_count || 0);
+    rescueMeta.engine = res?.engine || '';
     rescueMatches = Array.isArray(res?.matches) ? res.matches : [];
     renderSimilarRescue();
   } catch (err) {
@@ -637,8 +1000,10 @@ function renderSimilarRescue() {
     body.innerHTML = `<div class="empty-state">${escapeHtml(hint)}</div>`;
     return;
   }
+  const engineLabel = rescueMeta.engine === 'siglip2' ? 'SigLIP 2 图文向量' : (rescueMeta.engine === 'vision' ? 'Apple Vision 特征' : '');
+  const engineHint = engineLabel ? `匹配引擎：${engineLabel}。` : '';
   body.innerHTML = `
-    <div class="rescue-summary muted">按视觉相似度从高到低排列；确认漏筛的素材可标记为保留，也可点击缩略图进入预览。</div>
+    <div class="rescue-summary muted">${engineHint}按视觉相似度从高到低排列；确认漏筛的素材可标记为保留，也可点击缩略图进入预览。</div>
     <div class="rescue-list">
       ${rescueMatches.map((m) => {
         const id = Number(m.asset_id);
@@ -1019,10 +1384,63 @@ export function initGallery() {
   });
   document.getElementById('gallerySearch')?.addEventListener('input', (e) => {
     clearTimeout(searchTimer);
+    const val = e.target.value.trim();
+    const g = state.gallery;
+    if (g.semanticMode) {
+      if (!val) {
+        if (g.semanticActive) {
+          g.semanticActive = false;
+          g.semanticQuery = '';
+          g.semanticLoading = false;
+          g.semanticError = '';
+          g.q = '';
+          renderSemanticControls();
+          loadAssets();
+        } else {
+          g.q = '';
+          renderStreamStatus();
+        }
+        return;
+      }
+      searchTimer = setTimeout(() => {
+        if (state.gallery.semanticMode) runSemanticSearch();
+      }, 650);
+      return;
+    }
     searchTimer = setTimeout(() => {
-      state.gallery.q = e.target.value.trim();
+      state.gallery.q = val;
       loadAssets();
     }, 300);
+  });
+  document.getElementById('gallerySearch')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !state.gallery.semanticMode) return;
+    e.preventDefault();
+    clearTimeout(searchTimer);
+    runSemanticSearch();
+  });
+  document.getElementById('semanticSearchToggle')?.addEventListener('click', () => {
+    if (!state.embedStatus?.available) return toast('本地 SigLIP 2 图文向量尚不可用', 'warn');
+    const g = state.gallery;
+    const input = document.getElementById('gallerySearch');
+    g.semanticMode = !g.semanticMode;
+    if (!g.semanticMode) {
+      g.semanticActive = false;
+      g.semanticQuery = '';
+      g.semanticLoading = false;
+      g.semanticError = '';
+      g.q = '';
+      if (input) input.value = '';
+      renderSemanticControls();
+      loadAssets();
+      return;
+    }
+    renderSemanticControls();
+    if (input && input.value.trim()) {
+      runSemanticSearch();
+    } else {
+      renderStreamStatus();
+      renderAllCards();
+    }
   });
   document.getElementById('gallerySort')?.addEventListener('change', (e) => {
     state.gallery.sort = e.target.value;
@@ -1087,6 +1505,24 @@ export function initGallery() {
   });
   document.getElementById('similarRescueApplyAllBtn')?.addEventListener('click', applyAllRescueKept);
 
+  const galleryArea = document.getElementById('galleryArea');
+  galleryArea?.addEventListener('wheel', pauseFollowByUser, { passive: true });
+  galleryArea?.addEventListener('touchmove', pauseFollowByUser, { passive: true });
+  galleryArea?.addEventListener('scroll', () => {
+    if (!followScreening || followPausedByUser || !isTaskRunning()) return;
+    if (Date.now() < programmaticScrollUntil) return;
+    pauseFollowByUser();
+  }, { passive: true });
+  document.getElementById('screeningFollowPill')?.addEventListener('click', () => {
+    followPausedByUser = false;
+    setScreeningFollowPillVisible(false);
+    const latest = latestEvaluatingAssetId || Array.from(evaluatingIds).slice(-1)[0] || null;
+    if (latest) {
+      lastFollowScrollAt = 0;
+      followActiveCard(latest, { force: true });
+    }
+  });
+
   document.getElementById('galleryGrid')?.addEventListener('click', (e) => {
     const checkWrap = e.target.closest('.asset-check');
     if (checkWrap) {
@@ -1119,9 +1555,11 @@ export function initGallery() {
   on('refresh-assets', () => refreshInPlace());
   on('scope-changed', () => loadAssets());
   on('source-changed', () => {
+    clearAllLiveAnimations();
     rescueSeq++;
     rescueMatches = [];
     document.getElementById('similarRescueModal')?.classList.add('hidden');
+    renderSemanticControls();
     renderBatchButtons();
     updateCheckFilterOptions();
     calibrationPreview = null;
@@ -1146,6 +1584,30 @@ export function initGallery() {
   });
   on('selection-changed', renderSelectionState);
   on('render-sources', renderBatchButtons);
+  on('embed-status-changed', (st) => {
+    renderSemanticControls();
+    if (!st?.available && state.gallery.semanticMode) {
+      const g = state.gallery;
+      const wasSemantic = g.semanticActive || g.items.some((a) => a.semantic_score !== undefined);
+      g.semanticMode = false;
+      g.semanticActive = false;
+      g.semanticQuery = '';
+      g.semanticLoading = false;
+      g.semanticError = '';
+      g.q = '';
+      const input = document.getElementById('gallerySearch');
+      if (input) input.value = '';
+      renderSemanticControls();
+      if (wasSemantic) loadAssets();
+    }
+  });
+  on('task-screening-started', applyScreeningStarted);
+  on('sse-evaluating', applySseEvaluating);
+  on('task-status-changed', (task) => {
+    const status = task?.status || '';
+    if (status === 'running' || status === 'queued') return;
+    clearAllLiveAnimations();
+  });
   on('sse-decision', (evt) => {
     const data = evt?.data && !evt?.decision ? evt.data : evt;
     const decision = data?.decision || evt?.decision || null;
@@ -1167,6 +1629,7 @@ export function initGallery() {
 
   initSentinelObserver();
   renderCheckFilterState();
+  renderSemanticControls();
   renderBatchButtons();
   renderStreamStatus();
   renderSelectionState();

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"media-decision/internal/embed"
 	"media-decision/internal/jobs"
 	"media-decision/internal/lanaddr"
 	"media-decision/internal/media"
@@ -37,6 +38,7 @@ func main() {
 	requireAuthLocalhost := flag.Bool("require-auth-localhost", false, "require auth token from localhost too")
 	noNotify := flag.Bool("no-notify", false, "disable desktop notifications on task completion")
 	noVision := flag.Bool("no-vision", false, "disable local Apple Vision helper/indexing")
+	noEmbed := flag.Bool("no-embed", false, "disable local SigLIP 2 embedding/indexing")
 	flag.Parse()
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
@@ -73,7 +75,20 @@ func main() {
 	}
 	visionIndexer := vision.NewIndexer(st, previewer, visionAnalyzer, broker)
 	defer visionIndexer.Close()
-	runner.OnTaskFinished = visionIndexer.EnqueueSource
+	var embedder embed.Embedder
+	if *noEmbed {
+		embedder = embed.NewDisabledEmbedder()
+	} else {
+		embedder = embed.NewDefaultSubprocessEmbedder()
+	}
+	embedIndexer := embed.NewIndexer(st, previewer, embedder, broker)
+	defer embedder.Close()
+	defer embedIndexer.Close()
+	runner.Embedder = embedder
+	runner.OnTaskFinished = func(sourceID string) {
+		visionIndexer.EnqueueSource(sourceID)
+		embedIndexer.EnqueueSource(sourceID)
+	}
 	srv := &server.Server{
 		Store:                  st,
 		Previewer:              previewer,
@@ -81,6 +96,8 @@ func main() {
 		Broker:                 broker,
 		Runner:                 runner,
 		VisionIndexer:          visionIndexer,
+		Embedder:               embedder,
+		EmbedIndexer:           embedIndexer,
 		MagpieBase:             *magpie,
 		MagpieToken:            *token,
 		StaticFS:               web.StaticFS(),
@@ -90,6 +107,13 @@ func main() {
 		if sources, err := st.ListSources(ctx); err == nil {
 			for _, src := range sources {
 				visionIndexer.EnqueueSource(src.ID)
+			}
+		}
+	}
+	if embedder.Available() {
+		if sources, err := st.ListSources(ctx); err == nil {
+			for _, src := range sources {
+				embedIndexer.EnqueueSource(src.ID)
 			}
 		}
 	}

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"math"
 	"media-decision/internal/decision"
+	"media-decision/internal/embed"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"media-decision/internal/vision"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -127,12 +129,14 @@ func (h *runHandle) stopReason() string {
 }
 
 type Runner struct {
-	Store          *store.Store
-	Broker         *Broker
-	Previewer      Previewer
-	EngineFactory  EngineFactory
-	Notify         Notifier
-	OnTaskFinished func(sourceID string)
+	Store                 *store.Store
+	Broker                *Broker
+	Previewer             Previewer
+	EngineFactory         EngineFactory
+	Notify                Notifier
+	OnTaskFinished        func(sourceID string)
+	Embedder              embed.Embedder
+	CoarseRecallMinAssets int
 
 	mu               sync.Mutex
 	runs             map[string]*runHandle
@@ -164,6 +168,13 @@ func (r *Runner) publish(e protocol.SSEEvent) {
 
 func (r *Runner) Recover(ctx context.Context) error {
 	return r.Store.RecoverRunningTasks(ctx)
+}
+
+func (r *Runner) coarseRecallMinAssets() int {
+	if r != nil && r.CoarseRecallMinAssets > 0 {
+		return r.CoarseRecallMinAssets
+	}
+	return 300
 }
 
 func (r *Runner) factory() EngineFactory {
@@ -377,9 +388,11 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 		return units
 	}
 	assetByID := make(map[int64]protocol.Asset, len(batch))
+	batchIndex := make(map[int64]int, len(batch))
 	candidates := make([]vision.BurstCandidate, 0, len(batch))
-	for _, a := range batch {
+	for idx, a := range batch {
 		assetByID[a.ID] = a
+		batchIndex[a.ID] = idx
 		emb, ok := embeddings[a.ID]
 		if !ok {
 			continue
@@ -400,7 +413,11 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 		return units
 	}
 	groups := vision.ClusterBurstAssets(candidates, 8, 0.94)
-	units := make([]burstWorkUnit, 0, len(batch))
+	type indexedUnit struct {
+		index int
+		unit  burstWorkUnit
+	}
+	indexedUnits := make([]indexedUnit, 0, len(batch))
 	grouped := map[int64]bool{}
 	for _, g := range groups {
 		members := make([]protocol.Asset, 0, len(g.Members))
@@ -413,6 +430,10 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 		if len(members) == 0 {
 			continue
 		}
+		// Preserve the original gallery batch order inside each burst group.
+		sort.SliceStable(members, func(i, j int) bool {
+			return batchIndex[members[i].ID] < batchIndex[members[j].ID]
+		})
 		repID := g.RepresentativeID
 		foundRep := false
 		for _, a := range members {
@@ -424,13 +445,26 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 		if !foundRep {
 			repID = members[0].ID
 		}
-		units = append(units, burstWorkUnit{repID: repID, members: members, burst: len(members) > 1})
+		indexedUnits = append(indexedUnits, indexedUnit{
+			index: batchIndex[members[0].ID],
+			unit:  burstWorkUnit{repID: repID, members: members, burst: len(members) > 1},
+		})
 	}
-	for _, a := range batch {
+	for idx, a := range batch {
 		if grouped[a.ID] {
 			continue
 		}
-		units = append(units, burstWorkUnit{members: []protocol.Asset{a}})
+		indexedUnits = append(indexedUnits, indexedUnit{
+			index: idx,
+			unit:  burstWorkUnit{members: []protocol.Asset{a}},
+		})
+	}
+	sort.SliceStable(indexedUnits, func(i, j int) bool {
+		return indexedUnits[i].index < indexedUnits[j].index
+	})
+	units := make([]burstWorkUnit, 0, len(indexedUnits))
+	for _, iu := range indexedUnits {
+		units = append(units, iu.unit)
 	}
 	return units
 }
@@ -560,9 +594,16 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 	}
 
 	initialRS := h.currentRule()
-	if n, err := r.Store.CountPendingAssetsForTask(context.Background(), task.SourceID, initialRS.Signature, scope); err == nil {
+	var pendingIDs []int64
+	var pendingCount int
+	var runErr error
+	pendingIDs, pendingErr := r.Store.ListPendingAssetIDsForTask(context.Background(), task.SourceID, initialRS.Signature, scope)
+	if pendingErr != nil {
+		runErr = pendingErr
+	} else {
+		pendingCount = len(pendingIDs)
 		stateMu.Lock()
-		task.TotalCount = task.DoneCount + n
+		task.TotalCount = task.DoneCount + pendingCount
 		stateMu.Unlock()
 	}
 	var visionEmbeddings map[int64]store.VisionEmbedding
@@ -607,29 +648,133 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 		}
 	}
 
-	after := int64(0)
-	var runErr error
-loop:
-	for {
-		if ctx.Err() != nil {
-			break
-		}
-		curRS := h.currentRule()
-		batch, err := r.Store.ListPendingAssetsForTask(ctx, task.SourceID, curRS.Signature, scope, 100, after)
-		if err != nil {
-			if ctx.Err() == nil {
-				runErr = err
+	// Optional SigLIP 2 semantic coarse recall: rank pending assets by cosine
+	// similarity to Brief, skip clearly irrelevant indexed assets as
+	// SEMANTIC-SKIP, and evaluate the remaining candidates. Both skipped and
+	// evaluated lists are restored to the original gallery order before any
+	// decision or D1 call so live SSE/review progress sweeps top-to-bottom.
+	evalIDs := append([]int64(nil), pendingIDs...)
+	semanticEnabled := cfg.SemanticRecallEnabled
+	if scope.SemanticRecall != nil {
+		semanticEnabled = *scope.SemanticRecall
+	}
+	minRecallAssets := r.coarseRecallMinAssets()
+	planRS := h.currentRule()
+	if runErr == nil && semanticEnabled && r.Embedder != nil && r.Embedder.Available() &&
+		strings.TrimSpace(planRS.Brief) != "" && len(scope.AssetIDs) == 0 &&
+		pendingCount >= minRecallAssets && ctx.Err() == nil {
+		if briefVecs, info, err := r.Embedder.EmbedTexts(ctx, []string{planRS.Brief}); err == nil && len(briefVecs) > 0 && len(briefVecs[0]) > 0 {
+			modelID := strings.TrimSpace(info.ModelID)
+			if modelID == "" {
+				modelID = r.Embedder.ModelID()
 			}
-			break
+			if modelID == "" {
+				modelID = embed.DefaultModelID
+			}
+			if embeddings, err := r.Store.ListSourceEmbeddings(ctx, task.SourceID, modelID); err == nil {
+				vecByAsset := make(map[int64][]float32, len(embeddings))
+				for _, e := range embeddings {
+					vec := vision.DecodeFloat32s(e.Vector)
+					if len(vec) > 0 {
+						vecByAsset[e.AssetID] = vec
+					}
+				}
+				orderedEvaluate, skippedLowSim := embed.PartitionCoarseRecall(
+					briefVecs[0], pendingIDs, vecByAsset, cfg.SemanticRecallPercent, minRecallAssets,
+				)
+				skippedByID := make(map[int64]embed.SkippedCandidate, len(skippedLowSim))
+				for _, sk := range skippedLowSim {
+					skippedByID[sk.AssetID] = sk
+				}
+				orderedSet := make(map[int64]bool, len(orderedEvaluate))
+				for _, id := range orderedEvaluate {
+					orderedSet[id] = true
+				}
+				// Restore both result lists to the original pendingIDs order
+				// (which follows the gallery sort).
+				skippedInOrder := make([]embed.SkippedCandidate, 0, len(skippedLowSim))
+				evalInOrder := make([]int64, 0, len(orderedEvaluate))
+				for _, id := range pendingIDs {
+					if sk, ok := skippedByID[id]; ok {
+						skippedInOrder = append(skippedInOrder, sk)
+						continue
+					}
+					if orderedSet[id] {
+						evalInOrder = append(evalInOrder, id)
+					}
+				}
+				for start := 0; start < len(skippedInOrder); start += 100 {
+					if ctx.Err() != nil {
+						break
+					}
+					end := start + 100
+					if end > len(skippedInOrder) {
+						end = len(skippedInOrder)
+					}
+					chunk := skippedInOrder[start:end]
+					skippedIDs := make([]int64, 0, len(chunk))
+					for _, sk := range chunk {
+						skippedIDs = append(skippedIDs, sk.AssetID)
+					}
+					assetsMap, mapErr := r.Store.GetAssetsByIDs(ctx, skippedIDs)
+					if mapErr != nil {
+						if ctx.Err() == nil {
+							runErr = mapErr
+						}
+						break
+					}
+					for _, sk := range chunk {
+						if ctx.Err() != nil {
+							break
+						}
+						asset, ok := assetsMap[sk.AssetID]
+						if !ok {
+							continue
+						}
+						prob := embed.SigLIPProbability(sk.Similarity, info.LogitScale, info.LogitBias)
+						probPct := prob * 100
+						// round to 1 decimal for scores.semantic_prob
+						roundedProb := math.Round(probPct*10) / 10
+						saveRS := h.currentRule()
+						rejectCap := saveRS.RejectThreshold - 1
+						if rejectCap < 0 {
+							rejectCap = 0
+						}
+						score := int(math.Round(probPct))
+						if score > rejectCap {
+							score = rejectCap
+						}
+						if score < 0 {
+							score = 0
+						}
+						d := &protocol.Decision{
+							AssetID: sk.AssetID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
+							RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
+							Status: protocol.StatusFiltered, MatchScore: &score, ReasonTag: "SEMANTIC-SKIP",
+							Scores: map[string]float64{"semantic_prob": roundedProb}, LatencyMs: 0, OutputTokens: 0,
+						}
+						saved, _, err := r.saveEvalDecision(context.WithoutCancel(ctx), asset, saveRS, d)
+						if err != nil {
+							record(evalOutcome{isError: true, errMsg: err.Error()}, asset)
+						} else {
+							record(evalOutcome{decision: saved}, asset)
+						}
+					}
+				}
+				if ctx.Err() == nil && runErr == nil {
+					evalIDs = evalInOrder
+				}
+			}
 		}
-		if len(batch) == 0 {
-			break
-		}
-		after = batch[len(batch)-1].ID
-		units := burstUnitsForBatch(batch, visionEmbeddings)
+	}
+
+	processUnits := func(units []burstWorkUnit, batchLen int) {
 		wc := concurrency
 		if wc > len(units) {
 			wc = len(units)
+		}
+		if wc <= 0 {
+			return
 		}
 		ch := make(chan burstWorkUnit)
 		var wg sync.WaitGroup
@@ -655,8 +800,40 @@ loop:
 		}
 		close(ch)
 		wg.Wait()
-		if ctx.Err() != nil {
-			break loop
+		_ = batchLen
+	}
+
+	if runErr == nil {
+		for start := 0; start < len(evalIDs); start += 100 {
+			if ctx.Err() != nil {
+				break
+			}
+			end := start + 100
+			if end > len(evalIDs) {
+				end = len(evalIDs)
+			}
+			chunkIDs := evalIDs[start:end]
+			assetsMap, err := r.Store.GetAssetsByIDs(ctx, chunkIDs)
+			if err != nil {
+				if ctx.Err() == nil {
+					runErr = err
+				}
+				break
+			}
+			batch := make([]protocol.Asset, 0, len(chunkIDs))
+			for _, id := range chunkIDs {
+				if a, ok := assetsMap[id]; ok {
+					batch = append(batch, a)
+				}
+			}
+			if len(batch) == 0 {
+				continue
+			}
+			units := burstUnitsForBatch(batch, visionEmbeddings)
+			processUnits(units, len(batch))
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
 
@@ -767,6 +944,15 @@ func (r *Runner) saveEvalDecision(ctx context.Context, asset protocol.Asset, sav
 }
 
 func (r *Runner) evalOne(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
+	if ctx.Err() != nil {
+		return evalOutcome{canceled: true}
+	}
+	r.publish(protocol.SSEEvent{
+		Type:     "asset.evaluating",
+		TaskID:   task.ID,
+		SourceID: task.SourceID,
+		AssetID:  asset.ID,
+	})
 	start := time.Now()
 	dbCtx := context.WithoutCancel(ctx)
 	evalRS := h.currentRule()

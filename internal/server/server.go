@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"media-decision/internal/embed"
 	"media-decision/internal/jobs"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
@@ -31,6 +32,8 @@ type Server struct {
 	Broker        *jobs.Broker
 	Runner        *jobs.Runner
 	VisionIndexer *vision.Indexer
+	Embedder      embed.Embedder
+	EmbedIndexer  *embed.Indexer
 
 	MagpieBase  string
 	MagpieToken string
@@ -101,6 +104,12 @@ func (s *Server) Close() {
 	if s.VisionIndexer != nil {
 		_ = s.VisionIndexer.Close()
 	}
+	if s.EmbedIndexer != nil {
+		_ = s.EmbedIndexer.Close()
+	}
+	if s.Embedder != nil {
+		_ = s.Embedder.Close()
+	}
 }
 
 func (s *Server) client() *http.Client {
@@ -138,6 +147,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/sources/{id}/folders", s.handleSourceFolders)
 	mux.HandleFunc("GET /api/v1/sources/{id}/vision/status", s.handleVisionStatus)
 	mux.HandleFunc("POST /api/v1/sources/{id}/vision/reindex", s.handleVisionReindex)
+	mux.HandleFunc("GET /api/v1/sources/{id}/embed/status", s.handleEmbedStatus)
+	mux.HandleFunc("POST /api/v1/sources/{id}/embed/reindex", s.handleEmbedReindex)
 
 	// Cleanup / quarantine / duplicates / delete intents
 	mux.HandleFunc("POST /api/v1/sources/{id}/trash", s.handleTrash)
@@ -154,6 +165,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/assets/{id}", s.handleGetAsset)
 	mux.HandleFunc("POST /api/v1/assets/batch-override", s.handleBatchOverrideAssets)
 	mux.HandleFunc("POST /api/v1/assets/similar-rescue", s.handleSimilarRescue)
+	mux.HandleFunc("POST /api/v1/assets/semantic-search", s.handleSemanticSearch)
 	mux.HandleFunc("POST /api/v1/assets/{id}/override", s.handleOverrideAsset)
 	mux.HandleFunc("GET /api/v1/assets/{id}/thumb", s.handleAssetThumb)
 	mux.HandleFunc("GET /api/v1/assets/{id}/frames", s.handleAssetFrames)

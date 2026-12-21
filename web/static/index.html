@@ -81,6 +81,13 @@
             </div>
             <button id="visionReindexBtn" class="btn btn-mini" type="button" title="重新扫描本机 Apple Vision 元数据与特征向量">重建索引</button>
           </div>
+          <div id="embedStatusBar" class="vision-status-bar embed-status-bar hidden" role="status">
+            <div class="vision-status-text">
+              <strong><span id="embedStatusDot" class="vision-status-dot"></span>SigLIP 2 图文向量</strong>
+              <span id="embedStatusText">正在检查索引状态…</span>
+            </div>
+            <button id="embedReindexBtn" class="btn btn-mini" type="button" title="重新扫描本地 SigLIP 2 图文向量索引">重建索引</button>
+          </div>
         </section>
 
         <section class="panel-section">
@@ -218,6 +225,7 @@
           </div>
           <div class="toolbar-row toolbar-main-row">
             <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
+            <button id="semanticSearchToggle" class="btn btn-mini semantic-toggle-btn hidden" type="button" aria-pressed="false" title="切换 SigLIP 2 语义秒搜">语义搜</button>
             <select id="gallerySort" title="排序">
               <option value="score_desc">匹配分从高到低</option>
               <option value="score_asc">匹配分从低到高</option>
@@ -263,6 +271,8 @@
           </div>
           <div id="gallerySentinel" class="gallery-sentinel" aria-hidden="true"></div>
         </div>
+
+        <button id="screeningFollowPill" class="screening-follow-pill hidden" type="button" title="点击继续自动跟随当前筛选进度">已暂停自动跟随 · 继续跟随</button>
 
         <div id="batchActionBar" class="batch-action-bar hidden">
           <div class="batch-bar-left">

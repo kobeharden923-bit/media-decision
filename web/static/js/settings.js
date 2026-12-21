@@ -66,6 +66,13 @@ function renderSettingsBody() {
         <input id="cfgBurstSkip" type="checkbox"${s.burst_skip_enabled !== false ? ' checked' : ''}>
         <span>启用连拍聚类加速（同一连拍组仅推理代表图，高置信度过滤时其余相似帧直接标记为 BURST-SKIP；需本机 Apple Vision 特征）</span>
       </label>
+      <label class="check-row span-2">
+        <input id="cfgSemanticRecall" type="checkbox"${s.semantic_recall_enabled !== false ? ' checked' : ''}>
+        <span>启用 SigLIP 2 语义粗召回加速（≥300 张时先按 Brief 筛选高相关候选）</span>
+      </label>
+      <label>粗召回保留比例 (%)
+        <input id="cfgSemanticRecallPercent" type="number" min="15" max="100" value="${escapeHtml(s.semantic_recall_percent ?? 40)}">
+      </label>
     </div>
     <div class="muted" style="font-size:11px;line-height:1.5;margin-top:2px">提示：单卡本地 mlx-serve（d1-decisions）串行推理，推荐默认并发 2、抽帧 2、最大边长 256px（高并发只会拉高排队等待耗时，不会提速）。磁盘预览与手机上传底图至少保留 512px 以保障画廊清晰度，筛选推理时会在内存中按最长边自动降采样到设定值（不覆盖原缓存，可随时调高重筛）。调低抽帧数立即对本地/已缓存帧生效，调高会在手机下次同步时补传；分辨率调高超过 512px 时，手机端仅对新上传素材生效，不会自动重传旧缓存。</div>
     <div class="modal-actions" style="justify-content:flex-start">
@@ -144,6 +151,8 @@ function collectForm() {
     max_width: Math.min(1280, Math.max(128, num('cfgMaxWidth', 256))),
     preview_cache_max_mb: num('cfgCacheMB', 2048),
     burst_skip_enabled: Boolean(document.getElementById('cfgBurstSkip')?.checked),
+    semantic_recall_enabled: Boolean(document.getElementById('cfgSemanticRecall')?.checked),
+    semantic_recall_percent: Math.min(100, Math.max(15, num('cfgSemanticRecallPercent', 40))),
   };
 }
 

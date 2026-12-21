@@ -53,6 +53,28 @@ func (s *Store) GetAsset(ctx context.Context, id int64) (*protocol.Asset, error)
 	}
 	return a, e
 }
+
+// assetOrderBy returns the shared ORDER BY clause used by both the gallery
+// ListAssets query and task pending ordering so screening follows the visible
+// gallery order.
+func assetOrderBy(sort string) string {
+	switch sort {
+	case "score_desc":
+		return "COALESCE(d.match_score,-1) DESC,a.id DESC"
+	case "score_asc":
+		return "COALESCE(d.match_score,-1) ASC,a.id ASC"
+	case "taken_asc":
+		return "a.taken_at ASC,a.id ASC"
+	case "size_desc", "size":
+		return "a.size DESC,a.id DESC"
+	case "name_asc", "filename":
+		return "a.filename ASC,a.id ASC"
+	case "status":
+		return "COALESCE(d.status,'pending') ASC,a.id DESC"
+	default:
+		return "a.taken_at DESC,a.id DESC"
+	}
+}
 func (s *Store) ListAssets(ctx context.Context, q protocol.AssetQuery) (protocol.AssetPage, error) {
 	if q.Page < 1 {
 		q.Page = 1
@@ -132,21 +154,7 @@ func (s *Store) ListAssets(ctx context.Context, q protocol.AssetQuery) (protocol
 	if e := s.readDB.QueryRowContext(ctx, "SELECT COUNT(*)"+from, args...).Scan(&total); e != nil {
 		return protocol.AssetPage{}, e
 	}
-	order := "a.taken_at DESC,a.id DESC"
-	switch q.Sort {
-	case "score_desc":
-		order = "COALESCE(d.match_score,-1) DESC,a.id DESC"
-	case "score_asc":
-		order = "COALESCE(d.match_score,-1) ASC,a.id ASC"
-	case "taken_asc":
-		order = "a.taken_at ASC,a.id ASC"
-	case "size_desc", "size":
-		order = "a.size DESC,a.id DESC"
-	case "name_asc", "filename":
-		order = "a.filename ASC,a.id ASC"
-	case "status":
-		order = "COALESCE(d.status,'pending') ASC,a.id DESC"
-	}
+	order := assetOrderBy(q.Sort)
 	off := (q.Page - 1) * q.PageSize
 	sel := "SELECT " + assetCols + ",COALESCE(d.status,'pending'),d.match_score,COALESCE(d.reason_tag,''),COALESCE(d.scores_json,'{}'),COALESCE(d.manual_override,0),COALESCE(d.latency_ms,0),COALESCE(d.output_tokens,0),COALESCE(d.error_msg,''),COALESCE(d.id,0)" + from + " ORDER BY " + order + " LIMIT ? OFFSET ?"
 	rows, e := s.readDB.QueryContext(ctx, sel, append(args, q.PageSize, off)...)
@@ -358,6 +366,28 @@ func (s *Store) ListPendingAssetsForTask(ctx context.Context, source, sig string
 		o = append(o, *a)
 	}
 	return o, rows.Err()
+}
+
+// ListPendingAssetIDsForTask returns all pending asset IDs ordered by the
+// shared gallery sort rule. It snapshots pending IDs once so streaming
+// evaluations (Force=false) cannot shift OFFSET pages or skip items.
+func (s *Store) ListPendingAssetIDsForTask(ctx context.Context, source, sig string, scope protocol.TaskScope) ([]int64, error) {
+	from, where, args := pendingAssetsFrom(source, sig, scope)
+	q := `SELECT a.id` + from + ` WHERE ` + where + ` ORDER BY ` + assetOrderBy(scope.Sort)
+	rows, e := s.readDB.QueryContext(ctx, q, args...)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if e := rows.Scan(&id); e != nil {
+			return nil, e
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // CountPendingAssetsForTask counts assets matching the task scope that would be

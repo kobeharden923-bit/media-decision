@@ -32,8 +32,10 @@ func DefaultSettings() protocol.Settings {
 		KeepThreshold:     75,
 		RejectThreshold:   35,
 		ExcludeThreshold:  65,
-		PreviewCacheMaxMB: 2048,
-		BurstSkipEnabled:  true,
+		PreviewCacheMaxMB:     2048,
+		BurstSkipEnabled:      true,
+		SemanticRecallEnabled: true,
+		SemanticRecallPercent: 40,
 	}
 }
 
@@ -134,6 +136,19 @@ func (s *Store) GetSettings(ctx context.Context) (protocol.Settings, error) {
 			cfg.BurstSkipEnabled = true
 		}
 	}
+	if v, ok := raw["semantic_recall_enabled"]; ok && strings.TrimSpace(v) != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "0", "false", "off", "no":
+			cfg.SemanticRecallEnabled = false
+		default:
+			cfg.SemanticRecallEnabled = true
+		}
+	}
+	cfg.SemanticRecallPercent = atoiSetting(raw, "semantic_recall_percent", cfg.SemanticRecallPercent)
+	if cfg.SemanticRecallPercent <= 0 {
+		cfg.SemanticRecallPercent = 40
+	}
+	cfg.SemanticRecallPercent = clampInt(cfg.SemanticRecallPercent, 15, 100)
 	if v, ok := raw[SettingAuthToken]; ok {
 		cfg.AuthToken = v
 	}
@@ -158,6 +173,10 @@ func (s *Store) SaveSettings(ctx context.Context, cfg protocol.Settings) error {
 		cfg.MaxWidth = 256
 	}
 	cfg.MaxWidth = clampInt(cfg.MaxWidth, 128, 1280)
+	if cfg.SemanticRecallPercent <= 0 {
+		cfg.SemanticRecallPercent = 40
+	}
+	cfg.SemanticRecallPercent = clampInt(cfg.SemanticRecallPercent, 15, 100)
 	pairs := []struct{ k, v string }{
 		{"protocol", cfg.Protocol},
 		{"endpoint", cfg.Endpoint},
@@ -174,6 +193,8 @@ func (s *Store) SaveSettings(ctx context.Context, cfg protocol.Settings) error {
 		{"exclude_threshold", strconv.Itoa(cfg.ExcludeThreshold)},
 		{"preview_cache_max_mb", strconv.Itoa(cfg.PreviewCacheMaxMB)},
 		{"burst_skip_enabled", strconv.FormatBool(cfg.BurstSkipEnabled)},
+		{"semantic_recall_enabled", strconv.FormatBool(cfg.SemanticRecallEnabled)},
+		{"semantic_recall_percent", strconv.Itoa(cfg.SemanticRecallPercent)},
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {

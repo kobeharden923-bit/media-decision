@@ -290,6 +290,8 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 		return progress >= 4 && dec >= 4 && doneEv
 	})
 	progress, dec, runningEv := 0, 0, false
+	evaluatingSeen := map[int64]int{}
+	decidedSeen := map[int64]int{}
 	for _, e := range events {
 		switch e.Type {
 		case "task.progress":
@@ -297,11 +299,20 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 			if e.Task == nil || e.TaskID != tk.ID {
 				t.Fatalf("bad progress event: %+v", e)
 			}
+		case "asset.evaluating":
+			if e.TaskID != tk.ID || e.SourceID != tk.SourceID || e.AssetID == 0 {
+				t.Fatalf("bad asset.evaluating event: %+v", e)
+			}
+			evaluatingSeen[e.AssetID]++
 		case "decision.updated":
 			dec++
 			if e.Decision == nil || e.AssetID == 0 {
 				t.Fatalf("bad decision event: %+v", e)
 			}
+			if evaluatingSeen[e.AssetID] == 0 {
+				t.Fatalf("decision.updated for asset %d emitted before asset.evaluating: %+v", e.AssetID, events)
+			}
+			decidedSeen[e.AssetID]++
 		case "task.status":
 			if e.Task != nil && e.Task.Status == protocol.TaskStatusRunning {
 				runningEv = true
@@ -310,6 +321,14 @@ func TestRunnerLocalConcurrentAndSSE(t *testing.T) {
 	}
 	if !runningEv {
 		t.Fatal("missing running task.status event")
+	}
+	for _, id := range ids {
+		if evaluatingSeen[id] == 0 {
+			t.Fatalf("missing asset.evaluating event for evaluated asset %d", id)
+		}
+		if decidedSeen[id] == 0 {
+			t.Fatalf("missing decision.updated event for evaluated asset %d", id)
+		}
 	}
 }
 
@@ -410,11 +429,13 @@ func TestRunnerPauseResumeNoRecompute(t *testing.T) {
 	if paused.FinishedAt != nil {
 		t.Fatalf("paused task should not have finished_at: %+v", paused.FinishedAt)
 	}
-	d0, e := st.GetDecision(ctx, ids[0], rs.Signature)
+	// Default gallery order is taken_at DESC, id DESC => ids[3] first, then ids[2].
+	firstID, secondID := ids[3], ids[2]
+	d0, e := st.GetDecision(ctx, firstID, rs.Signature)
 	if e != nil || d0.Status != protocol.StatusKept {
 		t.Fatalf("first decision missing: %+v %v", d0, e)
 	}
-	if _, e := st.GetDecision(ctx, ids[1], rs.Signature); e == nil {
+	if _, e := st.GetDecision(ctx, secondID, rs.Signature); e == nil {
 		t.Fatal("canceled second evaluation must not persist a decision")
 	}
 
@@ -436,7 +457,7 @@ func TestRunnerPauseResumeNoRecompute(t *testing.T) {
 		completed[k] = v
 	}
 	eng.mu.Unlock()
-	if calls[ids[0]] != 1 || completed[ids[0]] != 1 {
+	if calls[firstID] != 1 || completed[firstID] != 1 {
 		t.Fatalf("completed asset re-evaluated: calls=%v completed=%v", calls, completed)
 	}
 	for _, id := range ids {

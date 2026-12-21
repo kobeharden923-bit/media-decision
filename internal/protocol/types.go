@@ -305,21 +305,23 @@ type Decision struct {
 
 // TaskScope describes what assets a screening task should evaluate.
 type TaskScope struct {
-	SourceID     string   `json:"source_id,omitempty"`
-	RuleSetID    string   `json:"rule_set_id,omitempty"`
-	SinceDays    int      `json:"since_days,omitempty"`
-	TakenAfter   int64    `json:"taken_after,omitempty"`
-	TakenBefore  int64    `json:"taken_before,omitempty"`
-	Folder       string   `json:"folder,omitempty"`
-	MediaType    string   `json:"media_type,omitempty"`
-	Query        string   `json:"query,omitempty"`
-	VisionFilter string   `json:"vision_filter,omitempty"`
-	AssetIDs     []int64  `json:"asset_ids,omitempty"`
-	Concurrency  int      `json:"concurrency,omitempty"`
-	FrameCount   int      `json:"frame_count,omitempty"`
-	MaxWidth     int      `json:"max_width,omitempty"`
-	Force        bool     `json:"force,omitempty"`
-	RuleSnapshot *RuleSet `json:"rule_snapshot,omitempty"`
+	SourceID       string   `json:"source_id,omitempty"`
+	RuleSetID      string   `json:"rule_set_id,omitempty"`
+	SinceDays      int      `json:"since_days,omitempty"`
+	TakenAfter     int64    `json:"taken_after,omitempty"`
+	TakenBefore    int64    `json:"taken_before,omitempty"`
+	Folder         string   `json:"folder,omitempty"`
+	MediaType      string   `json:"media_type,omitempty"`
+	Query          string   `json:"query,omitempty"`
+	Sort           string   `json:"sort,omitempty"`
+	VisionFilter   string   `json:"vision_filter,omitempty"`
+	SemanticRecall *bool    `json:"semantic_recall,omitempty"`
+	AssetIDs       []int64  `json:"asset_ids,omitempty"`
+	Concurrency    int      `json:"concurrency,omitempty"`
+	FrameCount     int      `json:"frame_count,omitempty"`
+	MaxWidth       int      `json:"max_width,omitempty"`
+	Force          bool     `json:"force,omitempty"`
+	RuleSnapshot   *RuleSet `json:"rule_snapshot,omitempty"`
 }
 
 // ScreeningTask is a persisted background screening job.
@@ -473,22 +475,24 @@ type TrashBatchResult struct {
 
 // Settings is the persisted hub configuration.
 type Settings struct {
-	Protocol          string `json:"protocol"`
-	Endpoint          string `json:"endpoint"`
-	Model             string `json:"model"`
-	APIKey            string `json:"api_key"`
-	GeneratorEndpoint string `json:"generator_endpoint"`
-	GeneratorModel    string `json:"generator_model"`
-	GeneratorAPIKey   string `json:"generator_api_key"`
-	Concurrency       int    `json:"concurrency"`
-	FrameCount        int    `json:"frame_count"`
-	MaxWidth          int    `json:"max_width"`
-	KeepThreshold     int    `json:"keep_threshold"`
-	RejectThreshold   int    `json:"reject_threshold"`
-	ExcludeThreshold  int    `json:"exclude_threshold"`
-	PreviewCacheMaxMB int    `json:"preview_cache_max_mb"`
-	BurstSkipEnabled  bool   `json:"burst_skip_enabled"`
-	AuthToken         string `json:"auth_token,omitempty"`
+	Protocol              string `json:"protocol"`
+	Endpoint              string `json:"endpoint"`
+	Model                 string `json:"model"`
+	APIKey                string `json:"api_key"`
+	GeneratorEndpoint     string `json:"generator_endpoint"`
+	GeneratorModel        string `json:"generator_model"`
+	GeneratorAPIKey       string `json:"generator_api_key"`
+	Concurrency           int    `json:"concurrency"`
+	FrameCount            int    `json:"frame_count"`
+	MaxWidth              int    `json:"max_width"`
+	KeepThreshold         int    `json:"keep_threshold"`
+	RejectThreshold       int    `json:"reject_threshold"`
+	ExcludeThreshold      int    `json:"exclude_threshold"`
+	PreviewCacheMaxMB     int    `json:"preview_cache_max_mb"`
+	BurstSkipEnabled      bool   `json:"burst_skip_enabled"`
+	SemanticRecallEnabled bool   `json:"semantic_recall_enabled"`
+	SemanticRecallPercent int    `json:"semantic_recall_percent"`
+	AuthToken             string `json:"auth_token,omitempty"`
 }
 
 // VisionStatus describes the local Apple Vision indexing state for a source.
@@ -500,6 +504,18 @@ type VisionStatus struct {
 	WithPeople int    `json:"with_people"`
 	WithText   int    `json:"with_text"`
 	LastError  string `json:"last_error,omitempty"`
+}
+
+// EmbedStatus describes the local SigLIP 2 embedding indexing state for a source.
+type EmbedStatus struct {
+	Available bool   `json:"available"`
+	Running   bool   `json:"running"`
+	Indexed   int    `json:"indexed"`
+	Total     int    `json:"total"`
+	ModelID   string `json:"model_id,omitempty"`
+	Device    string `json:"device,omitempty"`
+	Dim       int    `json:"dim,omitempty"`
+	LastError string `json:"last_error,omitempty"`
 }
 
 // SSEEvent is pushed on GET /api/v1/events.

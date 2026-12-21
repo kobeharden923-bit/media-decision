@@ -1000,3 +1000,310 @@ input[type="checkbox"] { accent-color: var(--periwinkle); width: 14px; height: 1
   .rescue-actions { width: 100%; justify-content: flex-end; }
   .similar-rescue-foot #similarRescueInfo { flex-basis: 100%; }
 }
+
+/* Layer 4: SigLIP 2 embedding status bar & semantic search */
+.embed-status-bar { margin-top: 6px; }
+.semantic-toggle-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.semantic-toggle-btn.active {
+  background: var(--periwinkle);
+  border-color: var(--periwinkle);
+  color: #fff;
+}
+.semantic-toggle-btn.active:hover {
+  background: var(--periwinkle-deep);
+  border-color: var(--periwinkle-deep);
+  color: #fff;
+}
+.semantic-badge {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  z-index: 2;
+  background: linear-gradient(135deg, #5B73E8, #7C5CE6);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .01em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  box-shadow: 0 1px 5px rgba(79, 70, 229, .28);
+  font-variant-numeric: tabular-nums;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Screening-aware status borders & active-only marquee */
+@property --marquee-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+@keyframes card-border-marquee {
+  from { --marquee-angle: 0deg; }
+  to { --marquee-angle: 360deg; }
+}
+
+/* Idle / settled evaluated cards: crisp static 2px colored borders, no animation. */
+.asset-card.status-kept {
+  --marquee-track: rgba(16, 185, 129, 0.24);
+  --marquee-mid: #34D399;
+  --marquee-bright: #059669;
+  --marquee-shadow: rgba(16, 185, 129, 0.18);
+  border: 2px solid #10B981;
+  background: var(--card);
+  box-shadow: 0 1px 4px rgba(16, 185, 129, 0.14);
+  animation: none;
+}
+.asset-card.status-review {
+  --marquee-track: rgba(245, 158, 11, 0.28);
+  --marquee-mid: #FBBF24;
+  --marquee-bright: #D97706;
+  --marquee-shadow: rgba(245, 158, 11, 0.20);
+  border: 2px solid #F59E0B;
+  background: var(--card);
+  box-shadow: 0 1px 4px rgba(245, 158, 11, 0.16);
+  animation: none;
+}
+.asset-card.status-filtered {
+  --marquee-track: rgba(244, 63, 94, 0.24);
+  --marquee-mid: #FB7185;
+  --marquee-bright: #E11D48;
+  --marquee-shadow: rgba(244, 63, 94, 0.18);
+  border: 2px solid #F43F5E;
+  background: var(--card);
+  box-shadow: 0 1px 4px rgba(244, 63, 94, 0.14);
+  animation: none;
+}
+.asset-card.status-kept:hover {
+  border-color: #10B981;
+  box-shadow: 0 2px 10px rgba(16, 185, 129, 0.20);
+}
+.asset-card.status-review:hover {
+  border-color: #F59E0B;
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.22);
+}
+.asset-card.status-filtered:hover {
+  border-color: #F43F5E;
+  box-shadow: 0 2px 10px rgba(244, 63, 94, 0.20);
+}
+.asset-card.status-pending {
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: none;
+  animation: none;
+}
+.asset-card.status-pending:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+.asset-card.status-error {
+  border: 1px solid #FCA5A5;
+  background: var(--card);
+  box-shadow: none;
+  animation: none;
+}
+.asset-card.status-error:hover {
+  border-color: #FCA5A5;
+  box-shadow: var(--shadow-sm);
+}
+
+/* Active scanning marquee: only on the card(s) currently being evaluated. */
+.asset-card.is-evaluating {
+  --marquee-track: rgba(91, 115, 232, 0.26);
+  --marquee-mid: #818CF8;
+  --marquee-bright: #5B73E8;
+  --marquee-shadow: rgba(91, 115, 232, 0.24);
+  border: 2px solid transparent;
+  background:
+    linear-gradient(var(--card), var(--card)) padding-box,
+    conic-gradient(
+      from var(--marquee-angle),
+      var(--marquee-track) 0deg,
+      var(--marquee-track) 210deg,
+      #818CF8 255deg,
+      #5B73E8 300deg,
+      #818CF8 335deg,
+      var(--marquee-track) 360deg
+    ) border-box;
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  animation: card-border-marquee 1.15s linear infinite;
+  box-shadow: 0 0 0 2px rgba(91, 115, 232, 0.22), 0 4px 16px rgba(91, 115, 232, 0.30);
+}
+.asset-card.is-evaluating:hover {
+  border-color: transparent;
+  box-shadow: 0 0 0 2px rgba(91, 115, 232, 0.28), 0 5px 18px rgba(91, 115, 232, 0.34);
+}
+
+/* Brief result flash (~1.2s while .just-decided is present), then settles to static border. */
+.asset-card.just-decided.status-kept,
+.asset-card.just-decided.status-review,
+.asset-card.just-decided.status-filtered {
+  border: 2px solid transparent;
+  background:
+    linear-gradient(var(--card), var(--card)) padding-box,
+    conic-gradient(
+      from var(--marquee-angle),
+      var(--marquee-track) 0deg,
+      var(--marquee-track) 210deg,
+      var(--marquee-mid) 255deg,
+      var(--marquee-bright) 300deg,
+      var(--marquee-mid) 335deg,
+      var(--marquee-track) 360deg
+    ) border-box;
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  animation: card-border-marquee 1.1s linear infinite;
+  box-shadow: 0 0 0 2px var(--marquee-track), 0 4px 14px var(--marquee-shadow);
+}
+.asset-card.just-decided.status-kept:hover,
+.asset-card.just-decided.status-review:hover,
+.asset-card.just-decided.status-filtered:hover {
+  border-color: transparent;
+  box-shadow: 0 0 0 2px var(--marquee-track), 0 4px 14px var(--marquee-shadow);
+}
+
+/* Keep selected ring clearly visible without overriding inner status border/gradient. */
+.asset-card.selected,
+.asset-card.selected:hover,
+.asset-card.selected.status-kept,
+.asset-card.selected.status-kept:hover,
+.asset-card.selected.status-review,
+.asset-card.selected.status-review:hover,
+.asset-card.selected.status-filtered,
+.asset-card.selected.status-filtered:hover,
+.asset-card.selected.status-error,
+.asset-card.selected.status-error:hover,
+.asset-card.selected.status-pending,
+.asset-card.selected.status-pending:hover,
+.asset-card.selected.is-evaluating,
+.asset-card.selected.is-evaluating:hover,
+.asset-card.selected.just-decided.status-kept,
+.asset-card.selected.just-decided.status-kept:hover,
+.asset-card.selected.just-decided.status-review,
+.asset-card.selected.just-decided.status-review:hover,
+.asset-card.selected.just-decided.status-filtered,
+.asset-card.selected.just-decided.status-filtered:hover,
+.gallery-grid.batch-mode .asset-card.selected {
+  box-shadow: 0 0 0 2.5px var(--periwinkle), 0 4px 12px rgba(91, 115, 232, .22);
+}
+.asset-card.selected.status-kept,
+.asset-card.selected.status-kept:hover {
+  border-color: #10B981;
+}
+.asset-card.selected.status-review,
+.asset-card.selected.status-review:hover {
+  border-color: #F59E0B;
+}
+.asset-card.selected.status-filtered,
+.asset-card.selected.status-filtered:hover {
+  border-color: #F43F5E;
+}
+.asset-card.selected.status-error,
+.asset-card.selected.status-error:hover {
+  border-color: #FCA5A5;
+}
+.asset-card.selected.status-pending,
+.asset-card.selected.status-pending:hover {
+  border-color: var(--periwinkle);
+}
+.asset-card.selected.is-evaluating,
+.asset-card.selected.is-evaluating:hover,
+.asset-card.selected.just-decided.status-kept,
+.asset-card.selected.just-decided.status-kept:hover,
+.asset-card.selected.just-decided.status-review,
+.asset-card.selected.just-decided.status-review:hover,
+.asset-card.selected.just-decided.status-filtered,
+.asset-card.selected.just-decided.status-filtered:hover {
+  border-color: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asset-card.status-kept,
+  .asset-card.status-review,
+  .asset-card.status-filtered,
+  .asset-card.is-evaluating,
+  .asset-card.just-decided.status-kept,
+  .asset-card.just-decided.status-review,
+  .asset-card.just-decided.status-filtered {
+    animation: none !important;
+  }
+  .asset-card.is-evaluating,
+  .asset-card.is-evaluating:hover,
+  .asset-card.selected.is-evaluating,
+  .asset-card.selected.is-evaluating:hover {
+    border: 2px solid #5B73E8;
+    background: var(--card);
+    background-origin: border-box;
+    background-clip: border-box;
+  }
+  .asset-card.just-decided.status-kept,
+  .asset-card.just-decided.status-kept:hover,
+  .asset-card.selected.just-decided.status-kept,
+  .asset-card.selected.just-decided.status-kept:hover {
+    border: 2px solid #10B981;
+    background: var(--card);
+    background-origin: border-box;
+    background-clip: border-box;
+  }
+  .asset-card.just-decided.status-review,
+  .asset-card.just-decided.status-review:hover,
+  .asset-card.selected.just-decided.status-review,
+  .asset-card.selected.just-decided.status-review:hover {
+    border: 2px solid #F59E0B;
+    background: var(--card);
+    background-origin: border-box;
+    background-clip: border-box;
+  }
+  .asset-card.just-decided.status-filtered,
+  .asset-card.just-decided.status-filtered:hover,
+  .asset-card.selected.just-decided.status-filtered,
+  .asset-card.selected.just-decided.status-filtered:hover {
+    border: 2px solid #F43F5E;
+    background: var(--card);
+    background-origin: border-box;
+    background-clip: border-box;
+  }
+}
+
+/* Floating resume control shown when the user scrolls away during live screening. */
+.screening-follow-pill {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  border: 1px solid #C7D2FE;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  color: var(--periwinkle-deep);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.2;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: background .15s, color .15s, border-color .15s, transform .15s;
+}
+.screening-follow-pill:hover {
+  background: var(--periwinkle);
+  border-color: var(--periwinkle);
+  color: #fff;
+  transform: translateY(-1px);
+}
+.screening-follow-pill.hidden { display: none !important; }
+.center-panel.has-batch-bar .screening-follow-pill { bottom: 76px; }
+@media (max-width: 600px) {
+  .screening-follow-pill { right: 10px; bottom: 12px; padding: 6px 10px; }
+  .center-panel.has-batch-bar .screening-follow-pill { bottom: 72px; }
+}

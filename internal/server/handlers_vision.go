@@ -59,6 +59,17 @@ func (s *Server) handleVisionReindex(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.VisionIndexer.Status(r.Context(), sourceID))
 }
 
+func decodeEmbeddings(embs []store.SourceEmbedding) map[int64][]float32 {
+	out := make(map[int64][]float32, len(embs))
+	for _, e := range embs {
+		vec := vision.DecodeFloat32s(e.Vector)
+		if len(vec) > 0 {
+			out[e.AssetID] = vec
+		}
+	}
+	return out
+}
+
 func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceID        string   `json:"source_id"`
@@ -66,6 +77,7 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 		Limit           int      `json:"limit"`
 		MinSimilarity   float64  `json:"min_similarity"`
 		IncludeStatuses []string `json:"include_statuses"`
+		Engine          string   `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
@@ -78,6 +90,16 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := s.Store.GetSource(r.Context(), sourceID); err != nil {
 		writeStoreError(w, err)
+		return
+	}
+	engineReq := strings.ToLower(strings.TrimSpace(req.Engine))
+	if engineReq == "" {
+		engineReq = "auto"
+	}
+	switch engineReq {
+	case "auto", "siglip2", "vision":
+	default:
+		writeError(w, http.StatusBadRequest, "engine must be auto|siglip2|vision", "invalid_argument")
 		return
 	}
 	rs, err := s.Store.GetActiveRule(r.Context())
@@ -110,15 +132,6 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	embeddings, err := s.Store.ListVisionEmbeddings(r.Context(), sourceID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	embByID := make(map[int64]store.VisionEmbedding, len(embeddings))
-	for _, e := range embeddings {
-		embByID[e.AssetID] = e
-	}
 	seedIDs := req.SeedAssetIDs
 	if len(seedIDs) == 0 {
 		seedIDs, err = s.Store.ListManualKeptAssetIDs(r.Context(), sourceID, rs.Signature)
@@ -127,19 +140,37 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	exclude := map[int64]bool{}
-	seedVecs := make([][]float32, 0, len(seedIDs))
-	seenSeed := map[int64]bool{}
-	for _, id := range seedIDs {
-		if id <= 0 || seenSeed[id] {
-			continue
-		}
-		seenSeed[id] = true
-		exclude[id] = true
-		if view, ok := embByID[id]; ok {
-			vec := vision.DecodeFloat32s(view.FeatureVec)
-			if len(vec) > 0 {
-				seedVecs = append(seedVecs, vec)
+
+	// Select the vector engine: explicit siglip2/vision or auto preferring
+	// SigLIP 2 embeddings when any seed has one, falling back to Vision Print.
+	selectedEngine := "vision"
+	useSiglip := false
+	var siglipList []store.SourceEmbedding
+	vecByAsset := map[int64][]float32{}
+	if engineReq != "vision" {
+		if s.Embedder == nil || !s.Embedder.Available() {
+			if engineReq == "siglip2" {
+				writeError(w, http.StatusServiceUnavailable, "本地 SigLIP 2 图文向量不可用（请确认本地 venv 与模型已安装）", "embed_unavailable")
+				return
+			}
+		} else {
+			siglipList, err = s.Store.ListSourceEmbeddings(r.Context(), sourceID, s.embedModelID())
+			if err != nil {
+				writeStoreError(w, err)
+				return
+			}
+			vecByAsset = decodeEmbeddings(siglipList)
+			if engineReq == "siglip2" {
+				useSiglip = true
+				selectedEngine = "siglip2"
+			} else {
+				for _, id := range seedIDs {
+					if len(vecByAsset[id]) > 0 {
+						useSiglip = true
+						selectedEngine = "siglip2"
+						break
+					}
+				}
 			}
 		}
 	}
@@ -153,24 +184,83 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 	for _, d := range decisions {
 		decisionByAsset[d.AssetID] = d
 	}
-	candidates := make([]vision.EmbeddingCandidate, 0, len(embeddings))
-	for _, emb := range embeddings {
-		if exclude[emb.AssetID] {
-			continue
+	exclude := map[int64]bool{}
+	seedVecs := make([][]float32, 0, len(seedIDs))
+	seenSeed := map[int64]bool{}
+	embByID := map[int64]store.VisionEmbedding{}
+	candidates := make([]vision.EmbeddingCandidate, 0)
+	typeIdSet := map[int64]bool{}
+
+	if useSiglip {
+		for _, id := range seedIDs {
+			if id <= 0 || seenSeed[id] {
+				continue
+			}
+			seenSeed[id] = true
+			exclude[id] = true
+			if vec := vecByAsset[id]; len(vec) > 0 {
+				seedVecs = append(seedVecs, vec)
+			}
 		}
-		status := protocol.StatusPending
-		if d, ok := decisionByAsset[emb.AssetID]; ok && d.Status != "" {
-			status = d.Status
+		for _, emb := range siglipList {
+			if exclude[emb.AssetID] || typeIdSet[emb.AssetID] {
+				continue
+			}
+			status := protocol.StatusPending
+			if d, ok := decisionByAsset[emb.AssetID]; ok && d.Status != "" {
+				status = d.Status
+			}
+			if !include[status] {
+				continue
+			}
+			vec := vecByAsset[emb.AssetID]
+			if len(vec) == 0 {
+				continue
+			}
+			typeIdSet[emb.AssetID] = true
+			candidates = append(candidates, vision.EmbeddingCandidate{AssetID: emb.AssetID, Vec: vec})
 		}
-		if !include[status] {
-			continue
+	} else {
+		embeddings, err := s.Store.ListVisionEmbeddings(r.Context(), sourceID)
+		if err != nil {
+			writeStoreError(w, err)
+			return
 		}
-		vec := vision.DecodeFloat32s(emb.FeatureVec)
-		if len(vec) == 0 {
-			continue
+		for _, e := range embeddings {
+			embByID[e.AssetID] = e
 		}
-		candidates = append(candidates, vision.EmbeddingCandidate{AssetID: emb.AssetID, Vec: vec})
+		for _, id := range seedIDs {
+			if id <= 0 || seenSeed[id] {
+				continue
+			}
+			seenSeed[id] = true
+			exclude[id] = true
+			if view, ok := embByID[id]; ok {
+				vec := vision.DecodeFloat32s(view.FeatureVec)
+				if len(vec) > 0 {
+					seedVecs = append(seedVecs, vec)
+				}
+			}
+		}
+		for _, emb := range embeddings {
+			if exclude[emb.AssetID] {
+				continue
+			}
+			status := protocol.StatusPending
+			if d, ok := decisionByAsset[emb.AssetID]; ok && d.Status != "" {
+				status = d.Status
+			}
+			if !include[status] {
+				continue
+			}
+			vec := vision.DecodeFloat32s(emb.FeatureVec)
+			if len(vec) == 0 {
+				continue
+			}
+			candidates = append(candidates, vision.EmbeddingCandidate{AssetID: emb.AssetID, Vec: vec})
+		}
 	}
+
 	matches := vision.RankSimilarAssets(seedVecs, candidates, exclude, minSim, limit)
 	matchIDs := make([]int64, 0, len(matches))
 	for _, m := range matches {
@@ -212,5 +302,6 @@ func (s *Server) handleSimilarRescue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"seeds_count": len(seedVecs),
 		"matches":     outMatches,
+		"engine":      selectedEngine,
 	})
 }

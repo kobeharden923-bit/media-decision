@@ -5,6 +5,30 @@ let visionStatusSeq = 0;
 let visionState = null;
 let visionSourceId = '';
 let visionWasRunning = false;
+let embedStatusSeq = 0;
+let embedSourceId = '';
+let embedWasRunning = false;
+
+function emptyEmbedStatus() {
+  return {
+    available: false, running: false, indexed: 0, total: 0,
+    model_id: '', device: '', dim: 0, last_error: '',
+  };
+}
+
+function normalizeEmbedStatus(raw) {
+  const st = raw && typeof raw === 'object' ? raw : {};
+  return {
+    available: Boolean(st.available),
+    running: Boolean(st.running),
+    indexed: Number(st.indexed || 0),
+    total: Number(st.total || 0),
+    model_id: st.model_id || '',
+    device: st.device || '',
+    dim: Number(st.dim || 0),
+    last_error: st.last_error || st.lastError || '',
+  };
+}
 
 async function loadFolders() {
   const src = currentSource();
@@ -168,6 +192,83 @@ async function reindexVision() {
   } catch (err) {
     toast(`重建 Vision 索引失败: ${err.message}`, 'error');
     loadVisionStatus();
+  }
+}
+
+function renderEmbedStatus() {
+  const bar = document.getElementById('embedStatusBar');
+  if (!bar) return;
+  const src = currentSource();
+  const st = state.embedStatus || emptyEmbedStatus();
+  if (!src || !st.available) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const dot = document.getElementById('embedStatusDot');
+  const text = document.getElementById('embedStatusText');
+  const btn = document.getElementById('embedReindexBtn');
+  const running = Boolean(st.running);
+  if (dot) dot.className = `vision-status-dot ${running ? 'running' : 'ready'}`;
+  const indexed = Number(st.indexed || 0);
+  const total = Number(st.total || 0);
+  let msg = `SigLIP 2 图文向量 · ${running ? '正在索引' : '已索引'} ${indexed}/${total}`;
+  if (st.device) msg += ` (${st.device})`;
+  if (st.last_error) msg += ` · 最近错误：${st.last_error}`;
+  if (text) {
+    text.textContent = msg;
+    text.title = st.last_error || msg;
+  }
+  if (btn) {
+    btn.disabled = running;
+    btn.textContent = running ? '索引中…' : '重建索引';
+  }
+}
+
+function publishEmbedStatus(next) {
+  state.embedStatus = normalizeEmbedStatus(next);
+  renderEmbedStatus();
+  emit('embed-status-changed', state.embedStatus);
+}
+
+async function loadEmbedStatus() {
+  const src = currentSource();
+  const seq = ++embedStatusSeq;
+  if (!src) {
+    embedSourceId = '';
+    embedWasRunning = false;
+    publishEmbedStatus(emptyEmbedStatus());
+    return;
+  }
+  if (embedSourceId !== src.id) embedWasRunning = false;
+  embedSourceId = src.id;
+  try {
+    const st = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/embed/status`);
+    if (seq !== embedStatusSeq || state.currentSourceId !== src.id) return;
+    embedWasRunning = Boolean(st?.running);
+    publishEmbedStatus(st);
+  } catch (err) {
+    if (seq !== embedStatusSeq || state.currentSourceId !== src.id) return;
+    const fallback = emptyEmbedStatus();
+    fallback.last_error = err?.message || String(err);
+    publishEmbedStatus(fallback);
+  }
+}
+
+async function reindexEmbed() {
+  const src = currentSource();
+  if (!src) return;
+  const btn = document.getElementById('embedReindexBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const st = await api(`/api/v1/sources/${encodeURIComponent(src.id)}/embed/reindex`, { method: 'POST' });
+    embedSourceId = src.id;
+    embedWasRunning = Boolean(st?.running);
+    publishEmbedStatus(st);
+    toast('已开始重建本地 SigLIP 2 图文向量索引', 'success');
+  } catch (err) {
+    toast(`重建 Embedding 索引失败: ${err.message}`, 'error');
+    loadEmbedStatus();
   }
 }
 
@@ -370,11 +471,19 @@ export function initSources() {
   on('sources-loaded', () => {
     if (state.currentSourceId !== visionSourceId) visionState = null;
     loadVisionStatus();
+    if (state.currentSourceId !== embedSourceId) {
+      state.embedStatus = emptyEmbedStatus();
+      renderEmbedStatus();
+    }
+    loadEmbedStatus();
   });
   on('source-changed', () => {
     visionState = null;
     visionWasRunning = false;
     loadVisionStatus();
+    embedWasRunning = false;
+    publishEmbedStatus(emptyEmbedStatus());
+    loadEmbedStatus();
   });
   on('vision-status', (payload) => {
     if (!payload) return;
@@ -390,5 +499,19 @@ export function initSources() {
     }
     visionWasRunning = running;
   });
+  on('embed-status', (payload) => {
+    if (!payload) return;
+    const sourceId = payload.source_id || payload.sourceId || state.currentSourceId;
+    if (!sourceId || sourceId !== state.currentSourceId) return;
+    embedSourceId = sourceId;
+    embedWasRunning = Boolean(state.embedStatus?.running);
+    const running = Boolean(payload.running);
+    publishEmbedStatus(payload);
+    if (embedWasRunning && !running) {
+      emit('refresh-assets');
+    }
+    embedWasRunning = running;
+  });
   document.getElementById('visionReindexBtn')?.addEventListener('click', reindexVision);
+  document.getElementById('embedReindexBtn')?.addEventListener('click', reindexEmbed);
 }
