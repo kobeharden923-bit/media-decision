@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"net/http"
 	"os"
@@ -153,6 +154,8 @@ func (s *Server) handleGetAsset(w http.ResponseWriter, r *http.Request) {
 			asset.StreamAvailable = s.IsMobileOnline(asset.SourceID)
 		}
 	}
+	prov := decision.DescribeProvenance(asset, asset.Decision, rs)
+	asset.Provenance = &prov
 	writeJSON(w, http.StatusOK, asset)
 }
 

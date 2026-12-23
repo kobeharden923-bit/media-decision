@@ -1,6 +1,7 @@
 import { api, qs, withToken, escapeHtml, formatBytes } from './api.js';
 import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast, confirmAction } from './state.js';
 import { startTaskForAssets } from './tasks.js';
+import { formatReasonDisplay } from './provenance.js';
 
 let loadSeq = 0;
 let searchTimer = null;
@@ -403,12 +404,14 @@ function updateCardDOM(item, { pulse = false } = {}) {
   if (statusEl) statusEl.innerHTML = badgeForStatus(item.status);
   const reasonEl = card.querySelector('.asset-reason');
   if (reasonEl) {
-    const reason = item.reason_tag || item.error_msg || (item.status === 'pending' ? '尚未评估' : '');
-    if (reason) {
-      reasonEl.textContent = `${reason}${item.manual_override ? ' · 人工' : ''}`;
+    const reasonDisplay = formatReasonDisplay(item);
+    if (reasonDisplay.text) {
+      reasonEl.textContent = reasonDisplay.text;
+      reasonEl.title = reasonDisplay.raw;
       reasonEl.classList.remove('hidden');
     } else {
       reasonEl.textContent = '';
+      reasonEl.removeAttribute('title');
       reasonEl.classList.add('hidden');
     }
   }
@@ -422,8 +425,9 @@ function cardHTML(a) {
   const selected = state.selected.has(a.id);
   const thumb = withToken(`/api/v1/assets/${a.id}/thumb${a.preview_key ? `?v=${encodeURIComponent(a.preview_key)}` : ''}`);
   const score = a.match_score === null || a.match_score === undefined ? '—' : String(a.match_score);
-  const reason = a.reason_tag || a.error_msg || (a.status === 'pending' ? '尚未评估' : '');
-  const reasonHtml = reason ? `${escapeHtml(reason)}${a.manual_override ? ' · 人工' : ''}` : '';
+  const reasonDisplay = formatReasonDisplay(a);
+  const reasonHtml = reasonDisplay.text ? escapeHtml(reasonDisplay.text) : '';
+  const reasonTitle = reasonDisplay.raw ? ` title="${escapeHtml(reasonDisplay.raw)}"` : '';
   const typeLabel = a.media_type === 'video' ? '▶ 视频' : '▧ 图片';
   const duration = a.media_type === 'video' && a.duration > 0 ? ` · ${Number(a.duration).toFixed(1)}s` : '';
   const semRaw = a.semantic_score;
@@ -447,7 +451,7 @@ function cardHTML(a) {
     <div class="asset-meta">
       <div class="asset-name" title="${escapeHtml(a.rel_path || a.filename)}">${escapeHtml(a.filename)}</div>
       <div class="asset-sub"><span class="asset-status">${badgeForStatus(a.status)}</span><span>${formatBytes(a.size)}${duration}</span></div>
-      <div class="asset-reason${reasonHtml ? '' : ' hidden'}">${reasonHtml}</div>
+      <div class="asset-reason${reasonHtml ? '' : ' hidden'}"${reasonTitle}>${reasonHtml}</div>
     </div>
   </article>`;
 }

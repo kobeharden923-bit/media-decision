@@ -26,7 +26,7 @@ export class ApiError extends Error {
 }
 
 export async function api(path, options = {}) {
-  const { method = 'GET', body, headers = {}, timeoutMs = 120000 } = options;
+  const { method = 'GET', body, headers = {}, timeoutMs = 120000, signal } = options;
   const h = { ...headers };
   const token = getToken();
   if (token) h.Authorization = `Bearer ${token}`;
@@ -44,15 +44,33 @@ export async function api(path, options = {}) {
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let abortedByCaller = false;
+  const onCallerAbort = () => {
+    abortedByCaller = true;
+    ctrl.abort();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      abortedByCaller = true;
+      ctrl.abort();
+    } else {
+      signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
   let res;
   try {
     res = await fetch(path, { method, headers: h, body: payload, signal: ctrl.signal });
   } catch (err) {
     clearTimeout(timer);
-    if (err?.name === 'AbortError') throw new ApiError('请求超时', 0, null);
+    if (signal) signal.removeEventListener('abort', onCallerAbort);
+    if (err?.name === 'AbortError') {
+      if (abortedByCaller) throw new ApiError('已取消', 0, null);
+      throw new ApiError('请求超时', 0, null);
+    }
     throw new ApiError(`网络请求失败: ${err?.message || err}`, 0, null);
   }
   clearTimeout(timer);
+  if (signal) signal.removeEventListener('abort', onCallerAbort);
   const text = await res.text();
   let data = null;
   if (text) {

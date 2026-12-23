@@ -1,6 +1,7 @@
 import { api, withToken, escapeHtml, formatBytes, formatDuration, formatTime } from './api.js';
 import { state, emit, on, currentRuleSet, toast } from './state.js';
 import { loadMoreAssets, refreshInPlace, scheduleCalibrationPreview, openSimilarRescue } from './gallery.js';
+import { deriveProvenance } from './provenance.js';
 
 let detailSeq = 0;
 let slideshowTimer = null;
@@ -232,6 +233,33 @@ function visionSectionHTML(asset) {
   </div>`;
 }
 
+const PROVENANCE_METRIC_LABELS = {
+  match_score: '匹配分',
+  latency_ms: '耗时',
+  semantic_prob: '语义',
+  sharpness: '清晰度',
+  exclude_tag: '排除项',
+  exclude_score: '排除分',
+  routing_mode: '路由',
+};
+
+function provenanceCardHTML(prov) {
+  if (!prov) return '';
+  const metrics = prov.metrics && typeof prov.metrics === 'object' ? Object.entries(prov.metrics) : [];
+  const chips = metrics.map(([key, value]) => {
+    const label = PROVENANCE_METRIC_LABELS[key] || key;
+    return `<span class="provenance-chip"><em>${escapeHtml(label)}</em>${escapeHtml(String(value))}</span>`;
+  }).join('');
+  const stage = String(prov.stage || 'pending').replace(/[^a-z0-9_]/gi, '') || 'pending';
+  return `<div class="decision-provenance-card" data-stage="${escapeHtml(stage)}">
+    <div class="provenance-head">
+      <span class="provenance-badge stage-${escapeHtml(stage)}">${escapeHtml(prov.label || '待评估')}</span>
+      ${chips ? `<div class="provenance-chips">${chips}</div>` : ''}
+    </div>
+    <div class="provenance-summary">${escapeHtml(prov.summary || '')}</div>
+  </div>`;
+}
+
 function updatePreviewSidebar(asset) {
   const body = $id('previewSidebarBody');
   if (!body) return;
@@ -249,11 +277,13 @@ function updatePreviewSidebar(asset) {
   let rawPretty = rawText;
   try { rawPretty = JSON.stringify(JSON.parse(rawText), null, 2); } catch { /* keep raw */ }
   const status = asset.status || 'pending';
+  const provenance = deriveProvenance(asset, rs);
   body.innerHTML = `
     <div class="preview-detail-title">
       <strong>${escapeHtml(asset.filename || '')}</strong>
       <small>${escapeHtml(asset.rel_path || asset.asset_key || '')}</small>
     </div>
+    ${provenanceCardHTML(provenance)}
     <div class="inspector-meta-grid">
       <div><span>大小</span>${formatBytes(asset.size)}</div>
       <div><span>类型</span>${asset.media_type === 'video' ? '视频' : '图片'}${asset.duration > 0 ? ` · ${formatDuration(asset.duration)}` : ''}</div>
@@ -502,6 +532,7 @@ function applyDecisionToCurrentAsset(decision, status, reason) {
     asset.reason_tag = reason || 'manual';
     asset.manual_override = true;
   }
+  delete asset.provenance;
 }
 
 async function overrideCurrent(status) {
@@ -731,6 +762,7 @@ export function initInspector() {
     if (Object.prototype.hasOwnProperty.call(item, 'scores') && item.scores !== undefined) asset.scores = item.scores;
     if (Object.prototype.hasOwnProperty.call(item, 'manual_override')) asset.manual_override = item.manual_override;
     if (Object.prototype.hasOwnProperty.call(item, 'error_msg')) asset.error_msg = item.error_msg;
+    delete asset.provenance;
     if (asset.decision) {
       if (Object.prototype.hasOwnProperty.call(item, 'status')) asset.decision.status = item.status;
       if (Object.prototype.hasOwnProperty.call(item, 'match_score')) asset.decision.match_score = item.match_score;

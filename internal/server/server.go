@@ -174,6 +174,7 @@ func (s *Server) Handler() http.Handler {
 	// Rule sets
 	mux.HandleFunc("GET /api/v1/active-rule", s.handleGetActiveRule)
 	mux.HandleFunc("PUT /api/v1/active-rule", s.handlePutActiveRule)
+	mux.HandleFunc("POST /api/v1/active-rule/preview", s.handleRulePreview)
 	mux.HandleFunc("POST /api/v1/active-rule/reroute", s.handleRerouteActiveRule)
 	mux.HandleFunc("POST /api/v1/active-rule/calibration/preview", s.handleCalibrationPreview)
 	mux.HandleFunc("POST /api/v1/active-rule/calibration/apply", s.handleCalibrationApply)

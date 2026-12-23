@@ -943,6 +943,209 @@ func (r *Runner) saveEvalDecision(ctx context.Context, asset protocol.Asset, sav
 	return d, false, nil
 }
 
+// DryRunItemResult is one ephemeral rule-preview evaluation result. Dry-run
+// results are never written to decisions or broadcast over SSE.
+type DryRunItemResult struct {
+	AssetID          int64              `json:"asset_id"`
+	Filename         string             `json:"filename"`
+	MediaType        string             `json:"media_type"`
+	PreviewKey       string             `json:"preview_key,omitempty"`
+	PreviewStatus    string             `json:"preview_status"`
+	PreviewScore     *int               `json:"preview_score"`
+	PreviewReasonTag string             `json:"preview_reason_tag"`
+	Scores           map[string]float64 `json:"scores"`
+	LatencyMs        int                `json:"latency_ms"`
+	ErrorMsg         string             `json:"error_msg,omitempty"`
+}
+
+// prepareFrames loads and downsamples preview frames for evaluation without
+// touching the database or emitting SSE events. It is shared by evalOne and
+// EvaluateDryRun.
+func (r *Runner) prepareFrames(ctx context.Context, source *protocol.Source, asset protocol.Asset, width, frameCount int) (key string, frames []string, rawCount int, dur float64, err error) {
+	if source == nil {
+		return "", nil, 0, 0, errors.New("source unavailable")
+	}
+	if r.Previewer == nil {
+		return "", nil, 0, 0, errors.New("previewer unavailable")
+	}
+	if source.Kind == protocol.SourceKindLocal {
+		diskWidth := width
+		if diskWidth < 512 {
+			diskWidth = 512
+		}
+		key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, diskWidth, frameCount)
+		if err != nil {
+			return key, nil, 0, dur, err
+		}
+		if len(fs) == 0 {
+			return key, nil, 0, dur, errors.New("no preview frames")
+		}
+		return key, r.downscaleFramesForModel(fs, width), len(fs), dur, nil
+	}
+	if strings.TrimSpace(asset.PreviewKey) == "" {
+		return "", nil, 0, 0, errors.New("preview key missing")
+	}
+	fs, err := r.Previewer.ReadFrames(asset.PreviewKey)
+	if err != nil {
+		return "", nil, 0, 0, err
+	}
+	if len(fs) == 0 {
+		return "", nil, 0, 0, errors.New("no preview frames")
+	}
+	rawCount = len(fs)
+	if len(fs) > frameCount {
+		fs = downsampleFrames(fs, frameCount)
+	}
+	return "", r.downscaleFramesForModel(fs, width), rawCount, 0, nil
+}
+
+func resolveDryRunFrames(cfg protocol.Settings) (int, int) {
+	width := cfg.MaxWidth
+	if width <= 0 {
+		width = 256
+	}
+	if width < 128 {
+		width = 128
+	}
+	if width > 1280 {
+		width = 1280
+	}
+	frameCount := cfg.FrameCount
+	if frameCount <= 0 {
+		frameCount = 2
+	}
+	if frameCount < 1 {
+		frameCount = 1
+	}
+	if frameCount > 6 {
+		frameCount = 6
+	}
+	return width, frameCount
+}
+
+func (r *Runner) dryRunOne(ctx context.Context, source *protocol.Source, rs protocol.RuleSet, engine decision.Engine, asset protocol.Asset, width, frameCount int) DryRunItemResult {
+	res := DryRunItemResult{
+		AssetID: asset.ID, Filename: asset.Filename, MediaType: asset.MediaType,
+		PreviewKey: asset.PreviewKey, PreviewStatus: protocol.StatusPending,
+		Scores: map[string]float64{},
+	}
+	if ctx.Err() != nil {
+		res.PreviewStatus = protocol.StatusError
+		res.ErrorMsg = "试跑已取消"
+		return res
+	}
+	start := time.Now()
+	_, frames, _, _, frameErr := r.prepareFrames(ctx, source, asset, width, frameCount)
+	if frameErr != nil {
+		res.LatencyMs = int(time.Since(start) / time.Millisecond)
+		if ctx.Err() != nil {
+			res.ErrorMsg = "试跑已取消"
+		} else {
+			res.ErrorMsg = frameErr.Error()
+		}
+		res.PreviewStatus = protocol.StatusError
+		return res
+	}
+	scores, _, _, lat, err := engine.Evaluate(ctx, asset, rs, frames)
+	if err != nil {
+		if lat == 0 {
+			lat = int(time.Since(start) / time.Millisecond)
+		}
+		res.LatencyMs = lat
+		res.PreviewStatus = protocol.StatusError
+		if ctx.Err() != nil {
+			res.ErrorMsg = "试跑已取消"
+		} else {
+			res.ErrorMsg = err.Error()
+		}
+		return res
+	}
+	if lat == 0 {
+		lat = int(time.Since(start) / time.Millisecond)
+	}
+	status, score, reason := decision.ApplyRoutingRule(rs, scores)
+	res.PreviewStatus = status
+	sc := score
+	res.PreviewScore = &sc
+	res.PreviewReasonTag = reason
+	res.Scores = scores
+	res.LatencyMs = lat
+	if ctx.Err() != nil {
+		res.PreviewStatus = protocol.StatusError
+		res.PreviewScore = nil
+		res.PreviewReasonTag = ""
+		res.ErrorMsg = "试跑已取消"
+	}
+	return res
+}
+
+// EvaluateDryRun evaluates the given assets against a candidate rule without
+// any persistent side effects: no decisions are written, no task or rule is
+// modified and no SSE events are published. Results keep the input order.
+func (r *Runner) EvaluateDryRun(ctx context.Context, source *protocol.Source, rs protocol.RuleSet, assets []protocol.Asset, cfg protocol.Settings) []DryRunItemResult {
+	results := make([]DryRunItemResult, len(assets))
+	for i, a := range assets {
+		results[i] = DryRunItemResult{
+			AssetID: a.ID, Filename: a.Filename, MediaType: a.MediaType,
+			PreviewKey: a.PreviewKey, PreviewStatus: protocol.StatusPending,
+			Scores: map[string]float64{},
+		}
+	}
+	if len(assets) == 0 {
+		return results
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	width, frameCount := resolveDryRunFrames(cfg)
+	engine := r.factory()(cfg)
+	concurrency := cfg.Concurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > 2 {
+		concurrency = 2
+	}
+	if concurrency > len(assets) {
+		concurrency = len(assets)
+	}
+	workCh := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range workCh {
+				results[idx] = r.dryRunOne(ctx, source, rs, engine, assets[idx], width, frameCount)
+			}
+		}()
+	}
+feed:
+	for i := range assets {
+		if ctx.Err() != nil {
+			break feed
+		}
+		select {
+		case <-ctx.Done():
+			break feed
+		case workCh <- i:
+		}
+	}
+	close(workCh)
+	wg.Wait()
+	if ctx.Err() != nil {
+		for i := range results {
+			if results[i].PreviewStatus == protocol.StatusPending {
+				results[i].PreviewStatus = protocol.StatusError
+				results[i].ErrorMsg = "试跑已取消"
+				results[i].PreviewScore = nil
+				results[i].PreviewReasonTag = ""
+			}
+		}
+	}
+	return results
+}
+
 func (r *Runner) evalOne(ctx context.Context, h *runHandle, task *protocol.ScreeningTask, source *protocol.Source, engine decision.Engine, cfg protocol.Settings, asset protocol.Asset, width, frameCount int) evalOutcome {
 	if ctx.Err() != nil {
 		return evalOutcome{canceled: true}
@@ -959,43 +1162,24 @@ func (r *Runner) evalOne(ctx context.Context, h *runHandle, task *protocol.Scree
 	var frames []string
 	var frameErr error
 	if source.Kind == protocol.SourceKindLocal {
-		if r.Previewer == nil {
-			frameErr = errors.New("previewer unavailable")
+		key, fs, rawCount, dur, err := r.prepareFrames(ctx, source, asset, width, frameCount)
+		if err != nil {
+			frameErr = err
 		} else {
-			diskWidth := width
-			if diskWidth < 512 {
-				diskWidth = 512
-			}
-			key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, diskWidth, frameCount)
-			if err != nil {
-				frameErr = err
-			} else if len(fs) == 0 {
-				frameErr = errors.New("no preview frames")
-			} else {
-				frames = r.downscaleFramesForModel(fs, width)
-				_ = r.Store.UpdatePreview(dbCtx, asset.ID, key, len(fs))
+			frames = fs
+			if r.Store != nil {
+				_ = r.Store.UpdatePreview(dbCtx, asset.ID, key, rawCount)
 				if dur > 0 {
 					_ = r.Store.UpdateAssetDuration(dbCtx, asset.ID, dur)
 				}
 			}
 		}
 	} else {
-		if r.Previewer == nil {
-			frameErr = errors.New("previewer unavailable")
-		} else if strings.TrimSpace(asset.PreviewKey) == "" {
-			frameErr = errors.New("preview key missing")
+		_, fs, _, _, err := r.prepareFrames(ctx, source, asset, width, frameCount)
+		if err != nil {
+			frameErr = err
 		} else {
-			fs, err := r.Previewer.ReadFrames(asset.PreviewKey)
-			if err != nil {
-				frameErr = err
-			} else if len(fs) == 0 {
-				frameErr = errors.New("no preview frames")
-			} else {
-				if len(fs) > frameCount {
-					fs = downsampleFrames(fs, frameCount)
-				}
-				frames = r.downscaleFramesForModel(fs, width)
-			}
+			frames = fs
 		}
 	}
 	if frameErr != nil {

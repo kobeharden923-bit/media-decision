@@ -180,31 +180,32 @@ type AssetVision struct {
 // Asset is a media file tracked by the hub. Decision fields are populated
 // when reading through a rule signature.
 type Asset struct {
-	ID                int64        `json:"id"`
-	SourceID          string       `json:"source_id"`
-	AssetKey          string       `json:"asset_key"`
-	AbsPath           string       `json:"abs_path"`
-	RelPath           string       `json:"rel_path"`
-	Filename          string       `json:"filename"`
-	Folder            string       `json:"folder"`
-	MediaType         string       `json:"media_type"`
-	Size              int64        `json:"size"`
-	Mtime             float64      `json:"mtime"`
-	TakenAt           int64        `json:"taken_at"`
-	Width             int          `json:"width"`
-	Height            int          `json:"height"`
-	Duration          float64      `json:"duration"`
-	Fingerprint       string       `json:"fingerprint"`
-	QuickHash         string       `json:"quick_hash,omitempty"`
-	SHA1Hash          string       `json:"sha1_hash,omitempty"`
-	PreviewKey        string       `json:"preview_key,omitempty"`
-	PreviewFrameCount int          `json:"preview_frame_count"`
-	StreamAvailable   bool         `json:"stream_available,omitempty"`
-	State             string       `json:"state"`
-	SeenGeneration    int64        `json:"seen_generation"`
-	CreatedAt         string       `json:"created_at"`
-	UpdatedAt         string       `json:"updated_at"`
-	Vision            *AssetVision `json:"vision,omitempty"`
+	ID                int64               `json:"id"`
+	SourceID          string              `json:"source_id"`
+	AssetKey          string              `json:"asset_key"`
+	AbsPath           string              `json:"abs_path"`
+	RelPath           string              `json:"rel_path"`
+	Filename          string              `json:"filename"`
+	Folder            string              `json:"folder"`
+	MediaType         string              `json:"media_type"`
+	Size              int64               `json:"size"`
+	Mtime             float64             `json:"mtime"`
+	TakenAt           int64               `json:"taken_at"`
+	Width             int                 `json:"width"`
+	Height            int                 `json:"height"`
+	Duration          float64             `json:"duration"`
+	Fingerprint       string              `json:"fingerprint"`
+	QuickHash         string              `json:"quick_hash,omitempty"`
+	SHA1Hash          string              `json:"sha1_hash,omitempty"`
+	PreviewKey        string              `json:"preview_key,omitempty"`
+	PreviewFrameCount int                 `json:"preview_frame_count"`
+	StreamAvailable   bool                `json:"stream_available,omitempty"`
+	State             string              `json:"state"`
+	SeenGeneration    int64               `json:"seen_generation"`
+	CreatedAt         string              `json:"created_at"`
+	UpdatedAt         string              `json:"updated_at"`
+	Vision            *AssetVision        `json:"vision,omitempty"`
+	Provenance        *DecisionProvenance `json:"provenance,omitempty"`
 
 	// Joined decision fields (derived; not stored on assets).
 	Status         string             `json:"status,omitempty"`
@@ -217,6 +218,15 @@ type Asset struct {
 	ErrorMsg       string             `json:"error_msg,omitempty"`
 	DecisionID     int64              `json:"decision_id,omitempty"`
 	Decision       *Decision          `json:"decision,omitempty"`
+}
+
+// DecisionProvenance explains which stage produced an asset's current
+// decision and the key evidence behind it.
+type DecisionProvenance struct {
+	Stage   string            `json:"stage"`
+	Label   string            `json:"label"`
+	Summary string            `json:"summary"`
+	Metrics map[string]string `json:"metrics,omitempty"`
 }
 
 // AssetInput is the write model used by scanners and mobile sync.

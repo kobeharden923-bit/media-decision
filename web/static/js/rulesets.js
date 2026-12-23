@@ -1,4 +1,5 @@
-import { api, escapeHtml } from './api.js';
+import { api, escapeHtml, withToken } from './api.js';
+import { formatReasonDisplay } from './provenance.js';
 import { state, emit, on, persistenceSet, toast, confirmAction } from './state.js';
 
 let rerouteTimer = null;
@@ -673,6 +674,224 @@ function preserveName(base) {
   return nextUniqueCheckName(cleaned.slice(0, 32));
 }
 
+let rulePreviewAbort = null;
+let rulePreviewSeq = 0;
+let rulePreviewBusy = false;
+let rulePreviewMode = 'sample';
+let rulePreviewChecks = [];
+
+function previewBadgeClass(status) {
+  return ['kept', 'review', 'filtered', 'pending', 'error'].includes(status) ? `badge-${status}` : 'badge-muted';
+}
+
+function previewStatusText(status) {
+  return ({
+    kept: '已保留', review: '待复核', filtered: '已过滤', error: '异常', pending: '待处理',
+  })[status] || status || '待处理';
+}
+
+function cancelRulePreviewRequest() {
+  if (rulePreviewAbort) {
+    try { rulePreviewAbort.abort(); } catch { /* ignore */ }
+    rulePreviewAbort = null;
+  }
+  rulePreviewSeq++;
+  rulePreviewBusy = false;
+}
+
+function renderRulePreviewToolbar() {
+  const sampleBtn = document.getElementById('rulePreviewModeSample');
+  const selectedBtn = document.getElementById('rulePreviewModeSelected');
+  const rerunBtn = document.getElementById('rulePreviewRerunBtn');
+  const applyBtn = document.getElementById('rulePreviewApplyBtn');
+  const note = document.getElementById('rulePreviewFootNote');
+  if (!sampleBtn && !selectedBtn) return;
+  const selectedCount = state.selected ? state.selected.size : 0;
+  if (sampleBtn) {
+    sampleBtn.classList.toggle('active', rulePreviewMode === 'sample');
+    sampleBtn.disabled = rulePreviewBusy;
+  }
+  if (selectedBtn) {
+    selectedBtn.textContent = `用已选素材 (${selectedCount})`;
+    selectedBtn.classList.toggle('active', rulePreviewMode === 'selected');
+    selectedBtn.disabled = selectedCount === 0 || rulePreviewBusy;
+  }
+  if (rerunBtn) rerunBtn.disabled = rulePreviewBusy;
+  const dirty = Boolean(state.workingDirty || state.thresholdDirty);
+  if (applyBtn) applyBtn.disabled = rulePreviewBusy || !dirty;
+  if (note) {
+    note.textContent = dirty
+      ? '试跑仅使用当前草稿规则，尚未保存到现行规则。'
+      : '当前草稿与已生效规则一致；修改后可先试跑再应用。';
+  }
+}
+
+function dryRunScoreRowsHTML(scores, checks) {
+  const list = Array.isArray(checks) && checks.length
+    ? checks
+    : Object.keys(scores || {}).map((name) => ({ name, label: name, type: 'yesno' }));
+  const seen = new Set();
+  const rows = [];
+  for (const c of list) {
+    if (!c || !c.name || seen.has(c.name) || c.enabled === false) continue;
+    seen.add(c.name);
+    const has = Object.prototype.hasOwnProperty.call(scores || {}, c.name) && scores[c.name] !== null && scores[c.name] !== undefined;
+    const raw = has ? Number(scores[c.name]) : NaN;
+    const valid = has && Number.isFinite(raw);
+    const pct = valid ? Math.max(0, Math.min(100, c.type === 'score' ? raw * 25 : raw)) : 0;
+    const cls = `score-row${c.name === 'matches_brief' ? ' primary' : ''}${c.type === 'exclude' ? ' exclude' : ''}`;
+    const display = valid ? (c.type === 'score' ? `${raw.toFixed(1)} / 4` : raw.toFixed(0)) : '—';
+    rows.push(`<div class="${cls}">
+      <span>${escapeHtml(c.label || c.name)} <small class="muted">${escapeHtml(c.name)}</small></span>
+      <b>${display}${c.type === 'score' ? '' : ''}</b>
+      <div class="score-bar"><div class="score-fill" style="width:${pct}%"></div></div>
+    </div>`);
+  }
+  return rows.join('');
+}
+
+function rulePreviewItemHTML(item) {
+  const curStatus = item.current_status || 'pending';
+  const nextStatus = item.preview_status || 'pending';
+  const curScore = item.current_score === null || item.current_score === undefined ? '—' : String(item.current_score);
+  const nextScore = item.preview_score === null || item.preview_score === undefined ? '—' : String(item.preview_score);
+  const reasonDisplay = formatReasonDisplay({
+    reason_tag: item.preview_reason_tag || '',
+    scores: item.scores || {},
+    status: nextStatus,
+    manual_override: false,
+  });
+  const thumbUrl = withToken(`/api/v1/assets/${item.asset_id}/thumb${item.preview_key ? `?v=${encodeURIComponent(item.preview_key)}` : ''}`);
+  const cardsCls = `rule-preview-card${item.changed ? ' changed' : ''}${nextStatus === 'error' ? ' has-error' : ''}`;
+  return `<div class="${cardsCls}" data-preview-card="${item.asset_id}">
+    <button class="rule-preview-thumb" data-rule-preview-asset="${item.asset_id}" type="button" title="点击打开主预览">
+      <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.filename || '缩略图')}" loading="lazy">
+    </button>
+    <div class="rule-preview-main">
+      <div class="rule-preview-head">
+        <strong title="${escapeHtml(item.filename || '')}">${escapeHtml(item.filename || `#${item.asset_id}`)}</strong>
+        <span class="badge badge-muted">${item.media_type === 'video' ? '视频' : '图片'}</span>
+        ${item.changed ? '<span class="badge badge-amber rule-preview-changed">变化</span>' : ''}
+        <span class="rule-preview-latency">${Number(item.latency_ms || 0)} ms</span>
+      </div>
+      <div class="rule-preview-transition">
+        <span class="rule-preview-side"><small>当前</small><span class="badge ${previewBadgeClass(curStatus)}">${escapeHtml(previewStatusText(curStatus))}</span><b>${escapeHtml(curScore)}</b></span>
+        <span class="rule-preview-arrow">→</span>
+        <span class="rule-preview-side"><small>试跑</small><span class="badge ${previewBadgeClass(nextStatus)}">${escapeHtml(previewStatusText(nextStatus))}</span><b>${escapeHtml(nextScore)}</b></span>
+        ${reasonDisplay.text ? `<span class="rule-preview-reason" title="${escapeHtml(reasonDisplay.raw || '')}">${escapeHtml(reasonDisplay.text)}</span>` : ''}
+      </div>
+      ${item.error_msg ? `<div class="rule-preview-error">异常：${escapeHtml(item.error_msg)}</div>` : ''}
+      <div class="rule-preview-scores">${dryRunScoreRowsHTML(item.scores || {}, rulePreviewChecks)}</div>
+    </div>
+  </div>`;
+}
+
+function renderRulePreviewResult(res) {
+  const summaryEl = document.getElementById('rulePreviewSummary');
+  const listEl = document.getElementById('rulePreviewList');
+  const items = Array.isArray(res?.items) ? res.items : [];
+  const s = res?.summary || {};
+  if (summaryEl) {
+    summaryEl.innerHTML = `<div class="rule-preview-stats">
+      <span class="rule-preview-stat">样本 <b>${items.length}</b> 张</span>
+      <span class="rule-preview-stat${Number(res?.changed_count || 0) > 0 ? ' changed' : ''}">状态变化 <b>${Number(res?.changed_count || 0)}</b> 张</span>
+      <span class="rule-preview-stat kept">保留 <b>${Number(s.kept || 0)}</b></span>
+      <span class="rule-preview-stat review">复核 <b>${Number(s.review || 0)}</b></span>
+      <span class="rule-preview-stat filtered">过滤 <b>${Number(s.filtered || 0)}</b></span>
+      <span class="rule-preview-stat error">异常 <b>${Number(s.error || 0)}</b></span>
+      <span class="rule-preview-stat">总耗时 <b>${Number(res?.total_latency_ms || 0)}</b> ms</span>
+    </div>`;
+  }
+  if (!listEl) return;
+  if (!items.length) {
+    listEl.innerHTML = '<div class="empty-state">没有可试跑的素材</div>';
+    return;
+  }
+  listEl.innerHTML = items.map(rulePreviewItemHTML).join('');
+}
+
+async function runRulePreview() {
+  const summaryEl = document.getElementById('rulePreviewSummary');
+  const listEl = document.getElementById('rulePreviewList');
+  const sourceId = state.currentSourceId;
+  if (!sourceId) {
+    if (summaryEl) summaryEl.textContent = '';
+    if (listEl) listEl.innerHTML = '<div class="empty-state">请先选择媒体源</div>';
+    renderRulePreviewToolbar();
+    return;
+  }
+  let mode = rulePreviewMode;
+  if (mode === 'selected' && !(state.selected && state.selected.size)) mode = 'sample';
+  rulePreviewMode = mode;
+  const rs = ensureWorkingRule();
+  if (!Array.isArray(rs.checks) || !rs.checks.some((c) => c.enabled !== false)) {
+    if (summaryEl) summaryEl.textContent = '';
+    if (listEl) listEl.innerHTML = '<div class="empty-state">至少需要启用 1 个检测项后再试跑</div>';
+    renderRulePreviewToolbar();
+    return;
+  }
+  cancelRulePreviewRequest();
+  const seq = ++rulePreviewSeq;
+  const ctrl = new AbortController();
+  rulePreviewAbort = ctrl;
+  rulePreviewBusy = true;
+  const payloadRule = buildWorkingPayload(rs);
+  rulePreviewChecks = (Array.isArray(payloadRule.checks) ? payloadRule.checks : []).filter((c) => c.enabled !== false);
+  const body = { source_id: sourceId, rule: payloadRule };
+  if (mode === 'selected') {
+    const ids = [...state.selected].slice(0, 8);
+    body.asset_ids = ids;
+    body.sample_count = Math.max(1, Math.min(8, ids.length));
+  } else {
+    body.sample_count = 6;
+  }
+  renderRulePreviewToolbar();
+  if (summaryEl) summaryEl.textContent = '正在用当前草稿规则试跑示例素材…';
+  if (listEl) listEl.innerHTML = '<div class="empty-state">正在加载预览帧并调用 d1 试跑，请稍候…</div>';
+  try {
+    const res = await api('/api/v1/active-rule/preview', { method: 'POST', body, signal: ctrl.signal });
+    if (seq !== rulePreviewSeq) return;
+    rulePreviewAbort = null;
+    rulePreviewBusy = false;
+    renderRulePreviewResult(res || {});
+    renderRulePreviewToolbar();
+  } catch (err) {
+    if (seq !== rulePreviewSeq) return;
+    rulePreviewAbort = null;
+    rulePreviewBusy = false;
+    if (err?.message === '已取消') return;
+    if (summaryEl) summaryEl.textContent = '';
+    if (listEl) listEl.innerHTML = `<div class="empty-state error-state">试跑失败：${escapeHtml(err?.message || String(err))}</div>`;
+    renderRulePreviewToolbar();
+  }
+}
+
+function openRulePreview() {
+  const modal = document.getElementById('rulePreviewModal');
+  if (!modal) return;
+  rulePreviewMode = state.selected && state.selected.size > 0 ? 'selected' : 'sample';
+  renderRulePreviewToolbar();
+  modal.classList.remove('hidden');
+  runRulePreview();
+}
+
+function closeRulePreview() {
+  const modal = document.getElementById('rulePreviewModal');
+  if (modal) modal.classList.add('hidden');
+  cancelRulePreviewRequest();
+}
+
+async function switchRulePreviewMode(mode) {
+  if (rulePreviewBusy) return;
+  if (mode === 'selected' && !(state.selected && state.selected.size)) {
+    toast('当前画廊未勾选素材', 'warn');
+    return;
+  }
+  rulePreviewMode = mode;
+  renderRulePreviewToolbar();
+  runRulePreview();
+}
+
 export function initRulesets() {
   document.getElementById('ruleTemplateSelect')?.addEventListener('change', (e) => {
     selectTemplate(e.target.value).catch((err) => toast(`切换模板失败: ${err.message}`, 'error'));
@@ -750,6 +969,34 @@ export function initRulesets() {
   });
 
   document.getElementById('generateChecksBtn')?.addEventListener('click', generateChecks);
+
+  document.getElementById('previewWorkingRuleBtn')?.addEventListener('click', openRulePreview);
+  document.getElementById('rulePreviewModeSample')?.addEventListener('click', () => switchRulePreviewMode('sample'));
+  document.getElementById('rulePreviewModeSelected')?.addEventListener('click', () => switchRulePreviewMode('selected'));
+  document.getElementById('rulePreviewRerunBtn')?.addEventListener('click', () => { if (!rulePreviewBusy) runRulePreview(); });
+  document.getElementById('rulePreviewApplyBtn')?.addEventListener('click', async () => {
+    const ok = await applyWorkingRule({ silent: false });
+    if (ok) closeRulePreview();
+  });
+  document.getElementById('rulePreviewCloseBtn')?.addEventListener('click', cancelRulePreviewRequest);
+  document.getElementById('rulePreviewCancelBtn')?.addEventListener('click', cancelRulePreviewRequest);
+  document.getElementById('rulePreviewList')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rule-preview-asset]');
+    if (!btn) return;
+    const id = Number(btn.dataset.rulePreviewAsset);
+    if (!id) return;
+    closeRulePreview();
+    emit('open-preview', id);
+  });
+  const rulePreviewModal = document.getElementById('rulePreviewModal');
+  if (rulePreviewModal && typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      if (rulePreviewModal.classList.contains('hidden')) {
+        if (rulePreviewAbort) cancelRulePreviewRequest();
+      }
+    });
+    obs.observe(rulePreviewModal, { attributes: true, attributeFilter: ['class'] });
+  }
   document.getElementById('generatedPreview')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-gen-action]');
     if (!btn) return;

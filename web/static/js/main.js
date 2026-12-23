@@ -27,7 +27,7 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    for (const id of ['similarRescueModal', 'cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'calibrationPreviewModal', 'confirmModal', 'previewModal']) {
+    for (const id of ['rulePreviewModal', 'similarRescueModal', 'cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'calibrationPreviewModal', 'confirmModal', 'previewModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {
         if (id === 'previewModal') closePreview();

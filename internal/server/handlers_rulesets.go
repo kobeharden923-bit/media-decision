@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"media-decision/internal/decision"
+	"media-decision/internal/jobs"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"net/http"
@@ -471,4 +472,263 @@ func (s *Server) handleCalibrationReset(w http.ResponseWriter, r *http.Request) 
 	})
 	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule_set": rs})
+}
+
+type rulePreviewResponseItem struct {
+	jobs.DryRunItemResult
+	CurrentStatus    string `json:"current_status"`
+	CurrentScore     *int   `json:"current_score"`
+	CurrentReasonTag string `json:"current_reason_tag"`
+	Changed          bool   `json:"changed"`
+}
+
+func pickDryRunAssets(pool []protocol.Asset, seen map[int64]bool, limit int, preferPreview bool, out *[]protocol.Asset) {
+	if limit <= 0 {
+		return
+	}
+	take := func(requirePreview bool) {
+		for i := range pool {
+			if limit <= 0 {
+				return
+			}
+			a := pool[i]
+			if seen[a.ID] || a.State != protocol.AssetStateActive {
+				continue
+			}
+			if requirePreview && strings.TrimSpace(a.PreviewKey) == "" {
+				continue
+			}
+			seen[a.ID] = true
+			*out = append(*out, a)
+			limit--
+		}
+	}
+	if preferPreview {
+		take(true)
+		// If fewer than the requested number have preview keys, fall back to
+		// any remaining active assets in gallery order.
+		take(false)
+	} else {
+		take(false)
+	}
+}
+
+func (s *Server) sampleDryRunAssets(ctx context.Context, src *protocol.Source, activeRule *protocol.RuleSet, sampleCount int) ([]protocol.Asset, error) {
+	seen := map[int64]bool{}
+	out := []protocol.Asset{}
+	preferPreview := src.Kind == protocol.SourceKindMobile
+	// Stratified priority: review, kept, filtered (up to 2 each).
+	for _, status := range []string{protocol.StatusReview, protocol.StatusKept, protocol.StatusFiltered} {
+		if len(out) >= sampleCount {
+			break
+		}
+		limit := 2
+		if remain := sampleCount - len(out); remain < limit {
+			limit = remain
+		}
+		if limit <= 0 {
+			continue
+		}
+		page, err := s.Store.ListAssets(ctx, protocol.AssetQuery{
+			SourceID: src.ID, RuleSignature: activeRule.Signature,
+			Status: status, Page: 1, PageSize: 50, Sort: "",
+		})
+		if err != nil {
+			return nil, err
+		}
+		pickDryRunAssets(page.Items, seen, limit, preferPreview, &out)
+	}
+	if len(out) < sampleCount {
+		for pageNo := 1; len(out) < sampleCount; pageNo++ {
+			if pageNo > 20 {
+				break
+			}
+			page, err := s.Store.ListAssets(ctx, protocol.AssetQuery{
+				SourceID: src.ID, RuleSignature: activeRule.Signature,
+				Page: pageNo, PageSize: 100, Sort: "",
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(page.Items) == 0 {
+				break
+			}
+			pickDryRunAssets(page.Items, seen, sampleCount-len(out), preferPreview, &out)
+			if pageNo*page.PageSize >= page.Total {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) handleRulePreview(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceID    string            `json:"source_id"`
+		Rule        *protocol.RuleSet `json:"rule"`
+		AssetIDs    []int64           `json:"asset_ids"`
+		SampleCount int               `json:"sample_count"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
+		return
+	}
+	sourceID := strings.TrimSpace(req.SourceID)
+	if sourceID == "" {
+		writeError(w, http.StatusBadRequest, "source_id is required", "invalid_argument")
+		return
+	}
+	ctx := r.Context()
+	src, err := s.Store.GetSource(ctx, sourceID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if req.Rule == nil {
+		writeError(w, http.StatusBadRequest, "rule is required", "invalid_argument")
+		return
+	}
+	rs := *req.Rule
+	rs.ID = store.ActiveRuleSetID
+	if strings.TrimSpace(rs.Name) == "" {
+		rs.Name = "当前筛选规则"
+	}
+	if err := store.NormalizeRuleSet(&rs); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if s.Runner == nil {
+		writeError(w, http.StatusInternalServerError, "runner unavailable", "internal_error")
+		return
+	}
+	activeRule, err := s.Store.GetActiveRule(ctx)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	sampleCount := req.SampleCount
+	if sampleCount <= 0 {
+		sampleCount = 6
+	}
+	if sampleCount > 8 {
+		sampleCount = 8
+	}
+
+	var assets []protocol.Asset
+	if len(req.AssetIDs) > 0 {
+		ids := make([]int64, 0, len(req.AssetIDs))
+		seen := map[int64]bool{}
+		for _, id := range req.AssetIDs {
+			if id <= 0 || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		loaded, err := s.Store.GetAssetsByIDs(ctx, ids)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		for _, id := range ids {
+			a, ok := loaded[id]
+			if !ok || a.SourceID != sourceID || a.State != protocol.AssetStateActive {
+				continue
+			}
+			assets = append(assets, a)
+			if len(assets) >= 8 {
+				break
+			}
+		}
+		if len(assets) == 0 {
+			writeError(w, http.StatusBadRequest, "所选素材中没有属于当前媒体源的有效素材", "invalid_argument")
+			return
+		}
+	} else {
+		assets, err = s.sampleDryRunAssets(ctx, src, activeRule, sampleCount)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		if len(assets) == 0 {
+			writeError(w, http.StatusBadRequest, "当前媒体源暂无可试跑的素材", "invalid_argument")
+			return
+		}
+	}
+
+	cfg, err := s.Store.GetSettings(ctx)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	results := s.Runner.EvaluateDryRun(ctx, src, rs, assets, cfg)
+
+	type currentInfo struct {
+		status string
+		score  *int
+		reason string
+	}
+	currentByAsset := make(map[int64]currentInfo, len(assets))
+	for _, a := range assets {
+		ci := currentInfo{status: protocol.StatusPending}
+		if d, err := s.Store.GetDecision(ctx, a.ID, activeRule.Signature); err == nil {
+			if d.Status != "" {
+				ci.status = d.Status
+			}
+			ci.score = d.MatchScore
+			ci.reason = d.ReasonTag
+		}
+		currentByAsset[a.ID] = ci
+	}
+
+	items := make([]rulePreviewResponseItem, 0, len(assets))
+	summary := map[string]int{"kept": 0, "review": 0, "filtered": 0, "error": 0}
+	changedCount := 0
+	totalLatency := 0
+	for i, a := range assets {
+		var r jobs.DryRunItemResult
+		if i < len(results) {
+			r = results[i]
+		}
+		if r.AssetID == 0 {
+			r.AssetID = a.ID
+			r.Filename = a.Filename
+			r.MediaType = a.MediaType
+			r.PreviewKey = a.PreviewKey
+			if r.Scores == nil {
+				r.Scores = map[string]float64{}
+			}
+		}
+		ci := currentByAsset[a.ID]
+		changed := r.PreviewStatus != ci.status
+		if changed {
+			changedCount++
+		}
+		switch r.PreviewStatus {
+		case protocol.StatusKept:
+			summary["kept"]++
+		case protocol.StatusReview:
+			summary["review"]++
+		case protocol.StatusFiltered:
+			summary["filtered"]++
+		case protocol.StatusError:
+			summary["error"]++
+		}
+		totalLatency += r.LatencyMs
+		items = append(items, rulePreviewResponseItem{
+			DryRunItemResult: r,
+			CurrentStatus:    ci.status,
+			CurrentScore:     ci.score,
+			CurrentReasonTag: ci.reason,
+			Changed:          changed,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"source_id":        sourceID,
+		"items":            items,
+		"sample_count":     len(items),
+		"changed_count":    changedCount,
+		"total_latency_ms": totalLatency,
+		"summary":          summary,
+	})
 }
