@@ -3,6 +3,7 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2718,4 +2720,101 @@ func TestCancelDeleteIntentProxyMapsHubUnavailableTo502(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("hub unavailable code=%d body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestQRDecodeJSONBase64MultipartAndErrors(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+	qrRec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/settings/pairing-qr?url=http%3A%2F%2F192.168.1.66%3A8787", nil, "secret-token")
+	if qrRec.Code != 200 || qrRec.Body.Len() == 0 {
+		t.Fatalf("pairing-qr code=%d body=%s", qrRec.Code, qrRec.Body.String())
+	}
+	pngBytes := qrRec.Body.Bytes()
+	b64 := base64.StdEncoding.EncodeToString(pngBytes)
+
+	postJSON := func(payload any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/qr/decode", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		rec := httptest.NewRecorder()
+		h.proxy.ServeHTTP(rec, req)
+		return rec
+	}
+	checkDecoded := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if rec.Code != 200 {
+			t.Fatalf("%s code=%d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var decoded struct {
+			OK        bool   `json:"ok"`
+			Found     bool   `json:"found"`
+			HubURL    string `json:"hub_url"`
+			AuthToken string `json:"auth_token"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+			t.Fatalf("%s decode json: %v", name, err)
+		}
+		if !decoded.OK || !decoded.Found || decoded.HubURL != "http://192.168.1.66:8787" || decoded.AuthToken != "secret-token" {
+			t.Fatalf("%s QR mismatch: %+v", name, decoded)
+		}
+	}
+
+	// 1) Pure base64 JSON body.
+	checkDecoded("pure base64", postJSON(map[string]any{
+		"image_base64": b64,
+		"mime_type":    "image/png",
+	}))
+	// 2) Data URL prefix JSON body.
+	checkDecoded("data url prefix", postJSON(map[string]any{
+		"image_base64": "data:image/png;base64," + b64,
+		"mime_type":    "image/png",
+	}))
+	// 3) Whitespace/newlines inside base64 should be tolerated.
+	wrapped := b64[:24] + "\n  " + b64[24:]
+	checkDecoded("whitespace base64", postJSON(map[string]any{
+		"image_base64": wrapped,
+	}))
+
+	// 4) Empty base64 returns 400 empty image body.
+	rec := postJSON(map[string]any{"image_base64": ""})
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "empty image body") {
+		t.Fatalf("empty image_base64 should be 400 empty image body: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Missing field also returns 400.
+	rec = postJSON(map[string]any{"mime_type": "image/png"})
+	if rec.Code != 400 {
+		t.Fatalf("missing image_base64 should be 400: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 5) Invalid base64 returns 400.
+	rec = postJSON(map[string]any{"image_base64": "!!!not-valid-base64!!!"})
+	if rec.Code != 400 {
+		t.Fatalf("invalid base64 should be 400: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 6) Oversized decoded image (>4 MB) returns explicit size error.
+	oversized := base64.StdEncoding.EncodeToString(make([]byte, (4<<20)+1))
+	rec = postJSON(map[string]any{"image_base64": oversized, "mime_type": "image/png"})
+	if rec.Code != 400 || !strings.Contains(strings.ToLower(rec.Body.String()), "too large") {
+		t.Fatalf("oversized image should be 400 too large: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7) Legacy multipart/form-data remains supported.
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	part, err := mw.CreateFormFile("file", "qr.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(pngBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/qr/decode", bytes.NewReader(mbuf.Bytes()))
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	checkDecoded("multipart", rec)
 }

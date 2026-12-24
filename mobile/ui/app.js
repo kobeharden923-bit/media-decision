@@ -1259,25 +1259,26 @@ async function applyPairingInfo(info) {
   });
 }
 
-async function decodeImageBlobViaBridge(blob) {
+// Send QR images as plain JSON strings instead of Blob/File bodies. The iOS
+// WKURLSchemeHandler host cannot serialize Blob/File request bodies into
+// NSURLRequest.httpBody, while JSON string bodies arrive reliably.
+async function decodeImageDataURLViaBridge(dataUrl, mimeType) {
   return api('/_mobile/qr/decode', {
     method: 'POST',
-    rawBody: blob,
-    contentType: blob.type || 'image/jpeg',
+    body: {
+      image_base64: dataUrl,
+      mime_type: mimeType || 'image/jpeg',
+    },
   });
 }
 
-function canvasToBlob(canvas, mime, quality) {
+function readFileAsDataURL(file) {
   return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob);
-      else reject(new Error('编码图片失败'));
-    }, mime, quality);
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
   });
-}
-
-function canvasToJpegBlob(canvas, quality = 0.78) {
-  return canvasToBlob(canvas, 'image/jpeg', quality);
 }
 
 async function scanQrFrame() {
@@ -1299,9 +1300,9 @@ async function scanQrFrame() {
     // Decode directly via the in-process pure-Go ZXing decoder instead of
     // Chromium's GMS-dependent BarcodeDetector (which logs native errors and
     // silently resolves [] on devices without Play Services vision modules).
-    const blob = await canvasToJpegBlob(canvas, 0.76);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
     if (!state.qrStream) return;
-    const res = await decodeImageBlobViaBridge(blob);
+    const res = await decodeImageDataURLViaBridge(dataUrl, 'image/jpeg');
     if (!state.qrStream) return;
     if (res?.found && res.hub_url) {
       await applyPairingInfo(res);
@@ -1367,9 +1368,10 @@ async function handlePickedQrFile(file) {
     let res;
     const directType = file.type === 'image/png' || file.type === 'image/jpeg';
     if (directType && file.size <= 2 * 1024 * 1024) {
-      // Send the original PNG/JPEG bytes straight to Go; canvas re-encoding
-      // can blur QR module edges and break small screenshots.
-      res = await decodeImageBlobViaBridge(file);
+      // Send original PNG/JPEG as a JSON data URL so QR modules stay crisp and
+      // the iOS custom-scheme WebView receives a regular string body.
+      const dataUrl = await readFileAsDataURL(file);
+      res = await decodeImageDataURLViaBridge(dataUrl, file.type || 'image/jpeg');
     } else {
       url = URL.createObjectURL(file);
       img = await new Promise((resolve, reject) => {
@@ -1385,10 +1387,11 @@ async function handlePickedQrFile(file) {
       canvas.height = Math.max(120, Math.round(img.height * scale));
       canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
       const isSmallImage = Math.max(img.width, img.height) <= maxDim;
-      const blob = isSmallImage
-        ? await canvasToBlob(canvas, 'image/png')
-        : await canvasToBlob(canvas, 'image/jpeg', 0.92);
-      res = await decodeImageBlobViaBridge(blob);
+      const mime = isSmallImage ? 'image/png' : 'image/jpeg';
+      const dataUrl = isSmallImage
+        ? canvas.toDataURL(mime)
+        : canvas.toDataURL(mime, 0.92);
+      res = await decodeImageDataURLViaBridge(dataUrl, mime);
     }
     if (!res?.found || !res.hub_url) {
       $('qrStatusText').textContent = '未在图片中识别到配对二维码，请换一张清晰的截图';

@@ -2,8 +2,10 @@ package bridge
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"mime"
@@ -416,13 +418,18 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const (
+	maxUploadedImageBytes    = 4 << 20
+	maxJSONUploadRequestSize = 6 << 20
+)
+
 func readUploadedImage(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
 		return nil, errors.New("empty request body")
 	}
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(4 << 20); err != nil {
+		if err := r.ParseMultipartForm(maxUploadedImageBytes); err != nil {
 			return nil, err
 		}
 		f, _, err := r.FormFile("file")
@@ -430,21 +437,68 @@ func readUploadedImage(r *http.Request) ([]byte, error) {
 			return nil, err
 		}
 		defer f.Close()
-		data, err := io.ReadAll(io.LimitReader(f, 4<<20))
+		data, err := io.ReadAll(io.LimitReader(f, maxUploadedImageBytes+1))
 		if err != nil {
 			return nil, err
 		}
 		if len(data) == 0 {
 			return nil, errors.New("empty image file")
 		}
+		if len(data) > maxUploadedImageBytes {
+			return nil, fmt.Errorf("image too large: exceeds %d bytes limit", maxUploadedImageBytes)
+		}
 		return data, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if strings.HasPrefix(ct, "application/json") {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONUploadRequestSize))
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return nil, errors.New("empty image body")
+		}
+		var payload struct {
+			ImageBase64 string `json:"image_base64"`
+			MimeType    string `json:"mime_type"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		raw := strings.TrimSpace(payload.ImageBase64)
+		if strings.HasPrefix(strings.ToLower(raw), "data:") {
+			if idx := strings.Index(raw, ","); idx >= 0 {
+				raw = raw[idx+1:]
+			}
+		}
+		// Tolerate whitespace/newlines inside base64 payloads.
+		raw = strings.Join(strings.Fields(raw), "")
+		if raw == "" {
+			return nil, errors.New("empty image body")
+		}
+		data, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			data, err = base64.RawStdEncoding.DecodeString(raw)
+		}
+		if err != nil {
+			return nil, errors.New("invalid base64 image data")
+		}
+		if len(data) == 0 {
+			return nil, errors.New("empty image body")
+		}
+		if len(data) > maxUploadedImageBytes {
+			return nil, fmt.Errorf("image too large: %d bytes exceeds %d bytes limit", len(data), maxUploadedImageBytes)
+		}
+		return data, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadedImageBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) == 0 {
 		return nil, errors.New("empty image body")
+	}
+	if len(data) > maxUploadedImageBytes {
+		return nil, fmt.Errorf("image too large: exceeds %d bytes limit", maxUploadedImageBytes)
 	}
 	return data, nil
 }
