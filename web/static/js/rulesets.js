@@ -37,6 +37,59 @@ function routingModeLabel(mode) {
   })[normalizeRoutingMode(mode)] || '综合加权';
 }
 
+const STRICTNESS_PRESETS = {
+  loose: { keep_threshold: 65, reject_threshold: 25, exclude_threshold: 75, mode: 'or', label: '宽松（少漏）' },
+  balanced: { keep_threshold: 75, reject_threshold: 35, exclude_threshold: 65, mode: 'weighted', label: '均衡（推荐）' },
+  strict: { keep_threshold: 85, reject_threshold: 45, exclude_threshold: 55, mode: 'and', label: '严格（精选）' },
+};
+
+function detectStrictness(rs) {
+  if (!rs) return null;
+  const keep = numOr(rs.keep_threshold, 75);
+  const reject = numOr(rs.reject_threshold, 35);
+  const exclude = numOr(rs.exclude_threshold, 65);
+  const mode = normalizeRoutingMode(rs.routing?.mode);
+  for (const [key, preset] of Object.entries(STRICTNESS_PRESETS)) {
+    if (keep === preset.keep_threshold && reject === preset.reject_threshold && exclude === preset.exclude_threshold && mode === preset.mode) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function renderStrictness() {
+  const wrap = document.getElementById('strictnessControl');
+  if (!wrap) return;
+  const rs = ensureWorkingRule();
+  const activeKey = detectStrictness(rs);
+  wrap.querySelectorAll('[data-strictness]').forEach((btn) => {
+    const active = btn.dataset.strictness === activeKey;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function renderAdvancedSummary() {
+  const rs = ensureWorkingRule();
+  const text = document.getElementById('advancedRuleSummaryText');
+  const dirtyDot = document.getElementById('advancedRuleCalibrationDot');
+  const details = document.getElementById('advancedRuleDetails');
+  const enabledCount = (Array.isArray(rs.checks) ? rs.checks : []).filter((c) => c && c.enabled !== false).length;
+  const mode = normalizeRoutingMode(rs.routing?.mode);
+  const calibrated = Boolean(state.activeRule?.routing?.calibration);
+  const custom = detectStrictness(rs) === null;
+  const parts = ['高级规则', `${enabledCount} 项检测`, routingModeLabel(mode)];
+  if (calibrated) parts.push('已校准');
+  if (custom) parts.push('已自定义');
+  if (text) text.textContent = parts.join(' · ');
+  const dirty = Boolean(state.workingDirty || state.thresholdDirty);
+  if (dirtyDot) dirtyDot.classList.toggle('hidden', !calibrated);
+  if (details) {
+    details.classList.toggle('has-dirty', dirty);
+    details.classList.toggle('has-calibration', calibrated);
+  }
+}
+
 function blankWorkingRule() {
   return {
     id: state.activeRule?.id || '',
@@ -105,10 +158,11 @@ function renderWorkingState() {
   const applyBtn = document.getElementById('applyWorkingRuleBtn');
   if (applyBtn) {
     applyBtn.disabled = !dirty;
-    applyBtn.textContent = dirty ? '应用当前检测项' : '当前检测项已生效';
+    applyBtn.textContent = dirty ? '仅保存规则（不立即筛选）' : '当前规则已生效';
   }
   renderTemplateHint();
   renderTemplateActions();
+  renderAdvancedSummary();
 }
 
 function renderTemplateHint() {
@@ -201,7 +255,7 @@ function renderChecksList() {
       const disabledCls = c.enabled === false ? ' disabled' : '';
       const type = c.type || 'yesno';
       const typeOpts = [
-        ['yesno', '是非'],
+        ['yesno', '匹配'],
         ['score', '评分'],
         ['exclude', '排除'],
       ].map(([v, label]) => `<option value="${v}"${type === v ? ' selected' : ''}>${label}</option>`).join('');
@@ -211,14 +265,15 @@ function renderChecksList() {
       return `<div class="check-item${disabledCls}" data-idx="${idx}">
         <input type="checkbox" data-field="enabled" data-idx="${idx}" ${c.enabled === false ? '' : 'checked'} title="启用/停用">
         <div class="check-main">
-          <div class="check-line">
-            <textarea class="check-label" rows="2" data-field="label" data-idx="${idx}" placeholder="中文说明 / label" title="${escapeHtml(c.label || '')}">${escapeHtml(c.label || '')}</textarea>
-          </div>
-          <div class="check-line">
-            <input class="check-name" data-field="name" data-idx="${idx}" value="${escapeHtml(c.name || '')}" placeholder="snake_case" title="${escapeHtml(c.name || '')}" autocomplete="off">
-            <select class="check-type" data-field="type" data-idx="${idx}" title="检测项类型（是非 yesno / 评分 score / 排除 exclude）">${typeOpts}</select>
+          <div class="check-line check-main-line">
+            <textarea class="check-label" rows="1" data-field="label" data-idx="${idx}" placeholder="中文描述（这项检测想判断什么）" title="${escapeHtml(c.label || '')}">${escapeHtml(c.label || '')}</textarea>
+            <select class="check-type" data-field="type" data-idx="${idx}" title="检测项类型（匹配 / 评分 / 排除）">${typeOpts}</select>
           </div>
           ${tagInput}
+          <details class="check-tech-details">
+            <summary>高级：检测项标识</summary>
+            <input class="check-name" data-field="name" data-idx="${idx}" value="${escapeHtml(c.name || '')}" placeholder="snake_case" title="${escapeHtml(c.name || '')}" autocomplete="off">
+          </details>
         </div>
         <button class="remove-check" data-remove-check="${idx}" type="button" title="删除检测项">✕</button>
       </div>`;
@@ -292,8 +347,10 @@ export function renderRulesets() {
   renderRoutingControls();
   renderChecksList();
   renderRatio();
+  renderStrictness();
   renderGeneratedPreview();
   renderWorkingState();
+  renderAdvancedSummary();
 }
 
 function pushUndo() {
@@ -351,6 +408,9 @@ function applyGenerated(mode) {
   }
   state.generatedCandidates = null;
   state.generatedRoutingMode = null;
+  state.briefDirtyForAutoGen = false;
+  state.lastGeneratedBrief = String(rs.brief || '').trim();
+  state.strictnessChoice = null;
   markWorkingDirty(true);
   renderRulesets();
 }
@@ -448,6 +508,131 @@ async function changeRoutingMode(mode) {
   }
 }
 
+async function selectStrictness(key) {
+  const preset = STRICTNESS_PRESETS[key];
+  if (!preset) return;
+  cancelPendingReroute();
+  const rs = ensureWorkingRule();
+  rs.keep_threshold = preset.keep_threshold;
+  rs.reject_threshold = preset.reject_threshold;
+  rs.exclude_threshold = preset.exclude_threshold;
+  rs.routing = normalizeRouting({ ...(rs.routing || {}), mode: preset.mode });
+  delete rs.routing.calibration;
+  state.strictnessChoice = key;
+  if (state.workingDirty || rerouting) {
+    state.thresholdDirty = true;
+    renderRulesets();
+    toast(`已选择「${preset.label}」，将在开始筛选时应用`, 'info');
+    return;
+  }
+  state.thresholdDirty = false;
+  renderRulesets();
+  const activeSigBefore = state.activeRule?.signature || '';
+  rerouting = true;
+  try {
+    const res = await api('/api/v1/active-rule/reroute', {
+      method: 'POST',
+      body: {
+        keep_threshold: preset.keep_threshold,
+        reject_threshold: preset.reject_threshold,
+        exclude_threshold: preset.exclude_threshold,
+        routing_mode: preset.mode,
+        clear_calibration: true,
+      },
+    });
+    const updated = res?.rule_set;
+    if (!updated || !updated.signature) throw new Error('服务器未返回更新后的当前规则');
+    if (state.activeRule?.signature && state.activeRule.signature !== activeSigBefore) return;
+    state.activeRule = clone(updated);
+    if (!state.workingDirty) {
+      state.workingRule = clone(updated);
+      state.thresholdDirty = false;
+    }
+    state.strictnessChoice = detectStrictness(ensureWorkingRule()) || key;
+    renderRulesets();
+    emit('ruleset-rerouted', updated);
+    toast(`已切换为「${preset.label}」并重算分流`, 'success');
+  } catch (err) {
+    toast(`重算分流失败: ${err.message}`, 'error');
+    renderRulesets();
+  } finally {
+    rerouting = false;
+  }
+}
+
+function fallbackRuleChecks(brief) {
+  const summary = String(brief || '').trim().replace(/\s+/g, ' ').slice(0, 28) || '筛选需求';
+  return [{
+    id: 'matches_brief',
+    name: 'matches_brief',
+    label: `核心匹配：${summary}`,
+    type: 'yesno',
+    tag: '',
+    enabled: true,
+  }];
+}
+
+// Ensure the working rule is ready to run. When the user edited Brief without
+// manually customizing checks, auto-generate checks (with a core fallback on
+// failure). With applyToServer=true dirty rules are also saved to the server;
+// with applyToServer=false (dry-run preview) nothing is persisted.
+export async function ensureRuleReadyForRun({ applyToServer = true, onStatus = null } = {}) {
+  const rs = ensureWorkingRule();
+  const brief = String(rs.brief || '').trim();
+  if (state.briefDirtyForAutoGen && brief) {
+    if (onStatus) onStatus('正在根据需求理解并生成检测项…');
+    let generated = [];
+    let recommended = null;
+    try {
+      const res = await api('/api/v1/rulesets/generate', { method: 'POST', body: { brief } });
+      generated = Array.isArray(res?.checks) ? res.checks : [];
+      recommended = normalizeRoutingMode(res?.routing_mode || 'weighted');
+      if (!generated.length) throw new Error('模型没有返回可用检测项');
+    } catch (err) {
+      generated = fallbackRuleChecks(brief);
+      recommended = null;
+      toast('自动拆解检测项失败，已使用核心匹配继续', 'warn');
+    }
+    let incoming = generated.map(sanitizeIncomingCandidate).slice(0, 8);
+    if (!incoming.length) incoming = fallbackRuleChecks(brief);
+    pushUndo();
+    rs.checks = incoming;
+    if (state.strictnessChoice && STRICTNESS_PRESETS[state.strictnessChoice]) {
+      const preset = STRICTNESS_PRESETS[state.strictnessChoice];
+      rs.keep_threshold = preset.keep_threshold;
+      rs.reject_threshold = preset.reject_threshold;
+      rs.exclude_threshold = preset.exclude_threshold;
+      rs.routing = normalizeRouting({ mode: preset.mode });
+      delete rs.routing.calibration;
+    } else {
+      rs.routing = normalizeRouting({
+        ...(rs.routing || {}),
+        mode: recommended || normalizeRoutingMode(rs.routing?.mode),
+      });
+      delete rs.routing.calibration;
+    }
+    state.briefDirtyForAutoGen = false;
+    state.lastGeneratedBrief = brief;
+    state.generatedCandidates = null;
+    state.generatedRoutingMode = null;
+    markWorkingDirty(true);
+    renderRulesets();
+  }
+  if (!Array.isArray(rs.checks) || !rs.checks.some((c) => c.enabled !== false)) {
+    rs.checks = fallbackRuleChecks(brief || '筛选需求');
+    markWorkingDirty(true);
+    renderRulesets();
+  }
+  if (!applyToServer) return true;
+  const needsApply = state.workingDirty || state.thresholdDirty || !state.activeRule?.signature;
+  if (needsApply) {
+    if (onStatus) onStatus('正在应用筛选规则…');
+    const ok = await applyWorkingRule({ silent: true });
+    if (!ok) return false;
+  }
+  return Boolean(state.activeRule?.id && state.activeRule?.signature);
+}
+
 function buildWorkingPayload(rs, nameOverride) {
   return {
     name: nameOverride || rs.name || '当前筛选规则',
@@ -486,6 +671,11 @@ export async function applyWorkingRule({ silent = false } = {}) {
     state.workingRule = clone(saved);
     state.workingDirty = false;
     state.thresholdDirty = false;
+    state.briefDirtyForAutoGen = false;
+    state.lastGeneratedBrief = String(saved.brief || '').trim();
+    if (state.strictnessChoice && detectStrictness(state.workingRule) !== state.strictnessChoice) {
+      state.strictnessChoice = null;
+    }
     state.checksUndoStack = [];
     renderRulesets();
     if (!silent) toast('当前检测项已应用（不影响模板）', 'success');
@@ -517,6 +707,9 @@ export async function loadActiveRule(notify = true) {
   state.workingRule = rule ? clone(rule) : null;
   state.workingDirty = false;
   state.thresholdDirty = false;
+  state.briefDirtyForAutoGen = false;
+  state.lastGeneratedBrief = String(rule?.brief || '').trim();
+  state.strictnessChoice = null;
   state.checksUndoStack = [];
   state.generatedCandidates = null;
   state.generatedRoutingMode = null;
@@ -560,6 +753,9 @@ async function selectTemplate(id) {
   };
   state.workingDirty = false;
   state.thresholdDirty = false;
+  state.briefDirtyForAutoGen = false;
+  state.lastGeneratedBrief = String(tpl.brief || '').trim();
+  state.strictnessChoice = null;
   state.checksUndoStack = [];
   state.generatedCandidates = null;
   state.generatedRoutingMode = null;
@@ -659,6 +855,7 @@ async function generateChecks() {
     if (!checks.length) throw new Error('模型没有返回可用检测项');
     state.generatedCandidates = checks;
     state.generatedRoutingMode = normalizeRoutingMode(res?.routing_mode || 'weighted');
+    state.briefDirtyForAutoGen = false;
     renderGeneratedPreview();
     toast(`已生成 ${checks.length} 个候选检测项（推荐分流：${routingModeLabel(state.generatedRoutingMode)}），请选择替换或追加`, 'success');
   } catch (err) {
@@ -866,12 +1063,40 @@ async function runRulePreview() {
   }
 }
 
-function openRulePreview() {
+async function openRulePreview() {
   const modal = document.getElementById('rulePreviewModal');
   if (!modal) return;
   rulePreviewMode = state.selected && state.selected.size > 0 ? 'selected' : 'sample';
-  renderRulePreviewToolbar();
   modal.classList.remove('hidden');
+  const summaryEl = document.getElementById('rulePreviewSummary');
+  const listEl = document.getElementById('rulePreviewList');
+  cancelRulePreviewRequest();
+  const seq = rulePreviewSeq;
+  if (state.briefDirtyForAutoGen && String(ensureWorkingRule().brief || '').trim()) {
+    rulePreviewBusy = true;
+    renderRulePreviewToolbar();
+    if (summaryEl) summaryEl.textContent = '正在根据需求理解并生成检测项…';
+    if (listEl) listEl.innerHTML = '<div class="empty-state">正在准备试跑规则，请稍候…</div>';
+    try {
+      await ensureRuleReadyForRun({
+        applyToServer: false,
+        onStatus: (msg) => {
+          if (seq !== rulePreviewSeq) return;
+          if (summaryEl) summaryEl.textContent = msg;
+        },
+      });
+    } catch (err) {
+      if (seq !== rulePreviewSeq) return;
+      rulePreviewBusy = false;
+      if (summaryEl) summaryEl.textContent = '';
+      if (listEl) listEl.innerHTML = `<div class="empty-state error-state">准备试跑失败：${escapeHtml(err?.message || String(err))}</div>`;
+      renderRulePreviewToolbar();
+      return;
+    }
+    if (seq !== rulePreviewSeq) return;
+    rulePreviewBusy = false;
+  }
+  renderRulePreviewToolbar();
   runRulePreview();
 }
 
@@ -898,7 +1123,10 @@ export function initRulesets() {
   });
   const briefEl = document.getElementById('ruleSetBrief');
   briefEl?.addEventListener('input', (e) => {
-    ensureWorkingRule().brief = e.target.value;
+    const val = e.target.value;
+    ensureWorkingRule().brief = val;
+    const norm = String(val || '').trim();
+    state.briefDirtyForAutoGen = Boolean(norm && norm !== String(state.lastGeneratedBrief || '').trim());
     markWorkingDirty(true);
   });
 
@@ -909,6 +1137,7 @@ export function initRulesets() {
     const idx = Number(removeBtn.dataset.removeCheck);
     pushUndo();
     rs.checks.splice(idx, 1);
+    state.briefDirtyForAutoGen = false;
     markWorkingDirty(true);
     renderRulesets();
   });
@@ -922,6 +1151,7 @@ export function initRulesets() {
     if (!c) return;
     if (field === 'enabled') return;
     c[field] = el.value;
+    state.briefDirtyForAutoGen = false;
     markWorkingDirty(true);
   });
   document.getElementById('checksList')?.addEventListener('change', (e) => {
@@ -935,11 +1165,13 @@ export function initRulesets() {
     if (field === 'enabled') {
       pushUndo();
       c.enabled = el.checked;
+      state.briefDirtyForAutoGen = false;
       el.closest('.check-item')?.classList.toggle('disabled', !c.enabled);
       markWorkingDirty(true);
     } else if (field === 'type') {
       pushUndo();
       c.type = el.value;
+      state.briefDirtyForAutoGen = false;
       if (c.type === 'exclude' && !c.tag) {
         c.tag = String(c.name || '').toUpperCase().replace(/[^A-Z0-9_]+/g, '_').slice(0, 12);
       }
@@ -956,6 +1188,7 @@ export function initRulesets() {
       name: preserveName(`check_${rs.checks.length + 1}`),
       label: '新检测项', type: 'yesno', tag: '', enabled: true,
     });
+    state.briefDirtyForAutoGen = false;
     markWorkingDirty(true);
     renderRulesets();
   });
@@ -964,13 +1197,21 @@ export function initRulesets() {
     if (!prev) return;
     const rs = ensureWorkingRule();
     try { rs.checks = JSON.parse(prev); } catch { /* ignore */ }
+    state.briefDirtyForAutoGen = false;
     markWorkingDirty(true);
     renderRulesets();
   });
 
   document.getElementById('generateChecksBtn')?.addEventListener('click', generateChecks);
 
-  document.getElementById('previewWorkingRuleBtn')?.addEventListener('click', openRulePreview);
+  document.getElementById('strictnessControl')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-strictness]');
+    if (!btn) return;
+    selectStrictness(btn.dataset.strictness).catch((err) => toast(`切换松紧度失败: ${err.message}`, 'error'));
+  });
+  document.getElementById('previewWorkingRuleBtn')?.addEventListener('click', () => {
+    openRulePreview().catch((err) => toast(`准备试跑失败: ${err.message}`, 'error'));
+  });
   document.getElementById('rulePreviewModeSample')?.addEventListener('click', () => switchRulePreviewMode('sample'));
   document.getElementById('rulePreviewModeSelected')?.addEventListener('click', () => switchRulePreviewMode('selected'));
   document.getElementById('rulePreviewRerunBtn')?.addEventListener('click', () => { if (!rulePreviewBusy) runRulePreview(); });
@@ -992,7 +1233,7 @@ export function initRulesets() {
   if (rulePreviewModal && typeof MutationObserver !== 'undefined') {
     const obs = new MutationObserver(() => {
       if (rulePreviewModal.classList.contains('hidden')) {
-        if (rulePreviewAbort) cancelRulePreviewRequest();
+        if (rulePreviewAbort || rulePreviewBusy) cancelRulePreviewRequest();
       }
     });
     obs.observe(rulePreviewModal, { attributes: true, attributeFilter: ['class'] });
@@ -1014,7 +1255,9 @@ export function initRulesets() {
       const rs = ensureWorkingRule();
       rs[field] = Number(e.target.value);
       state.thresholdDirty = true;
+      state.strictnessChoice = null;
       scheduleReroute();
+      renderStrictness();
       renderWorkingState();
     };
     document.getElementById(id)?.addEventListener('input', handler);
@@ -1054,12 +1297,15 @@ export function initRulesets() {
     const rs = ensureWorkingRule();
     rs.routing = normalizeRouting({ ...(rs.routing || {}), mode });
     delete rs.routing.calibration;
+    state.strictnessChoice = null;
     if (state.workingDirty || state.thresholdDirty) {
       markWorkingDirty(true);
       renderRoutingControls();
+      renderStrictness();
       return;
     }
     renderRoutingControls();
+    renderStrictness();
     changeRoutingMode(mode).catch((err) => toast(`切换分流策略失败: ${err.message}`, 'error'));
   });
   on('active-rule-replaced', (rule) => {
@@ -1069,6 +1315,11 @@ export function initRulesets() {
     if (!state.workingDirty && !state.thresholdDirty) {
       state.workingRule = clone(rule);
       state.checksUndoStack = [];
+      state.lastGeneratedBrief = String(rule.brief || '').trim();
+      state.briefDirtyForAutoGen = false;
+      if (state.strictnessChoice && detectStrictness(state.workingRule) !== state.strictnessChoice) {
+        state.strictnessChoice = null;
+      }
     }
     renderRulesets();
   });

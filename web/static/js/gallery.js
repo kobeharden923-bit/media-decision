@@ -219,9 +219,26 @@ function renderCheckFilterState() {
   if (btn) {
     btn.classList.toggle('active', checkFilterOpen || active);
     btn.setAttribute('aria-expanded', String(checkFilterOpen));
-    const arrow = checkFilterOpen ? '▴' : '▾';
-    btn.textContent = active ? `检测项筛查 · 已启用 ${arrow}` : `检测项筛查 ${arrow}`;
+    btn.textContent = active ? '检测项筛查 · 已启用' : '检测项筛查';
   }
+  const viewBtn = document.getElementById('viewFilterMenuBtn');
+  const dot = document.getElementById('viewFilterDot');
+  if (dot) dot.classList.toggle('hidden', !active);
+  if (viewBtn) viewBtn.classList.toggle('active', active);
+}
+
+function closeViewFilterMenu() {
+  const menu = document.getElementById('viewFilterMenu');
+  const btn = document.getElementById('viewFilterMenuBtn');
+  if (menu) menu.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function closeBatchMoreMenu() {
+  const menu = document.getElementById('batchMoreMenu');
+  const btn = document.getElementById('batchMoreBtn');
+  if (menu) menu.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
 }
 
 function badgeForStatus(status) {
@@ -344,6 +361,7 @@ function renderSelectionState() {
   const showBatch = count > 0 || state.batchMode;
   const bar = document.getElementById('batchActionBar');
   if (bar) bar.classList.toggle('hidden', !showBatch);
+  if (!showBatch) closeBatchMoreMenu();
   const centerPanel = document.getElementById('centerPanel');
   if (centerPanel) centerPanel.classList.toggle('has-batch-bar', showBatch);
   const modeBtn = document.getElementById('batchModeBtn');
@@ -1157,6 +1175,7 @@ function applyCheckFilter() {
   }
   state.gallery.checkName = name;
   state.gallery.checkMin = min;
+  renderCheckFilterState();
   loadAssets();
 }
 
@@ -1450,13 +1469,47 @@ export function initGallery() {
     state.gallery.sort = e.target.value;
     loadAssets();
   });
+  document.getElementById('viewFilterMenuBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = document.getElementById('viewFilterMenu');
+    const btn = document.getElementById('viewFilterMenuBtn');
+    if (!menu) return;
+    const open = menu.classList.contains('hidden');
+    closeBatchMoreMenu();
+    menu.classList.toggle('hidden', !open);
+    if (btn) btn.setAttribute('aria-expanded', String(open));
+  });
   document.getElementById('densityBtn')?.addEventListener('click', () => {
     state.gallery.density = state.gallery.density === 'compact' ? 'normal' : 'compact';
     renderAllCards();
+    closeViewFilterMenu();
   });
   document.getElementById('toggleCheckFilterBtn')?.addEventListener('click', () => {
     checkFilterOpen = !checkFilterOpen;
     renderCheckFilterState();
+    closeViewFilterMenu();
+  });
+  document.getElementById('batchMoreBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = document.getElementById('batchMoreMenu');
+    const btn = document.getElementById('batchMoreBtn');
+    if (!menu) return;
+    const open = menu.classList.contains('hidden');
+    closeViewFilterMenu();
+    menu.classList.toggle('hidden', !open);
+    if (btn) btn.setAttribute('aria-expanded', String(open));
+  });
+  document.getElementById('batchMoreMenu')?.addEventListener('click', (e) => {
+    if (e.target.closest('button')) closeBatchMoreMenu();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.toolbar-view-wrap')) closeViewFilterMenu();
+    if (!e.target.closest('.batch-more-wrap')) closeBatchMoreMenu();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    closeViewFilterMenu();
+    closeBatchMoreMenu();
   });
   document.getElementById('applyCheckFilterBtn')?.addEventListener('click', applyCheckFilter);
   document.getElementById('clearCheckFilterBtn')?.addEventListener('click', () => {
@@ -1482,7 +1535,6 @@ export function initGallery() {
   });
 
   document.getElementById('batchModeBtn')?.addEventListener('click', toggleBatchMode);
-  document.getElementById('selectLoadedBtn')?.addEventListener('click', selectAllLoaded);
   document.getElementById('batchSelectLoadedBtn')?.addEventListener('click', selectAllLoaded);
   document.getElementById('batchInvertBtn')?.addEventListener('click', invertLoadedSelection);
   document.getElementById('clearSelectionBtn')?.addEventListener('click', clearSelection);

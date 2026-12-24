@@ -13,6 +13,9 @@ export const state = {
   checksUndoStack: [],
   generatedCandidates: null,
   generatedRoutingMode: null,
+  briefDirtyForAutoGen: false,
+  strictnessChoice: null,
+  lastGeneratedBrief: '',
   calibrationDismissedKey: '',
   scope: {
     sinceDays: '0',

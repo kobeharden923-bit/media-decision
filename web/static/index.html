@@ -21,16 +21,16 @@
         </div>
       </div>
 
-      <div class="task-bar" id="taskBar">
+      <div class="task-bar is-idle" id="taskBar">
         <div class="task-actions">
           <button id="startTaskBtn" class="btn btn-primary" type="button">开始筛选</button>
-          <button id="pauseTaskBtn" class="btn btn-ghost" type="button" disabled>暂停</button>
-          <button id="resumeTaskBtn" class="btn btn-ghost" type="button" disabled>继续</button>
-          <button id="cancelTaskBtn" class="btn btn-ghost danger-text" type="button" disabled>取消</button>
+          <button id="pauseTaskBtn" class="btn btn-ghost hidden" type="button">暂停</button>
+          <button id="resumeTaskBtn" class="btn btn-ghost hidden" type="button">继续</button>
+          <button id="cancelTaskBtn" class="btn btn-ghost danger-text hidden" type="button">取消</button>
         </div>
         <div class="task-progress-wrap">
           <div class="progress-track"><div id="taskProgressFill" class="progress-fill"></div></div>
-          <div id="taskStatusText" class="task-status-text">尚未启动筛选任务</div>
+          <div id="taskStatusText" class="task-status-text"></div>
         </div>
         <div class="metric-pills">
           <span class="pill"><b id="metricTotal">0</b><small>素材总数</small></span>
@@ -40,16 +40,38 @@
       </div>
 
       <div class="topbar-right">
-        <div class="menu-wrap">
-          <button id="exportMenuBtn" class="btn btn-ghost" type="button">导出 ▾</button>
-          <div id="exportMenu" class="dropdown hidden">
-            <button id="exportJsonBtn" type="button">导出 JSON</button>
-            <button id="exportCsvBtn" type="button">导出 CSV</button>
+        <div class="engine-status-wrap">
+          <button id="engineStatusBtn" class="btn btn-ghost engine-status-btn" type="button" aria-expanded="false" title="查看本机引擎状态">
+            <span id="engineStatusDot" class="engine-dot"></span><span id="engineStatusLabel">引擎</span>
+          </button>
+          <div id="engineStatusPopover" class="engine-status-popover float-menu hidden" role="status">
+            <div id="visionStatusBar" class="vision-status-bar hidden" role="status">
+              <div class="vision-status-text">
+                <strong><span id="visionStatusDot" class="vision-status-dot"></span>本机 Apple Vision</strong>
+                <span id="visionStatusText">正在检查索引状态…</span>
+              </div>
+              <button id="visionReindexBtn" class="btn btn-mini" type="button" title="重新扫描本机 Apple Vision 元数据与特征向量">重建索引</button>
+            </div>
+            <div id="embedStatusBar" class="vision-status-bar embed-status-bar hidden" role="status">
+              <div class="vision-status-text">
+                <strong><span id="embedStatusDot" class="vision-status-dot"></span>SigLIP 2 图文向量</strong>
+                <span id="embedStatusText">正在检查索引状态…</span>
+              </div>
+              <button id="embedReindexBtn" class="btn btn-mini" type="button" title="重新扫描本地 SigLIP 2 图文向量索引">重建索引</button>
+            </div>
+            <div id="enginePopoverEmpty" class="engine-popover-empty hidden">当前媒体源暂无可用本机引擎状态。</div>
           </div>
         </div>
         <button id="openCleanupBtn" class="btn btn-ghost" type="button">清理</button>
         <button id="openPairBtn" class="btn btn-ghost" type="button">手机配对</button>
         <button id="openSettingsBtn" class="btn btn-ghost" type="button">设置</button>
+        <div class="menu-wrap">
+          <button id="exportMenuBtn" class="btn btn-ghost topbar-more-btn" type="button" title="更多操作" aria-label="更多操作">⋯</button>
+          <div id="exportMenu" class="dropdown float-menu hidden">
+            <button id="exportJsonBtn" type="button">导出 JSON</button>
+            <button id="exportCsvBtn" type="button">导出 CSV</button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -77,25 +99,18 @@
             </div>
           </details>
           <div id="sourceManageActions" class="row-actions"></div>
-          <div id="visionStatusBar" class="vision-status-bar hidden" role="status">
-            <div class="vision-status-text">
-              <strong><span id="visionStatusDot" class="vision-status-dot"></span>本机 Apple Vision</strong>
-              <span id="visionStatusText">正在检查索引状态…</span>
-            </div>
-            <button id="visionReindexBtn" class="btn btn-mini" type="button" title="重新扫描本机 Apple Vision 元数据与特征向量">重建索引</button>
-          </div>
-          <div id="embedStatusBar" class="vision-status-bar embed-status-bar hidden" role="status">
-            <div class="vision-status-text">
-              <strong><span id="embedStatusDot" class="vision-status-dot"></span>SigLIP 2 图文向量</strong>
-              <span id="embedStatusText">正在检查索引状态…</span>
-            </div>
-            <button id="embedReindexBtn" class="btn btn-mini" type="button" title="重新扫描本地 SigLIP 2 图文向量索引">重建索引</button>
-          </div>
         </section>
 
-        <section class="panel-section">
+        <section class="panel-section scope-panel">
           <div class="section-head"><h2>筛选范围</h2></div>
-          <div class="form-grid compact">
+          <div id="scopeSummaryBar" class="scope-summary-bar">
+            <button id="scopeSummaryToggle" class="scope-summary-main" type="button" aria-expanded="false">
+              <span id="scopeSummaryText" class="scope-summary-text">全部时间 · 全部类型 · 仅未评估</span>
+              <span class="scope-toggle-label">调整 ▾</span>
+            </button>
+            <div id="scopeSummaryPills" class="scope-summary-pills"></div>
+          </div>
+          <div id="scopeForm" class="form-grid compact scope-form hidden">
             <label>时间窗
               <select id="scopeSinceDays">
                 <option value="0">全部时间</option>
@@ -134,83 +149,90 @@
 
         <section class="panel-section ruleset-panel" id="rulesetPanel">
           <div class="section-head">
-            <h2>规则模板</h2>
+            <h2>筛选规则</h2>
           </div>
-          <div class="template-preset">
-            <label>规则模板
-              <select id="ruleTemplateSelect"></select>
-            </label>
+          <div class="ruleset-minimal">
+            <div class="preset-row">
+              <select id="ruleTemplateSelect" aria-label="规则预设" title="选择规则预设"></select>
+              <button id="saveAsTemplateBtn" class="btn btn-mini" type="button" title="将当前规则存为预设">存为预设</button>
+            </div>
             <div id="templateSourceHint" class="template-source-hint muted"></div>
-            <div class="template-actions">
-              <button id="reloadTemplateBtn" class="btn btn-mini hidden" type="button">载入模板</button>
-              <button id="saveAsTemplateBtn" class="btn btn-mini" type="button">存为新模板</button>
-              <button id="updateTemplateBtn" class="btn btn-mini hidden" type="button">更新模板</button>
-              <button id="deleteTemplateBtn" class="btn btn-mini danger-text hidden" type="button">删除</button>
-            </div>
-          </div>
-
-          <div class="working-rule-head">
-            <h2>当前检测项与规则</h2>
-            <span id="workingRuleDirtyBadge" class="badge badge-amber hidden">未应用</span>
-          </div>
-          <div class="routing-control-row">
-            <label>分流策略
-              <select id="routingModeSelect" title="多检测项分流策略（修改后立即重算分流，不触发重新推理）">
-                <option value="weighted">综合加权（推荐）</option>
-                <option value="or">宽松召回 OR</option>
-                <option value="and">严格匹配 AND</option>
-                <option value="primary">仅核心匹配</option>
-              </select>
+            <label class="brief-field">
+              <span>筛选需求</span>
+              <textarea id="ruleSetBrief" rows="2" placeholder="用一句话描述你想保留的照片，例如：清晰的人物合影，排除模糊和截屏"></textarea>
             </label>
-            <div id="calibrationRuleBadge" class="calibration-rule-badge hidden">
-              <span id="calibrationRuleBadgeText"></span>
-              <button id="resetCalibrationRuleBtn" class="btn btn-mini" type="button">重置校准</button>
+            <div id="strictnessControl" class="strictness-control" role="group" aria-label="筛选松紧度">
+              <button class="strictness-btn" data-strictness="loose" type="button" aria-pressed="false" title="少漏：更多素材进入保留/复核">宽松（少漏）</button>
+              <button class="strictness-btn" data-strictness="balanced" type="button" aria-pressed="false" title="均衡：推荐默认">均衡（推荐）</button>
+              <button class="strictness-btn" data-strictness="strict" type="button" aria-pressed="false" title="精选：只保留高确定素材">严格（精选）</button>
+            </div>
+            <div class="ruleset-primary-actions">
+              <button id="ruleStartTaskBtn" class="btn btn-primary" type="button">开始筛选</button>
+              <button id="previewWorkingRuleBtn" class="btn btn-soft" type="button" title="使用当前草稿规则试跑 6 张示例素材">试跑 6 张</button>
             </div>
           </div>
-          <div class="form-grid compact">
-            <label>Brief（筛选需求）
-              <textarea id="ruleSetBrief" rows="3" placeholder="例如：手机截屏；保留清晰可读的界面截图"></textarea>
-            </label>
-          </div>
 
-          <div class="generate-box">
-            <button id="generateChecksBtn" class="btn btn-soft btn-block" type="button">根据 Brief 自动生成检测项</button>
-            <div id="generatedPreview" class="generated-preview hidden"></div>
-          </div>
-
-          <div class="checks-head">
-            <span>并行检测项</span>
-            <div class="inline-btn-group">
-              <button id="undoChecksBtn" class="btn btn-mini" type="button" title="撤销上次检测项变更">撤销</button>
-              <button id="addCheckBtn" class="btn btn-mini" type="button">＋ 添加</button>
+          <details id="advancedRuleDetails" class="advanced-rule-details">
+            <summary class="advanced-rule-summary">
+              <span class="advanced-caret" aria-hidden="true">▸</span>
+              <span id="advancedRuleSummaryText" class="advanced-summary-text">高级规则</span>
+              <span id="workingRuleDirtyBadge" class="badge badge-amber hidden">未应用</span>
+              <span id="advancedRuleCalibrationDot" class="advanced-dot hidden" title="已启用自动校准"></span>
+            </summary>
+            <div class="advanced-rule-body">
+              <div class="advanced-template-actions template-actions">
+                <button id="reloadTemplateBtn" class="btn btn-mini hidden" type="button">载入模板</button>
+                <button id="updateTemplateBtn" class="btn btn-mini hidden" type="button">更新模板</button>
+                <button id="deleteTemplateBtn" class="btn btn-mini danger-text hidden" type="button">删除模板</button>
+              </div>
+              <div class="routing-control-row">
+                <label>分流策略
+                  <select id="routingModeSelect" title="多检测项分流策略（修改后立即重算分流，不触发重新推理）">
+                    <option value="weighted">综合加权（推荐）</option>
+                    <option value="or">宽松召回 OR</option>
+                    <option value="and">严格匹配 AND</option>
+                    <option value="primary">仅核心匹配</option>
+                  </select>
+                </label>
+                <div id="calibrationRuleBadge" class="calibration-rule-badge hidden">
+                  <span id="calibrationRuleBadgeText"></span>
+                  <button id="resetCalibrationRuleBtn" class="btn btn-mini" type="button">重置校准</button>
+                </div>
+              </div>
+              <div class="checks-head">
+                <span>并行检测项</span>
+                <div class="inline-btn-group">
+                  <button id="generateChecksBtn" class="btn btn-mini" type="button" title="根据 Brief 重新生成候选检测项">重新生成</button>
+                  <button id="undoChecksBtn" class="btn btn-mini" type="button" title="撤销上次检测项变更">撤销</button>
+                  <button id="addCheckBtn" class="btn btn-mini" type="button">＋ 添加</button>
+                </div>
+              </div>
+              <div id="checksList" class="checks-list"></div>
+              <div id="generatedPreview" class="generated-preview hidden"></div>
+              <div class="threshold-box">
+                <div class="threshold-row"><span>自动保留 Keep</span><b id="keepThresholdVal">75</b></div>
+                <input id="keepThreshold" class="range range-keep" type="range" min="1" max="100" value="75">
+                <div class="threshold-row"><span>待复核区间</span><small id="reviewRangeText">35 – 75</small></div>
+                <div class="threshold-row"><span>自动过滤 Reject</span><b id="rejectThresholdVal">35</b></div>
+                <input id="rejectThreshold" class="range range-reject" type="range" min="0" max="100" value="35">
+                <div class="threshold-row"><span>排除项 Exclude</span><b id="excludeThresholdVal">65</b></div>
+                <input id="excludeThreshold" class="range range-exclude" type="range" min="1" max="100" value="65">
+                <div class="ratio-bar" aria-label="三色比例条">
+                  <div id="ratioFiltered" class="ratio-seg ratio-filtered"></div>
+                  <div id="ratioReview" class="ratio-seg ratio-review"></div>
+                  <div id="ratioKept" class="ratio-seg ratio-kept"></div>
+                </div>
+                <div class="ratio-legend">
+                  <span><i class="dot dot-filtered"></i>过滤</span>
+                  <span><i class="dot dot-review"></i>复核</span>
+                  <span><i class="dot dot-kept"></i>保留</span>
+                </div>
+              </div>
+              <div class="ruleset-actions advanced-save-row">
+                <button id="applyWorkingRuleBtn" class="btn btn-soft btn-block" type="button">仅保存规则（不立即筛选）</button>
+              </div>
             </div>
-          </div>
-          <div id="checksList" class="checks-list"></div>
-
-          <div class="ruleset-actions">
-            <button id="applyWorkingRuleBtn" class="btn btn-primary" type="button">应用当前检测项</button>
-            <button id="previewWorkingRuleBtn" class="btn btn-soft" type="button" title="使用当前未保存的草稿规则试跑示例素材">示例试跑预览</button>
-          </div>
-
-          <div class="threshold-box">
-            <div class="threshold-row"><span>自动保留 Keep</span><b id="keepThresholdVal">75</b></div>
-            <input id="keepThreshold" class="range range-keep" type="range" min="1" max="100" value="75">
-            <div class="threshold-row"><span>待复核区间</span><small id="reviewRangeText">35 – 75</small></div>
-            <div class="threshold-row"><span>自动过滤 Reject</span><b id="rejectThresholdVal">35</b></div>
-            <input id="rejectThreshold" class="range range-reject" type="range" min="0" max="100" value="35">
-            <div class="threshold-row"><span>排除项 Exclude</span><b id="excludeThresholdVal">65</b></div>
-            <input id="excludeThreshold" class="range range-exclude" type="range" min="1" max="100" value="65">
-            <div class="ratio-bar" aria-label="三色比例条">
-              <div id="ratioFiltered" class="ratio-seg ratio-filtered"></div>
-              <div id="ratioReview" class="ratio-seg ratio-review"></div>
-              <div id="ratioKept" class="ratio-seg ratio-kept"></div>
-            </div>
-            <div class="ratio-legend">
-              <span><i class="dot dot-filtered"></i>过滤</span>
-              <span><i class="dot dot-review"></i>复核</span>
-              <span><i class="dot dot-kept"></i>保留</span>
-            </div>
-          </div>
+          </details>
         </section>
       </aside>
 
@@ -225,11 +247,12 @@
               <button data-status="pending" type="button">待处理</button>
               <button data-status="error" type="button">错误</button>
             </div>
-            <button id="densityBtn" class="btn btn-mini density-btn" type="button" title="切换网格密度">密度：标准</button>
           </div>
           <div class="toolbar-row toolbar-main-row">
-            <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
-            <button id="semanticSearchToggle" class="btn btn-mini semantic-toggle-btn hidden" type="button" aria-pressed="false" title="切换 SigLIP 2 语义秒搜">语义搜</button>
+            <div class="search-box-group">
+              <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
+              <button id="semanticSearchToggle" class="semantic-search-toggle hidden" type="button" aria-pressed="false" title="切换 SigLIP 2 语义秒搜">语义搜</button>
+            </div>
             <select id="gallerySort" title="排序">
               <option value="score_desc">匹配分从高到低</option>
               <option value="score_asc">匹配分从低到高</option>
@@ -239,9 +262,14 @@
               <option value="name_asc">文件名 A-Z</option>
               <option value="status">分流状态</option>
             </select>
-            <button id="toggleCheckFilterBtn" class="btn btn-mini" type="button" aria-expanded="false">检测项筛查 ▾</button>
             <button id="batchModeBtn" class="btn btn-mini" type="button">批量选择</button>
-            <button id="selectLoadedBtn" class="btn btn-mini" type="button">全选已加载</button>
+            <div class="toolbar-view-wrap menu-wrap">
+              <button id="viewFilterMenuBtn" class="btn btn-mini" type="button" aria-expanded="false" title="视图与检测项筛查">视图 / 筛查 ▾<span id="viewFilterDot" class="toolbar-dot hidden"></span></button>
+              <div id="viewFilterMenu" class="dropdown view-filter-menu float-menu hidden">
+                <button id="densityBtn" class="density-btn" type="button" title="切换网格密度">密度：标准</button>
+                <button id="toggleCheckFilterBtn" type="button" aria-expanded="false">检测项筛查</button>
+              </div>
+            </div>
           </div>
           <div id="checkFilterRow" class="toolbar-row check-filter-row hidden">
             <select id="checkFilterName" title="按检测项筛查">
@@ -282,18 +310,23 @@
           <div class="batch-bar-left">
             <span id="selectionSummary" class="selection-summary">已选 0 项</span>
             <button id="batchSelectLoadedBtn" class="btn btn-mini" type="button">全选已加载 (0)</button>
-            <button id="batchInvertBtn" class="btn btn-mini" type="button">反选</button>
             <button id="clearSelectionBtn" class="btn btn-mini" type="button">清空</button>
           </div>
           <div class="batch-bar-right">
-            <button id="batchKeepBtn" class="btn btn-mini" type="button">批量保留</button>
-            <button id="batchReviewBtn" class="btn btn-mini" type="button">批量复核</button>
-            <button id="batchFilterBtn" class="btn btn-mini" type="button">批量过滤</button>
-            <button id="batchRescreenBtn" class="btn btn-mini btn-soft" type="button">重筛已选</button>
-            <button id="batchRescueSimilarBtn" class="btn btn-mini btn-soft" type="button" title="以已选素材为种子，按本机视觉特征找回漏掉的相似图片">以图捞漏</button>
-            <button id="batchUpgradeRescreenBtn" class="btn btn-mini btn-soft" type="button" title="使用更高分辨率与更多关键帧重筛已选素材（高清复审）">高清复审</button>
+            <button id="batchKeepBtn" class="btn btn-mini" type="button">保留</button>
+            <button id="batchReviewBtn" class="btn btn-mini" type="button">复核</button>
+            <button id="batchFilterBtn" class="btn btn-mini" type="button">过滤</button>
             <button id="batchTrashBtn" class="btn btn-mini danger-text" type="button">移入隔离区</button>
-            <button id="batchIntentBtn" class="btn btn-mini btn-soft" type="button">加入手机待删队列</button>
+            <button id="batchIntentBtn" class="btn btn-mini btn-soft hidden" type="button">加入待删</button>
+            <div class="batch-more-wrap menu-wrap">
+              <button id="batchMoreBtn" class="btn btn-mini" type="button" aria-expanded="false">更多 ▾</button>
+              <div id="batchMoreMenu" class="dropdown batch-more-menu float-menu hidden">
+                <button id="batchInvertBtn" type="button">反选</button>
+                <button id="batchRescreenBtn" type="button">重筛已选</button>
+                <button id="batchUpgradeRescreenBtn" type="button" title="使用更高分辨率与更多关键帧重筛已选素材（高清复审）">高清复审</button>
+                <button id="batchRescueSimilarBtn" type="button" title="以已选素材为种子，按本机视觉特征找回漏掉的相似图片">以图捞漏</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>

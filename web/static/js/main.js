@@ -7,7 +7,28 @@ import { initTasks, loadTasks, renderTaskUI, connectSSE } from './tasks.js';
 import { initCleanup, openCleanupModal } from './cleanup.js';
 import { initSettings, loadSettings } from './settings.js';
 
+function closeFloatingMenus() {
+  let closed = false;
+  document.querySelectorAll('.float-menu').forEach((menu) => {
+    if (!menu.classList.contains('hidden')) {
+      menu.classList.add('hidden');
+      closed = true;
+    }
+  });
+  document.querySelectorAll('#engineStatusBtn, #viewFilterMenuBtn, #batchMoreBtn, #exportMenuBtn').forEach((btn) => {
+    btn.setAttribute('aria-expanded', 'false');
+  });
+  return closed;
+}
+
 function bindModals() {
+  document.addEventListener('click', (e) => {
+    document.querySelectorAll('.float-menu').forEach((menu) => {
+      if (menu.classList.contains('hidden')) return;
+      const wrap = menu.parentElement;
+      if (wrap && !wrap.contains(e.target)) menu.classList.add('hidden');
+    });
+  });
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.dataset.close;
@@ -27,6 +48,7 @@ function bindModals() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    if (closeFloatingMenus()) return;
     for (const id of ['rulePreviewModal', 'similarRescueModal', 'cleanupModal', 'settingsModal', 'pairModal', 'saveTemplateModal', 'calibrationPreviewModal', 'confirmModal', 'previewModal']) {
       const modal = document.getElementById(id);
       if (modal && !modal.classList.contains('hidden')) {

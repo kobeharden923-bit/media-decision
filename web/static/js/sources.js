@@ -8,6 +8,7 @@ let visionWasRunning = false;
 let embedStatusSeq = 0;
 let embedSourceId = '';
 let embedWasRunning = false;
+let scopeFormOpen = false;
 
 function emptyEmbedStatus() {
   return {
@@ -111,12 +112,40 @@ export function renderSources() {
   renderScopeControls();
 }
 
+function renderEngineStatusButton() {
+  const src = currentSource();
+  const vision = src && visionSourceId === src.id ? visionState : null;
+  const embed = state.embedStatus || emptyEmbedStatus();
+  const visionAvail = Boolean(vision?.available);
+  const embedAvail = Boolean(embed?.available);
+  const anyRunning = Boolean(vision?.running || embed?.running);
+  const dot = document.getElementById('engineStatusDot');
+  const label = document.getElementById('engineStatusLabel');
+  const btn = document.getElementById('engineStatusBtn');
+  if (dot) {
+    dot.className = `engine-dot${anyRunning ? ' running' : (visionAvail || embedAvail ? ' ready' : '')}`;
+  }
+  if (label) label.textContent = anyRunning ? '索引中' : '引擎';
+  if (btn) btn.title = anyRunning ? '本机引擎正在后台索引' : '查看本机引擎状态';
+  const empty = document.getElementById('enginePopoverEmpty');
+  if (empty) empty.classList.toggle('hidden', visionAvail || embedAvail);
+}
+
+function setEnginePopoverOpen(open) {
+  const pop = document.getElementById('engineStatusPopover');
+  const btn = document.getElementById('engineStatusBtn');
+  if (!pop) return;
+  pop.classList.toggle('hidden', !open);
+  if (btn) btn.setAttribute('aria-expanded', String(open));
+}
+
 function renderVisionStatus(st) {
   const bar = document.getElementById('visionStatusBar');
   if (!bar) return;
   const src = currentSource();
   if (!src) {
     bar.classList.add('hidden');
+    renderEngineStatusButton();
     return;
   }
   bar.classList.remove('hidden');
@@ -127,6 +156,7 @@ function renderVisionStatus(st) {
     if (dot) dot.className = 'vision-status-dot unavailable';
     if (text) text.textContent = '本机 Vision 暂不可用（仅 macOS 且已构建 bin/vision-helper 时启用）';
     if (btn) btn.classList.add('hidden');
+    renderEngineStatusButton();
     return;
   }
   const indexed = Number(st.indexed || 0);
@@ -148,6 +178,7 @@ function renderVisionStatus(st) {
     btn.disabled = running;
     btn.textContent = running ? '索引中…' : '重建索引';
   }
+  renderEngineStatusButton();
 }
 
 async function loadVisionStatus() {
@@ -202,6 +233,7 @@ function renderEmbedStatus() {
   const st = state.embedStatus || emptyEmbedStatus();
   if (!src || !st.available) {
     bar.classList.add('hidden');
+    renderEngineStatusButton();
     return;
   }
   bar.classList.remove('hidden');
@@ -223,6 +255,7 @@ function renderEmbedStatus() {
     btn.disabled = running;
     btn.textContent = running ? '索引中…' : '重建索引';
   }
+  renderEngineStatusButton();
 }
 
 function publishEmbedStatus(next) {
@@ -272,6 +305,54 @@ async function reindexEmbed() {
   }
 }
 
+function scopeTimeLabel() {
+  if (state.scope.sinceDays === 'custom') {
+    const n = parseInt(state.scope.customDays, 10);
+    return Number.isFinite(n) && n > 0 ? `最近 ${n} 天` : '自定义天数';
+  }
+  const n = parseInt(state.scope.sinceDays, 10) || 0;
+  return n > 0 ? `最近 ${n} 天` : '全部时间';
+}
+
+function renderScopeSummary() {
+  const text = document.getElementById('scopeSummaryText');
+  const pills = document.getElementById('scopeSummaryPills');
+  if (!text || !pills) return;
+  const mediaLabels = { image: '图片', video: '视频' };
+  const visionLabels = {
+    has_people: '含人物 / 人脸',
+    multi_people: '多人合照',
+    no_people: '不含人物',
+    has_text: '含文字（OCR）',
+  };
+  const timeLabel = scopeTimeLabel();
+  const mediaLabel = mediaLabels[state.scope.mediaType] || '全部类型';
+  const unprocessedLabel = state.scope.unprocessedOnly ? '仅未评估' : '包含已评估';
+  const parts = [`范围：${timeLabel}`];
+  if (state.scope.folder) parts.push(`文件夹：${state.scope.folder}`);
+  parts.push(mediaLabel);
+  if (state.scope.visionFilter && visionLabels[state.scope.visionFilter]) {
+    parts.push(visionLabels[state.scope.visionFilter]);
+  }
+  parts.push(unprocessedLabel);
+  text.textContent = parts.join(' · ');
+
+  const pillDefs = [];
+  if (String(state.scope.sinceDays) !== '0') pillDefs.push(['time', timeLabel]);
+  if (state.scope.folder) pillDefs.push(['folder', `文件夹：${state.scope.folder}`]);
+  if (state.scope.mediaType) pillDefs.push(['media', mediaLabel]);
+  if (state.scope.visionFilter) pillDefs.push(['vision', visionLabels[state.scope.visionFilter] || state.scope.visionFilter]);
+  if (!state.scope.unprocessedOnly) pillDefs.push(['unprocessed', '包含已评估']);
+  pills.innerHTML = pillDefs.map(([key, label]) =>
+    `<button class="scope-pill" type="button" data-clear-scope="${escapeHtml(key)}" title="点击清除此筛选条件">${escapeHtml(label)} <span aria-hidden="true">×</span></button>`).join('');
+  const form = document.getElementById('scopeForm');
+  const toggle = document.getElementById('scopeSummaryToggle');
+  if (form) form.classList.toggle('hidden', !scopeFormOpen);
+  if (toggle) toggle.setAttribute('aria-expanded', String(scopeFormOpen));
+  const toggleLabel = document.querySelector('.scope-toggle-label');
+  if (toggleLabel) toggleLabel.textContent = scopeFormOpen ? '收起 ▴' : '调整 ▾';
+}
+
 function renderScopeControls() {
   const since = document.getElementById('scopeSinceDays');
   const custom = document.getElementById('scopeCustomDays');
@@ -289,6 +370,7 @@ function renderScopeControls() {
   const unprocessed = document.getElementById('scopeUnprocessed');
   if (unprocessed) unprocessed.checked = state.scope.unprocessedOnly;
   renderFolders();
+  renderScopeSummary();
 }
 
 export async function selectSource(id, notify = true) {
@@ -416,6 +498,40 @@ function bindScopeInput(id, handler, eventName = 'change') {
 export function initSources() {
   document.getElementById('refreshSourcesBtn')?.addEventListener('click', () => loadSources(true).catch((e) => toast(e.message, 'error')));
   document.getElementById('createSourceBtn')?.addEventListener('click', createSource);
+  document.getElementById('scopeSummaryToggle')?.addEventListener('click', () => {
+    scopeFormOpen = !scopeFormOpen;
+    renderScopeSummary();
+  });
+  document.getElementById('scopeSummaryPills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-clear-scope]');
+    if (!btn) return;
+    const key = btn.dataset.clearScope;
+    if (key === 'time') { state.scope.sinceDays = '0'; state.scope.customDays = ''; }
+    else if (key === 'folder') state.scope.folder = '';
+    else if (key === 'media') state.scope.mediaType = '';
+    else if (key === 'vision') state.scope.visionFilter = '';
+    else if (key === 'unprocessed') state.scope.unprocessedOnly = true;
+    renderScopeControls();
+    state.gallery.page = 1;
+    emit('scope-changed');
+  });
+  document.getElementById('engineStatusBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const pop = document.getElementById('engineStatusPopover');
+    if (!pop) return;
+    setEnginePopoverOpen(pop.classList.contains('hidden'));
+  });
+  document.addEventListener('click', (e) => {
+    const pop = document.getElementById('engineStatusPopover');
+    if (!pop || pop.classList.contains('hidden')) return;
+    if (e.target.closest('.engine-status-wrap')) return;
+    setEnginePopoverOpen(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const pop = document.getElementById('engineStatusPopover');
+    if (pop && !pop.classList.contains('hidden')) setEnginePopoverOpen(false);
+  });
 
   document.getElementById('sourceList')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-source-id]');

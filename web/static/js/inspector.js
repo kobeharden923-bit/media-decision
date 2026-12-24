@@ -209,27 +209,23 @@ function scoresRowsHTML(scores, rs) {
 
 function visionSectionHTML(asset) {
   const v = asset?.vision;
-  if (!v) {
-    return `<div class="preview-vision-section"><div class="preview-vision-title">Apple Vision 本机分析</div>
-      <div class="preview-vision-empty">本机 Apple Vision 尚未索引此素材</div></div>`;
-  }
+  if (!v) return '';
   const chips = [];
   const people = Number(v.person_count || 0);
   const faces = Number(v.face_count || 0);
   if (people > 0) chips.push(`<span class="vision-chip people">人物 ${people}</span>`);
-  else chips.push('<span class="vision-chip">未检测到人物</span>');
   if (faces > 0) chips.push(`<span class="vision-chip people">人脸 ${faces}</span>`);
-  if (Number(v.max_face_area || 0) > 0) chips.push(`<span class="vision-chip">最大人脸占比 ${(Number(v.max_face_area) * 100).toFixed(1)}%</span>`);
   if (Number(v.sharpness || 0) > 0) chips.push(`<span class="vision-chip">清晰度 ${Number(v.sharpness).toFixed(2)}</span>`);
   if (Number(v.brightness || 0) > 0) chips.push(`<span class="vision-chip">亮度 ${Number(v.brightness).toFixed(2)}</span>`);
-  if (v.has_embedding || Number(v.feature_dim || 0) > 0) {
-    chips.push(`<span class="vision-chip">特征向量 ${Number(v.feature_dim || 0)} 维</span>`);
+  const ocr = String(v.ocr_text || '').trim().replace(/\s+/g, ' ');
+  if (ocr) {
+    const short = ocr.length > 18 ? `${ocr.slice(0, 18)}…` : ocr;
+    chips.push(`<span class="vision-chip vision-chip-ocr" title="${escapeHtml(ocr)}">文字：${escapeHtml(short)}</span>`);
   }
-  const ocr = String(v.ocr_text || '').trim();
-  return `<div class="preview-vision-section">
-    <div class="preview-vision-title">Apple Vision 本机分析</div>
+  if (!chips.length) return '';
+  return `<div class="preview-vision-compact">
+    <span class="preview-vision-label">Apple Vision</span>
     <div class="vision-chips">${chips.join('')}</div>
-    ${ocr ? `<div class="vision-ocr-box"><span>OCR 文字</span><p>${escapeHtml(ocr)}</p></div>` : ''}
   </div>`;
 }
 
@@ -278,31 +274,35 @@ function updatePreviewSidebar(asset) {
   try { rawPretty = JSON.stringify(JSON.parse(rawText), null, 2); } catch { /* keep raw */ }
   const status = asset.status || 'pending';
   const provenance = deriveProvenance(asset, rs);
+  const visionHtml = visionSectionHTML(asset);
   body.innerHTML = `
     <div class="preview-detail-title">
       <strong>${escapeHtml(asset.filename || '')}</strong>
-      <small>${escapeHtml(asset.rel_path || asset.asset_key || '')}</small>
     </div>
     ${provenanceCardHTML(provenance)}
-    <div class="inspector-meta-grid">
-      <div><span>大小</span>${formatBytes(asset.size)}</div>
-      <div><span>类型</span>${asset.media_type === 'video' ? '视频' : '图片'}${asset.duration > 0 ? ` · ${formatDuration(asset.duration)}` : ''}</div>
-      <div><span>分辨率</span>${asset.width && asset.height ? `${asset.width}×${asset.height}` : '—'}</div>
-      <div><span>拍摄时间</span>${asset.taken_at ? formatTime(asset.taken_at) : '—'}</div>
-      <div><span>匹配分</span>${asset.match_score ?? decision?.match_score ?? '—'}</div>
-      <div><span>原因标签</span>${escapeHtml(asset.reason_tag || decision?.reason_tag || '—')}</div>
-    </div>
-    <div class="stats-line">
-      <span>状态 ${statusLabel(status)}</span>
-      <span>耗时 ${decision?.latency_ms ?? asset.latency_ms ?? 0} ms</span>
-      ${asset.manual_override ? '<span>人工覆盖</span>' : ''}
-      ${asset.error_msg || decision?.error_msg ? `<span>错误: ${escapeHtml(asset.error_msg || decision.error_msg)}</span>` : ''}
-    </div>
     <div class="scores-list">${scoreRows.length ? scoreRows.join('') : '<div class="empty-state">暂无检测项评分</div>'}</div>
-    ${visionSectionHTML(asset)}
+    ${visionHtml}
     <details class="raw-details">
-      <summary>Raw Decision JSON</summary>
-      <pre>${escapeHtml(rawPretty || '暂无决策原始响应')}</pre>
+      <summary>技术详情与原始数据</summary>
+      <div class="raw-details-body">
+        <div class="inspector-meta-grid">
+          <div><span>大小</span>${formatBytes(asset.size)}</div>
+          <div><span>类型</span>${asset.media_type === 'video' ? '视频' : '图片'}${asset.duration > 0 ? ` · ${formatDuration(asset.duration)}` : ''}</div>
+          <div><span>分辨率</span>${asset.width && asset.height ? `${asset.width}×${asset.height}` : '—'}</div>
+          <div><span>拍摄时间</span>${asset.taken_at ? formatTime(asset.taken_at) : '—'}</div>
+          <div><span>匹配分</span>${asset.match_score ?? decision?.match_score ?? '—'}</div>
+          <div><span>原因标签</span>${escapeHtml(asset.reason_tag || decision?.reason_tag || '—')}</div>
+          <div class="meta-span2"><span>路径</span>${escapeHtml(asset.rel_path || asset.asset_key || '—')}</div>
+        </div>
+        <div class="stats-line">
+          <span>状态 ${statusLabel(status)}</span>
+          <span>耗时 ${decision?.latency_ms ?? asset.latency_ms ?? 0} ms</span>
+          ${asset.manual_override ? '<span>人工覆盖</span>' : ''}
+          ${asset.error_msg || decision?.error_msg ? `<span>错误: ${escapeHtml(asset.error_msg || decision.error_msg)}</span>` : ''}
+        </div>
+        <div class="raw-json-title">Raw Decision JSON</div>
+        <pre>${escapeHtml(rawPretty || '暂无决策原始响应')}</pre>
+      </div>
     </details>`;
 }
 

@@ -1,6 +1,6 @@
 import { api, withToken, qs, escapeHtml, formatDuration } from './api.js';
 import { state, emit, on, currentSource, currentRuleSet, scopeDays, toast } from './state.js';
-import { applyWorkingRule, cancelPendingReroute } from './rulesets.js';
+import { ensureRuleReadyForRun, cancelPendingReroute } from './rulesets.js';
 
 let refreshTimer = null;
 let sse = null;
@@ -27,9 +27,11 @@ function statusLabel(status) {
 
 export function renderTaskUI() {
   const task = state.task;
+  const bar = document.getElementById('taskBar');
   const fill = document.getElementById('taskProgressFill');
   const statusText = document.getElementById('taskStatusText');
   const btnStart = document.getElementById('startTaskBtn');
+  const btnRuleStart = document.getElementById('ruleStartTaskBtn');
   const btnPause = document.getElementById('pauseTaskBtn');
   const btnResume = document.getElementById('resumeTaskBtn');
   const btnCancel = document.getElementById('cancelTaskBtn');
@@ -38,17 +40,23 @@ export function renderTaskUI() {
   const mLatency = document.getElementById('metricLatency');
 
   const status = task?.status || '';
+  const active = ['running', 'queued', 'paused'].includes(status);
   const total = task?.total_count || 0;
   const done = task?.done_count || 0;
   const errCount = task?.error_count || 0;
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (status === 'done' ? 100 : 0);
+  if (bar) bar.classList.toggle('is-idle', !active);
   if (fill) {
     fill.style.width = `${pct}%`;
     fill.className = `progress-fill${status === 'paused' ? ' paused' : status === 'done' ? ' done' : status === 'failed' ? ' failed' : ''}`;
   }
   if (statusText) {
-    if (!task) {
-      statusText.textContent = '尚未启动筛选任务';
+    if (!active) {
+      if (!task) statusText.textContent = '';
+      else if (status === 'done') statusText.textContent = `上次筛选完成 · ${done}/${total}`;
+      else if (status === 'failed') statusText.textContent = `上次筛选失败 · ${done}/${total}`;
+      else if (status === 'cancelled') statusText.textContent = `上次筛选已取消 · ${done}/${total}`;
+      else statusText.textContent = '';
     } else {
       const parts = [`${statusLabel(status)}`, `${done}/${total}`];
       if (errCount > 0) parts.push(`错误 ${errCount}`);
@@ -61,10 +69,27 @@ export function renderTaskUI() {
     }
   }
   const hasRule = Boolean(state.workingRule || state.activeRule);
-  if (btnStart) btnStart.disabled = !state.currentSourceId || !hasRule || startingTask || ['running', 'queued', 'paused'].includes(status);
-  if (btnPause) btnPause.disabled = status !== 'running';
-  if (btnResume) btnResume.disabled = status !== 'paused';
-  if (btnCancel) btnCancel.disabled = !['running', 'queued', 'paused'].includes(status);
+  const startDisabled = !state.currentSourceId || !hasRule || startingTask || active;
+  if (btnStart) {
+    btnStart.disabled = startDisabled;
+    btnStart.classList.toggle('hidden', active);
+  }
+  if (btnRuleStart) {
+    btnRuleStart.disabled = startDisabled;
+    if (!startingTask) btnRuleStart.textContent = active ? '筛选进行中…' : '开始筛选';
+  }
+  if (btnPause) {
+    btnPause.classList.toggle('hidden', status !== 'running');
+    btnPause.disabled = status !== 'running';
+  }
+  if (btnResume) {
+    btnResume.classList.toggle('hidden', status !== 'paused');
+    btnResume.disabled = status !== 'paused';
+  }
+  if (btnCancel) {
+    btnCancel.classList.toggle('hidden', !active);
+    btnCancel.disabled = !active;
+  }
   if (mTotal) mTotal.textContent = String(total);
   if (mDone) mDone.textContent = String(done);
   if (mLatency) mLatency.textContent = `${Math.round(task?.avg_latency_ms || 0)}ms`;
@@ -121,14 +146,24 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
   }
   startingTask = true;
   renderTaskUI();
+  const ruleStartBtn = document.getElementById('ruleStartTaskBtn');
+  let statusToastShown = false;
+  const onRuleStatus = (msg) => {
+    if (!msg) return;
+    if (ruleStartBtn) ruleStartBtn.textContent = msg.includes('生成') ? '正在理解需求…' : '正在应用规则…';
+    if (!statusToastShown) {
+      statusToastShown = true;
+      toast(msg, 'info');
+    }
+  };
   try {
     cancelPendingReroute();
-    let needApply = false;
-    if (state.workingDirty || state.thresholdDirty || !state.activeRule?.signature) {
-      needApply = true;
-      const applied = await applyWorkingRule({ silent: true });
-      if (!applied) return false; // validation/API failure: abort, never fall back to stale rule
-    }
+    const hadPendingRuleEdits = Boolean(
+      state.workingDirty || state.thresholdDirty || state.briefDirtyForAutoGen || !state.activeRule?.signature,
+    );
+    const ready = await ensureRuleReadyForRun({ applyToServer: true, onStatus: onRuleStatus });
+    if (!ready) return false;
+    const needApply = hadPendingRuleEdits;
     const rs = currentRuleSet();
     if (!rs || !rs.id || !rs.signature) {
       toast('当前筛选规则尚未生效，请先应用当前检测项', 'warn');
@@ -186,6 +221,7 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
     return false;
   } finally {
     startingTask = false;
+    if (ruleStartBtn) ruleStartBtn.textContent = '开始筛选';
     renderTaskUI();
   }
 }
@@ -390,6 +426,7 @@ export function connectSSE() {
 
 export function initTasks() {
   document.getElementById('startTaskBtn')?.addEventListener('click', startTask);
+  document.getElementById('ruleStartTaskBtn')?.addEventListener('click', startTask);
   document.getElementById('pauseTaskBtn')?.addEventListener('click', () => taskAction('pause'));
   document.getElementById('resumeTaskBtn')?.addEventListener('click', () => taskAction('resume'));
   document.getElementById('cancelTaskBtn')?.addEventListener('click', () => taskAction('cancel'));
