@@ -76,7 +76,12 @@ if [[ "$PREPARE_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-(cd "$MOBILE_DIR" && MYGO_IOS_UNSIGNED=1 "$TMP_DIR/mygo" build -platform ios -version "$VERSION" -o dist)
+PREBUILT_ASSETS_DIR="${MYGO_IOS_PREBUILT_ASSETS:-$SCRIPT_DIR/ios-compiled-assets}"
+if [[ -d "$PREBUILT_ASSETS_DIR" ]]; then
+  export MYGO_IOS_PREBUILT_ASSETS="$PREBUILT_ASSETS_DIR"
+fi
+
+(cd "$MOBILE_DIR" && COPYFILE_DISABLE=1 MYGO_IOS_UNSIGNED=1 "$TMP_DIR/mygo" build -platform ios -version "$VERSION" -o dist)
 
 IPA_PATH="$MOBILE_DIR/dist/ios-arm64/decision-studio-${VERSION}-ios-unsigned.ipa"
 if [[ ! -f "$IPA_PATH" ]]; then

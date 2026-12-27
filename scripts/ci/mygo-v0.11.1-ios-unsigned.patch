@@ -1,6 +1,41 @@
 --- a/cmd/mygo/ios.go
 +++ b/cmd/mygo/ios.go
-@@ -610,23 +610,26 @@
+@@ -371,6 +371,34 @@
+ 	}
+ 	out, err := exec.Command("xcrun", append(args, catalog)...).CombinedOutput()
+ 	if err != nil {
++		if prebuilt := strings.TrimSpace(os.Getenv("MYGO_IOS_PREBUILT_ASSETS")); prebuilt != "" &&
++			strings.Contains(string(out), "No available simulator runtimes") {
++			if infoBytes, rerr := os.ReadFile(filepath.Join(prebuilt, "assets-info.json")); rerr == nil {
++				var fallbackKeys map[string]any
++				if jerr := json.Unmarshal(infoBytes, &fallbackKeys); jerr == nil {
++					entries, derr := os.ReadDir(prebuilt)
++					if derr == nil {
++						copiedCar := false
++						for _, ent := range entries {
++							if ent.IsDir() || ent.Name() == "assets-info.json" {
++								continue
++							}
++							data, ferr := os.ReadFile(filepath.Join(prebuilt, ent.Name()))
++							if ferr == nil {
++								_ = os.WriteFile(filepath.Join(bundle, ent.Name()), data, 0o644)
++								if ent.Name() == "Assets.car" {
++									copiedCar = true
++								}
++							}
++						}
++						if copiedCar {
++							logf("actool unavailable without iOS simulator runtime; using prebuilt assets from %s", prebuilt)
++							return fallbackKeys, nil
++						}
++					}
++				}
++			}
++		}
+ 		return nil, fmt.Errorf("actool could not compile the app's assets: %v\n%s", err, bytes.TrimSpace(out))
+ 	}
+ 	js, err := exec.Command("plutil", "-convert", "json", "-o", "-", partial).Output()
+@@ -610,23 +638,26 @@
  	if err != nil {
  		return nil, err
  	}
