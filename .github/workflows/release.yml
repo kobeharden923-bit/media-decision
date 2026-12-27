@@ -46,6 +46,7 @@ on:
         options:
           - 'macos-15-intel'
           - 'macos-15'
+          - 'macos-14'
           - 'macos-latest'
 
 concurrency:
