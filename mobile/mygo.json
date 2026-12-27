@@ -14,7 +14,10 @@
       "NSLocalNetworkUsageDescription": "Decision Studio 需要访问本地网络，以连接同一局域网内的 Mac Decision Hub。",
       "NSAppTransportSecurity": {
         "NSAllowsLocalNetworking": true
-      }
+      },
+      "UIBackgroundModes": [
+        "audio"
+      ]
     }
   },
   "android": {
@@ -28,7 +31,12 @@
       "CAMERA",
       "READ_MEDIA_IMAGES",
       "READ_MEDIA_VIDEO",
-      "READ_EXTERNAL_STORAGE"
+      "READ_EXTERNAL_STORAGE",
+      "FOREGROUND_SERVICE",
+      "FOREGROUND_SERVICE_DATA_SYNC",
+      "WAKE_LOCK",
+      "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+      "POST_NOTIFICATIONS"
     ]
   }
 }

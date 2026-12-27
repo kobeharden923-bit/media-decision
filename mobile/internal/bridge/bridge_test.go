@@ -2912,3 +2912,311 @@ func TestMobileStreamingRecoversDeadLoopbackEndpoint(t *testing.T) {
 		t.Fatalf("expected new StartMediaServer endpoint after invalidate, still %+v", newEp)
 	}
 }
+
+func TestKeepAliveConfigDefaultsLegacyCompatibilityAndNormalize(t *testing.T) {
+	// Fresh config defaults.
+	dir := t.TempDir()
+	st, err := NewConfigStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := st.Get()
+	if def.KeepAliveEnabled || !def.KeepAwakeEnabled || def.KeepAliveIdleMinutes != 30 {
+		t.Fatalf("unexpected keepalive defaults: %+v", def)
+	}
+
+	// Legacy config JSON without new fields keeps KeepAwake=true / IdleMinutes=30.
+	legacyDir := t.TempDir()
+	legacyPath := filepath.Join(legacyDir, "mobile_config.json")
+	legacyJSON := `{"hub_url":"http://hub.test","device_name":"legacy","device_id":"dev-legacy","default_since_days":7,"max_width":512,"frame_count":2}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyStore, err := NewConfigStore(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := legacyStore.Get()
+	if got.KeepAliveEnabled || !got.KeepAwakeEnabled || got.KeepAliveIdleMinutes != 30 {
+		t.Fatalf("legacy config should default keep-awake true / idle 30: %+v", got)
+	}
+
+	// Explicit false / 0 in JSON are respected (not overwritten by defaults).
+	explicitDir := t.TempDir()
+	explicitPath := filepath.Join(explicitDir, "mobile_config.json")
+	explicitJSON := `{"hub_url":"http://hub.test","device_name":"explicit","device_id":"dev-explicit","keep_alive_enabled":true,"keep_awake_enabled":false,"keep_alive_idle_minutes":0}`
+	if err := os.WriteFile(explicitPath, []byte(explicitJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	explicitStore, err := NewConfigStore(explicitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = explicitStore.Get()
+	if !got.KeepAliveEnabled || got.KeepAwakeEnabled || got.KeepAliveIdleMinutes != 0 {
+		t.Fatalf("explicit false/0 config not respected: %+v", got)
+	}
+
+	// Normalize out-of-range idle minutes: <0 -> 30, 1..4 -> 5, 0 stays 0, >240 -> 240.
+	cases := []struct{ in, want int }{{-5, 30}, {1, 5}, {4, 5}, {5, 5}, {0, 0}, {241, 240}, {999, 240}}
+	for _, tc := range cases {
+		cfg := DefaultConfig()
+		cfg.KeepAliveIdleMinutes = tc.in
+		cfg.Normalize()
+		if cfg.KeepAliveIdleMinutes != tc.want {
+			t.Fatalf("idle %d normalized to %d want %d", tc.in, cfg.KeepAliveIdleMinutes, tc.want)
+		}
+	}
+
+	// ConfigPatch updates keepalive fields.
+	enabled := true
+	awake := false
+	idle := 60
+	if err := st.Update(func(c *Config) error {
+		ConfigPatch{KeepAliveEnabled: &enabled, KeepAwakeEnabled: &awake, KeepAliveIdleMinutes: &idle}.Apply(c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got = st.Get()
+	if !got.KeepAliveEnabled || got.KeepAwakeEnabled || got.KeepAliveIdleMinutes != 60 {
+		t.Fatalf("ConfigPatch keepalive fields not applied: %+v", got)
+	}
+}
+
+func TestKeepAliveSyncConfigStatusSyncRunningAndEndpoints(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+
+	doJSON := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://mobile.local"+path, rdr)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.proxy.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Initial status includes keep_alive object with defaults.
+	rec := doJSON(http.MethodGet, "/_mobile/status", "")
+	if rec.Code != 200 {
+		t.Fatalf("status code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var status StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.KeepAlive.Enabled || !status.KeepAlive.KeepAwake || status.KeepAlive.IdleMinutes != 30 ||
+		status.KeepAlive.IdlePaused || status.KeepAlive.IdleRemainingSec != 0 {
+		t.Fatalf("initial keepalive status wrong: %+v", status.KeepAlive)
+	}
+
+	// PUT config enabling keepalive immediately calls native SetKeepAlive with titles.
+	rec = doJSON(http.MethodPut, "/_mobile/config", `{"keep_alive_enabled":true,"keep_awake_enabled":false,"keep_alive_idle_minutes":15}`)
+	if rec.Code != 200 {
+		t.Fatalf("config update code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !status.KeepAlive.Enabled || status.KeepAlive.KeepAwake || status.KeepAlive.IdleMinutes != 15 {
+		t.Fatalf("config update keepalive status wrong: %+v", status.KeepAlive)
+	}
+	call, ok := h.lib.LastKeepAliveCall()
+	if !ok || !call.Enabled || call.KeepAwake || call.Title == "" || call.Subtitle == "" {
+		t.Fatalf("native SetKeepAlive call wrong after config update: %+v ok=%v", call, ok)
+	}
+	if !status.KeepAlive.KeepAliveActive {
+		t.Fatalf("native keep_alive_active should be reflected in status: %+v", status.KeepAlive)
+	}
+
+	// Disabling keepalive calls native with enabled=false.
+	rec = doJSON(http.MethodPut, "/_mobile/config", `{"keep_alive_enabled":false}`)
+	if rec.Code != 200 {
+		t.Fatalf("disable config code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	call, _ = h.lib.LastKeepAliveCall()
+	if call.Enabled {
+		t.Fatalf("native keepalive should be disabled: %+v", call)
+	}
+
+	// While sync is running both keep_alive and keep_awake are forced on.
+	h.b.updateStatus(func(s *SyncStatus) { s.Running = true })
+	h.b.SyncKeepAlive(context.Background())
+	call, _ = h.lib.LastKeepAliveCall()
+	if !call.Enabled || !call.KeepAwake {
+		t.Fatalf("sync running should force keep_alive & keep_awake: %+v", call)
+	}
+	h.b.updateStatus(func(s *SyncStatus) { s.Running = false })
+	h.b.SyncKeepAlive(context.Background())
+	call, _ = h.lib.LastKeepAliveCall()
+	if call.Enabled || call.KeepAwake {
+		t.Fatalf("sync stopped should return to configured values: %+v", call)
+	}
+}
+
+func TestBatteryOptimizationEndpointPlatformBehavior(t *testing.T) {
+	// Android platform: supported and calls native provider.
+	android := newHarness(t, DefaultConfig(), nil, nil)
+	android.lib.SetDeviceInfo(NativeDeviceInfo{Name: "Pixel", Model: "Pixel 9", Platform: "android"})
+	doPost := func(h *harness, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://mobile.local"+path, nil)
+		rec := httptest.NewRecorder()
+		h.proxy.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := doPost(android, "/_mobile/keepalive/battery-opt")
+	if rec.Code != 200 {
+		t.Fatalf("android battery-opt code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK        bool `json:"ok"`
+		Supported bool `json:"supported"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || !resp.Supported || android.lib.BatteryOptCalls() != 1 {
+		t.Fatalf("android battery-opt response=%+v calls=%d", resp, android.lib.BatteryOptCalls())
+	}
+	// Status reflects ignored=true after mock provider call.
+	req := httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/status", nil)
+	srec := httptest.NewRecorder()
+	android.proxy.ServeHTTP(srec, req)
+	var st StatusResponse
+	if err := json.Unmarshal(srec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Platform != "android" || !st.KeepAlive.BatteryOptimizationIgnored {
+		t.Fatalf("android status after battery-opt wrong: %+v", st)
+	}
+
+	// Non-Android (iOS) platform: unsupported no-op, no native call.
+	ios := newHarness(t, DefaultConfig(), nil, nil)
+	ios.lib.SetDeviceInfo(NativeDeviceInfo{Name: "iPhone", Model: "iPhone 16", Platform: "ios"})
+	rec = doPost(ios, "/_mobile/keepalive/battery-opt")
+	if rec.Code != 200 {
+		t.Fatalf("ios battery-opt code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	resp = struct {
+		OK        bool `json:"ok"`
+		Supported bool `json:"supported"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || resp.Supported || ios.lib.BatteryOptCalls() != 0 {
+		t.Fatalf("ios battery-opt should be unsupported no-op: resp=%+v calls=%d", resp, ios.lib.BatteryOptCalls())
+	}
+}
+
+func TestKeepAliveIdleTimeoutAutoPauseAndForegroundRestore(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+	base := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	fakeNow := base
+	h.b.keepAliveNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	h.b.keepAlivePollInterval = 10 * time.Millisecond
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+	h.b.keepAliveMu.Lock()
+	h.b.lastActivityAt = base
+	h.b.keepAliveMu.Unlock()
+
+	enabled := true
+	if _, err := h.b.UpdateConfig(ConfigPatch{
+		KeepAliveEnabled:     &enabled,
+		KeepAliveIdleMinutes: intPtr(5),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call, _ := h.lib.LastKeepAliveCall()
+	if !call.Enabled {
+		t.Fatalf("enabling keepalive should call native enabled=true: %+v", call)
+	}
+
+	events := make(chan HubEvent, 64)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.b.StartEventLoop(ctx)
+	waitFor(t, 3*time.Second, func() bool { return countEventRequests(h.ht) >= 1 }, "event loop connected")
+	h.lib.ResetKeepAliveCalls()
+
+	// Not idle yet: no auto pause.
+	time.Sleep(40 * time.Millisecond)
+	if calls := h.lib.KeepAliveCalls(); len(calls) != 0 {
+		t.Fatalf("should not pause before idle timeout: %+v", calls)
+	}
+
+	// Advance past idle minutes -> monitor pauses, native disabled, event emitted.
+	advance(6 * time.Minute)
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "mobile.keepalive" }, "mobile.keepalive idle pause")
+	call, ok := h.lib.LastKeepAliveCall()
+	if !ok || call.Enabled {
+		t.Fatalf("idle pause should disable native keepalive: %+v ok=%v", call, ok)
+	}
+	status := h.b.Status(context.Background())
+	if !status.KeepAlive.IdlePaused || status.KeepAlive.IdleRemainingSec != 0 || status.KeepAlive.KeepAliveActive {
+		t.Fatalf("status after idle pause wrong: %+v", status.KeepAlive)
+	}
+
+	// Foreground: clears idle pause, re-enables keepalive immediately, wakes SSE
+	// loop and warms the local media server.
+	beforeEvents := countEventRequests(h.ht)
+	h.lib.ResetKeepAliveCalls()
+	h.b.OnAppForeground()
+	waitFor(t, 2*time.Second, func() bool {
+		call, ok := h.lib.LastKeepAliveCall()
+		return ok && call.Enabled && call.KeepAwake
+	}, "foreground keepalive restored")
+	status = h.b.Status(context.Background())
+	if status.KeepAlive.IdlePaused || !status.KeepAlive.KeepAliveActive || !status.KeepAlive.KeepAwakeActive {
+		t.Fatalf("status after foreground restore wrong: %+v", status.KeepAlive)
+	}
+	// OnAppForeground refreshes activity using fake clock; remaining seconds near 5 min.
+	if rem := status.KeepAlive.IdleRemainingSec; rem < 295 || rem > 300 {
+		t.Fatalf("idle_remaining_sec=%d want ~300", rem)
+	}
+	waitFor(t, 2*time.Second, func() bool { return countEventRequests(h.ht) > beforeEvents }, "foreground event loop reconnect")
+	waitFor(t, 2*time.Second, func() bool {
+		h.b.mediaEndpointMu.Lock()
+		defer h.b.mediaEndpointMu.Unlock()
+		return h.b.mediaEndpoint != nil
+	}, "foreground media server ready")
+
+	// POST /_mobile/foreground endpoint also triggers OnAppForeground.
+	h.b.keepAliveMu.Lock()
+	h.b.idlePaused = true
+	h.b.keepAliveMu.Unlock()
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/foreground", nil)
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("foreground endpoint code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var fg StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &fg); err != nil {
+		t.Fatal(err)
+	}
+	if fg.KeepAlive.IdlePaused {
+		t.Fatalf("foreground endpoint should clear idle_paused: %+v", fg.KeepAlive)
+	}
+}

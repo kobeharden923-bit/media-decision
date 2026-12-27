@@ -36,6 +36,7 @@ var _ bridge.AlbumLister = (*Library)(nil)
 var _ bridge.MediaStreamProvider = (*Library)(nil)
 var _ bridge.MediaStreamRestarter = (*Library)(nil)
 var _ bridge.DeviceInfoProvider = (*Library)(nil)
+var _ bridge.KeepAliveProvider = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -342,4 +343,74 @@ func (l *Library) startMediaServer(ctx context.Context, forceRestart bool) (brid
 		return bridge.MediaStreamEndpoint{}, errors.New("photolib: startMediaServer returned incomplete endpoint")
 	}
 	return bridge.MediaStreamEndpoint{BaseURL: strings.TrimSpace(resp.BaseURL), Token: strings.TrimSpace(resp.Token)}, nil
+}
+
+// SetKeepAliveArgs are the JSON arguments for setKeepAlive.
+type SetKeepAliveArgs struct {
+	Enabled   bool   `json:"enabled"`
+	KeepAwake bool   `json:"keepAwake"`
+	Title     string `json:"title,omitempty"`
+	Subtitle  string `json:"subtitle,omitempty"`
+}
+
+// KeepAliveStateResponse is the native reply for getKeepAliveState/setKeepAlive.
+type KeepAliveStateResponse struct {
+	KeepAliveActive            bool `json:"keepAliveActive"`
+	KeepAwakeActive            bool `json:"keepAwakeActive"`
+	BatteryOptimizationIgnored bool `json:"batteryOptimizationIgnored"`
+	NotificationGranted        bool `json:"notificationGranted"`
+}
+
+func (r KeepAliveStateResponse) toBridge() bridge.KeepAliveState {
+	return bridge.KeepAliveState{
+		KeepAliveActive:            r.KeepAliveActive,
+		KeepAwakeActive:            r.KeepAwakeActive,
+		BatteryOptimizationIgnored: r.BatteryOptimizationIgnored,
+		NotificationGranted:        r.NotificationGranted,
+	}
+}
+
+// SetKeepAlive configures native background keep-alive and keep-awake.
+func (l *Library) SetKeepAlive(ctx context.Context, opts bridge.KeepAliveOptions) (bridge.KeepAliveState, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.KeepAliveState{}, err
+	}
+	var resp KeepAliveStateResponse
+	args := SetKeepAliveArgs{
+		Enabled:   opts.Enabled,
+		KeepAwake: opts.KeepAwake,
+		Title:     opts.Title,
+		Subtitle:  opts.Subtitle,
+	}
+	if err := caller.Call(ctx, "setKeepAlive", args, &resp); err != nil {
+		return bridge.KeepAliveState{}, err
+	}
+	return resp.toBridge(), nil
+}
+
+// GetKeepAliveState returns the current native keep-alive state.
+func (l *Library) GetKeepAliveState(ctx context.Context) (bridge.KeepAliveState, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.KeepAliveState{}, err
+	}
+	var resp KeepAliveStateResponse
+	if err := caller.Call(ctx, "getKeepAliveState", RequestArgs{}, &resp); err != nil {
+		return bridge.KeepAliveState{}, err
+	}
+	return resp.toBridge(), nil
+}
+
+// RequestIgnoreBatteryOptimizations opens the Android battery optimization
+// allowlist prompt. On iOS the native plugin replies success as a no-op.
+func (l *Library) RequestIgnoreBatteryOptimizations(ctx context.Context) error {
+	caller, err := l.c()
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		OK bool `json:"ok"`
+	}
+	return caller.Call(ctx, "requestIgnoreBatteryOptimizations", RequestArgs{}, &resp)
 }

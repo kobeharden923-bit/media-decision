@@ -32,6 +32,8 @@ func main() {
 	}
 	lib := newPlatformPhotoLibrary()
 	br := bridge.NewBridge(cfgStore, lib)
+	mygo.App.OnDidBecomeActive(func() { br.OnAppForeground() })
+	mygo.App.OnDidResignActive(func() { br.OnAppBackground() })
 	handler := bridge.NewHubProxy(br, ui.StaticFS())
 
 	// SetFrontend keeps the standard mygo://localhost frontend serving path

@@ -13,24 +13,28 @@ import (
 )
 
 const (
-	defaultSinceDays = 7
-	defaultMaxWidth  = 512
-	defaultFrames    = 2
-	defaultDevice    = "我的手机"
+	defaultSinceDays            = 7
+	defaultMaxWidth             = 512
+	defaultFrames               = 2
+	defaultDevice               = "我的手机"
+	defaultKeepAliveIdleMinutes = 30
 )
 
 // Config is the persisted mobile bridge configuration.
 type Config struct {
-	HubURL           string   `json:"hub_url"`
-	AuthToken        string   `json:"auth_token,omitempty"`
-	DeviceName       string   `json:"device_name"`
-	DeviceID         string   `json:"device_id,omitempty"`
-	SourceID         string   `json:"source_id,omitempty"`
-	LastSyncAt       string   `json:"last_sync_at,omitempty"`
-	DefaultSinceDays int      `json:"default_since_days"`
-	MaxWidth         int      `json:"max_width"`
-	FrameCount       int      `json:"frame_count"`
-	SelectedAlbums   []string `json:"selected_albums,omitempty"`
+	HubURL               string   `json:"hub_url"`
+	AuthToken            string   `json:"auth_token,omitempty"`
+	DeviceName           string   `json:"device_name"`
+	DeviceID             string   `json:"device_id,omitempty"`
+	SourceID             string   `json:"source_id,omitempty"`
+	LastSyncAt           string   `json:"last_sync_at,omitempty"`
+	DefaultSinceDays     int      `json:"default_since_days"`
+	MaxWidth             int      `json:"max_width"`
+	FrameCount           int      `json:"frame_count"`
+	SelectedAlbums       []string `json:"selected_albums,omitempty"`
+	KeepAliveEnabled     bool     `json:"keep_alive_enabled"`
+	KeepAwakeEnabled     bool     `json:"keep_awake_enabled"`
+	KeepAliveIdleMinutes int      `json:"keep_alive_idle_minutes"`
 }
 
 // Clone returns a shallow copy of Config with an independent SelectedAlbums slice.
@@ -44,10 +48,12 @@ func (c Config) Clone() Config {
 // DefaultConfig returns the default configuration.
 func DefaultConfig() Config {
 	return Config{
-		DeviceName:       defaultDevice,
-		DefaultSinceDays: defaultSinceDays,
-		MaxWidth:         defaultMaxWidth,
-		FrameCount:       defaultFrames,
+		DeviceName:           defaultDevice,
+		DefaultSinceDays:     defaultSinceDays,
+		MaxWidth:             defaultMaxWidth,
+		FrameCount:           defaultFrames,
+		KeepAwakeEnabled:     true,
+		KeepAliveIdleMinutes: defaultKeepAliveIdleMinutes,
 	}
 }
 
@@ -77,6 +83,13 @@ func (c *Config) Normalize() {
 	if c.FrameCount > 6 {
 		c.FrameCount = 6
 	}
+	if c.KeepAliveIdleMinutes < 0 {
+		c.KeepAliveIdleMinutes = defaultKeepAliveIdleMinutes
+	} else if c.KeepAliveIdleMinutes > 240 {
+		c.KeepAliveIdleMinutes = 240
+	} else if c.KeepAliveIdleMinutes > 0 && c.KeepAliveIdleMinutes < 5 {
+		c.KeepAliveIdleMinutes = 5
+	}
 	if len(c.SelectedAlbums) > 0 {
 		seen := make(map[string]bool, len(c.SelectedAlbums))
 		dedup := make([]string, 0, len(c.SelectedAlbums))
@@ -95,15 +108,18 @@ func (c *Config) Normalize() {
 
 // ConfigPatch is a partial update to Config. Nil fields keep their old value.
 type ConfigPatch struct {
-	HubURL           *string   `json:"hub_url,omitempty"`
-	AuthToken        *string   `json:"auth_token,omitempty"`
-	DeviceName       *string   `json:"device_name,omitempty"`
-	SourceID         *string   `json:"source_id,omitempty"`
-	LastSyncAt       *string   `json:"last_sync_at,omitempty"`
-	DefaultSinceDays *int      `json:"default_since_days,omitempty"`
-	MaxWidth         *int      `json:"max_width,omitempty"`
-	FrameCount       *int      `json:"frame_count,omitempty"`
-	SelectedAlbums   *[]string `json:"selected_albums,omitempty"`
+	HubURL               *string   `json:"hub_url,omitempty"`
+	AuthToken            *string   `json:"auth_token,omitempty"`
+	DeviceName           *string   `json:"device_name,omitempty"`
+	SourceID             *string   `json:"source_id,omitempty"`
+	LastSyncAt           *string   `json:"last_sync_at,omitempty"`
+	DefaultSinceDays     *int      `json:"default_since_days,omitempty"`
+	MaxWidth             *int      `json:"max_width,omitempty"`
+	FrameCount           *int      `json:"frame_count,omitempty"`
+	SelectedAlbums       *[]string `json:"selected_albums,omitempty"`
+	KeepAliveEnabled     *bool     `json:"keep_alive_enabled,omitempty"`
+	KeepAwakeEnabled     *bool     `json:"keep_awake_enabled,omitempty"`
+	KeepAliveIdleMinutes *int      `json:"keep_alive_idle_minutes,omitempty"`
 }
 
 // Apply merges non-nil fields into c.
@@ -134,6 +150,15 @@ func (p ConfigPatch) Apply(c *Config) {
 	}
 	if p.SelectedAlbums != nil {
 		c.SelectedAlbums = append([]string(nil), (*p.SelectedAlbums)...)
+	}
+	if p.KeepAliveEnabled != nil {
+		c.KeepAliveEnabled = *p.KeepAliveEnabled
+	}
+	if p.KeepAwakeEnabled != nil {
+		c.KeepAwakeEnabled = *p.KeepAwakeEnabled
+	}
+	if p.KeepAliveIdleMinutes != nil {
+		c.KeepAliveIdleMinutes = *p.KeepAliveIdleMinutes
 	}
 }
 

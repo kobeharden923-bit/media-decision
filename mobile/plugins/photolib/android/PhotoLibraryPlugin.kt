@@ -18,9 +18,14 @@ import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.util.Size
+import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -60,6 +65,8 @@ class PhotoLibraryPlugin : MyGoPlugin {
 
     @Volatile
     private var mediaServerEndpoint: JSONObject? = null
+    @Volatile
+    private var keepAwakeActive: Boolean = false
     private val mediaStreamExecutor = Executors.newFixedThreadPool(8)
 
     private data class AssetMeta(
@@ -109,7 +116,135 @@ class PhotoLibraryPlugin : MyGoPlugin {
             "getFrames" -> getFrames(args, reply)
             "startMediaServer" -> startMediaServer(args, reply)
             "trashAssets" -> trashAssets(args, reply)
+            "setKeepAlive" -> setKeepAlive(args, reply)
+            "getKeepAliveState" -> getKeepAliveState(reply)
+            "requestIgnoreBatteryOptimizations" -> requestIgnoreBatteryOptimizations(reply)
             else -> reply.failure(PluginFailure("NoMethod", method))
+        }
+    }
+
+    // MARK: - Background keep-alive & screen awake
+
+    private fun applyKeepScreenOn(keepOn: Boolean) {
+        val toggle = {
+            val activity = PluginHost.activity
+            val window = activity?.window
+            if (window != null) {
+                if (keepOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            keepAwakeActive = keepOn
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            toggle()
+        } else {
+            Handler(Looper.getMainLooper()).post { toggle() }
+        }
+    }
+
+    private fun buildKeepAliveStateJson(forceAlive: Boolean? = null): JSONObject {
+        val ctx = PluginHost.context
+        val power = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val ignored = try {
+            power.isIgnoringBatteryOptimizations(ctx.packageName)
+        } catch (_: Exception) {
+            false
+        }
+        val notificationGranted = if (Build.VERSION.SDK_INT >= 33) {
+            granted(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        val activity = PluginHost.activity
+        val flags = activity?.window?.attributes?.flags ?: 0
+        val windowAwake = (flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        val alive = forceAlive ?: DecisionKeepAliveService.running
+        return JSONObject()
+            .put("keepAliveActive", alive)
+            .put("keepAwakeActive", windowAwake || keepAwakeActive)
+            .put("batteryOptimizationIgnored", ignored)
+            .put("notificationGranted", notificationGranted)
+    }
+
+    private fun setKeepAlive(args: JSONObject, reply: PluginReply) {
+        val enabled = args.optBoolean("enabled", false)
+        val keepAwake = args.optBoolean("keepAwake", false)
+        val title = args.optString("title", "").ifBlank { "Decision Studio 已连接 Hub" }
+        val subtitle = args.optString("subtitle", "").ifBlank { "后台保持连接，支持电脑端原图浏览" }
+        applyKeepScreenOn(keepAwake)
+        if (enabled) {
+            if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+                try {
+                    PluginHost.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { }
+                } catch (_: Exception) {
+                    // Non-blocking best-effort permission request.
+                }
+            }
+            try {
+                DecisionKeepAliveService.start(PluginHost.context, title, subtitle)
+            } catch (e: SecurityException) {
+                reply.failure(PluginFailure("KeepAliveFailed", e.message ?: "foreground service start denied"))
+                return
+            } catch (e: IllegalStateException) {
+                reply.failure(PluginFailure("KeepAliveFailed", e.message ?: "foreground service start not allowed"))
+                return
+            } catch (e: Exception) {
+                reply.failure(PluginFailure("KeepAliveFailed", e.message ?: e.toString()))
+                return
+            }
+            reply.success(buildKeepAliveStateJson(forceAlive = true))
+            return
+        }
+        DecisionKeepAliveService.stop(PluginHost.context)
+        reply.success(buildKeepAliveStateJson(forceAlive = false))
+    }
+
+    private fun getKeepAliveState(reply: PluginReply) {
+        reply.success(buildKeepAliveStateJson())
+    }
+
+    private fun requestIgnoreBatteryOptimizations(reply: PluginReply) {
+        val ctx = PluginHost.context
+        try {
+            val power = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (power.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                reply.success(JSONObject().put("ok", true).put("supported", true).put("ignored", true))
+                return
+            }
+            val direct = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${ctx.packageName}"),
+            )
+            if (tryStartSettingsIntent(direct)) {
+                reply.success(JSONObject().put("ok", true).put("supported", true))
+                return
+            }
+            val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            if (tryStartSettingsIntent(fallback)) {
+                reply.success(JSONObject().put("ok", true).put("supported", true))
+                return
+            }
+            reply.failure(PluginFailure("BatteryOptFailed", "no battery optimization settings activity available"))
+        } catch (e: Exception) {
+            reply.failure(PluginFailure("BatteryOptFailed", e.message ?: e.toString()))
+        }
+    }
+
+    private fun tryStartSettingsIntent(intent: Intent): Boolean {
+        return try {
+            val activity = PluginHost.activity
+            if (activity != null) {
+                activity.startActivity(intent)
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                PluginHost.context.startActivity(intent)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

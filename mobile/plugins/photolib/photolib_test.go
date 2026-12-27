@@ -340,3 +340,72 @@ func TestGetDeviceInfoCallMapping(t *testing.T) {
 		t.Fatalf("unexpected getDeviceInfo calls: %+v", mc.calls)
 	}
 }
+
+func TestKeepAliveProviderMapping(t *testing.T) {
+	ctx := context.Background()
+	mc := &mockCaller{replies: map[string]any{
+		"setKeepAlive": map[string]any{
+			"keepAliveActive":            true,
+			"keepAwakeActive":            true,
+			"batteryOptimizationIgnored": true,
+			"notificationGranted":        true,
+		},
+		"getKeepAliveState": map[string]any{
+			"keepAliveActive":            false,
+			"keepAwakeActive":            true,
+			"batteryOptimizationIgnored": false,
+			"notificationGranted":        true,
+		},
+		"requestIgnoreBatteryOptimizations": map[string]any{"ok": true},
+	}}
+	lib := NewWithCaller(mc)
+	if _, ok := interface{}(lib).(bridge.KeepAliveProvider); !ok {
+		t.Fatal("photolib.Library must implement bridge.KeepAliveProvider")
+	}
+	opts := bridge.KeepAliveOptions{Enabled: true, KeepAwake: true, Title: "T", Subtitle: "S"}
+	st, err := lib.SetKeepAlive(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.KeepAliveActive || !st.KeepAwakeActive || !st.BatteryOptimizationIgnored || !st.NotificationGranted {
+		t.Fatalf("SetKeepAlive state mapping wrong: %+v", st)
+	}
+	if len(mc.calls) != 1 || mc.calls[0].Method != "setKeepAlive" {
+		t.Fatalf("unexpected calls: %+v", mc.calls)
+	}
+	args := mc.calls[0].Args
+	if args["enabled"] != true || args["keepAwake"] != true || args["title"] != "T" || args["subtitle"] != "S" {
+		t.Fatalf("setKeepAlive args mismatch: %+v", args)
+	}
+	st, err = lib.GetKeepAliveState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.KeepAliveActive || !st.KeepAwakeActive || st.BatteryOptimizationIgnored || !st.NotificationGranted {
+		t.Fatalf("GetKeepAliveState mapping wrong: %+v", st)
+	}
+	if len(mc.calls) != 2 || mc.calls[1].Method != "getKeepAliveState" {
+		t.Fatalf("unexpected calls: %+v", mc.calls)
+	}
+	if err := lib.RequestIgnoreBatteryOptimizations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(mc.calls) != 3 || mc.calls[2].Method != "requestIgnoreBatteryOptimizations" {
+		t.Fatalf("unexpected calls: %+v", mc.calls)
+	}
+}
+
+func TestKeepAliveErrorsPassThrough(t *testing.T) {
+	sentinel := &customErr{code: "KeepAliveFailed"}
+	mc := &mockCaller{err: sentinel}
+	lib := NewWithCaller(mc)
+	if _, err := lib.SetKeepAlive(context.Background(), bridge.KeepAliveOptions{Enabled: true}); err != sentinel {
+		t.Fatalf("SetKeepAlive error not passed through: %v", err)
+	}
+	if _, err := lib.GetKeepAliveState(context.Background()); err != sentinel {
+		t.Fatalf("GetKeepAliveState error not passed through: %v", err)
+	}
+	if err := lib.RequestIgnoreBatteryOptimizations(context.Background()); err != sentinel {
+		t.Fatalf("RequestIgnoreBatteryOptimizations error not passed through: %v", err)
+	}
+}

@@ -52,8 +52,9 @@ func (b *Bridge) SyncStatus() SyncStatus {
 
 func (b *Bridge) updateStatus(fn func(*SyncStatus)) {
 	b.statusMu.Lock()
-	defer b.statusMu.Unlock()
 	fn(&b.status)
+	b.statusMu.Unlock()
+	b.markActivity()
 }
 
 func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Context, SyncStatus, error) {
@@ -75,12 +76,17 @@ func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Co
 	}
 	st := b.status
 	b.statusMu.Unlock()
+	b.markActivity()
+	if parent != nil {
+		b.SyncKeepAlive(parent)
+	} else {
+		b.SyncKeepAlive(context.Background())
+	}
 	return ctx, st, nil
 }
 
 func (b *Bridge) finishSync(err error) {
 	b.statusMu.Lock()
-	defer b.statusMu.Unlock()
 	if b.cancelSync != nil {
 		b.cancelSync()
 		b.cancelSync = nil
@@ -95,9 +101,12 @@ func (b *Bridge) finishSync(err error) {
 			b.status.Phase = "error"
 			b.status.LastError = err.Error()
 		}
-		return
+	} else {
+		b.status.Phase = "done"
 	}
-	b.status.Phase = "done"
+	b.statusMu.Unlock()
+	b.markActivity()
+	b.SyncKeepAlive(context.Background())
 }
 
 // StartSync begins a sync in the background and returns immediately.

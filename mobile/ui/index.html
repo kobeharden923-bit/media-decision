@@ -142,6 +142,40 @@
             <div id="connectTestResult" class="status-box hidden"></div>
           </div>
         </div>
+
+        <div class="connect-card" id="keepAliveCard">
+          <h2>防掉线与后台保活</h2>
+          <div class="form-stack">
+            <label class="toggle-row">
+              <input id="cfgKeepAliveEnabled" type="checkbox">
+              <span class="toggle-copy">
+                <strong>后台保持连接</strong>
+                <small id="keepAliveDesc" class="muted">开启后切后台或锁屏仍可保持与 Hub 的连接。</small>
+              </span>
+            </label>
+            <label>无操作自动省电暂停
+              <select id="cfgKeepAliveIdleMinutes">
+                <option value="15">15 分钟</option>
+                <option value="30">30 分钟（推荐）</option>
+                <option value="60">60 分钟</option>
+                <option value="0">不自动关闭</option>
+              </select>
+            </label>
+            <label class="toggle-row">
+              <input id="cfgKeepAwakeEnabled" type="checkbox" checked>
+              <span class="toggle-copy">
+                <strong>前台屏幕常亮</strong>
+                <small class="muted">停留在本 App 时不自动息屏</small>
+              </span>
+            </label>
+            <button id="blackoutModeBtn" class="btn btn-soft btn-block" type="button">黑屏挂机模式</button>
+            <div id="batteryOptRow" class="battery-opt-row hidden">
+              <span class="muted">Android 可能限制后台连接，建议关闭电池优化限制。</span>
+              <button id="batteryOptBtn" class="btn btn-soft btn-sm" type="button">关闭电池优化限制</button>
+            </div>
+            <div id="keepAliveStatusBar" class="keepalive-status-bar">未开启</div>
+          </div>
+        </div>
       </section>
     </main>
 
@@ -240,6 +274,16 @@
       <button id="lightboxNextBtn" class="lightbox-nav lightbox-next" type="button" aria-label="下一项">›</button>
     </div>
     <div id="lightboxMeta" class="lightbox-meta"></div>
+  </div>
+
+  <!-- 黑屏挂机模式 -->
+  <div id="blackoutOverlay" class="blackout-overlay hidden" role="dialog" aria-modal="true" aria-label="黑屏挂机模式">
+    <button id="blackoutExitBtn" class="blackout-exit" type="button" aria-label="退出黑屏模式">✕</button>
+    <div class="blackout-center">
+      <div id="blackoutClock" class="blackout-clock">00:00</div>
+      <div id="blackoutStatus" class="blackout-status">在线</div>
+      <div class="blackout-hint">双击屏幕退出黑屏挂机</div>
+    </div>
   </div>
 
   <div id="toastContainer" class="toast-container"></div>

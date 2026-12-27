@@ -166,24 +166,33 @@ type MockPhotoLibrary struct {
 	deviceInfo      NativeDeviceInfo
 	deviceInfoErr   error
 	deviceInfoCalls int
+
+	keepAliveCalls    []KeepAliveOptions
+	keepAliveState    KeepAliveState
+	keepAliveErr      error
+	batteryOptCalls   int
+	batteryOptErr     error
+	batteryOptIgnored bool
 }
 
 var _ AlbumLister = (*MockPhotoLibrary)(nil)
 var _ MediaStreamProvider = (*MockPhotoLibrary)(nil)
 var _ DeviceInfoProvider = (*MockPhotoLibrary)(nil)
+var _ KeepAliveProvider = (*MockPhotoLibrary)(nil)
 
 // NewMockPhotoLibrary creates a mock library with authorized permission.
 func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
 	m := &MockPhotoLibrary{
-		permission:    PermissionAuthorized,
-		getByID:       map[string]int{},
-		customFrames:  map[string][][]byte{},
-		customDur:     map[string]float64{},
-		frameErrors:   map[string]error{},
-		trashOutcomes: map[string]TrashOutcome{},
-		trashed:       map[string]bool{},
-		customMedia:   map[string][]byte{},
-		customMime:    map[string]string{},
+		permission:     PermissionAuthorized,
+		getByID:        map[string]int{},
+		customFrames:   map[string][][]byte{},
+		customDur:      map[string]float64{},
+		frameErrors:    map[string]error{},
+		trashOutcomes:  map[string]TrashOutcome{},
+		trashed:        map[string]bool{},
+		customMedia:    map[string][]byte{},
+		customMime:     map[string]string{},
+		keepAliveState: KeepAliveState{NotificationGranted: true},
 	}
 	m.assets = append(m.assets, assets...)
 	return m
@@ -667,3 +676,102 @@ func (m *MockPhotoLibrary) SetMediaData(localID string, data []byte, mimeType st
 
 // NowUnix is a small helper shared by callers generating timestamps.
 func NowUnix() int64 { return time.Now().Unix() }
+
+// --- KeepAliveProvider mock methods ---
+
+func (m *MockPhotoLibrary) SetKeepAlive(ctx context.Context, opts KeepAliveOptions) (KeepAliveState, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return KeepAliveState{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keepAliveCalls = append(m.keepAliveCalls, opts)
+	if m.keepAliveErr != nil {
+		return m.keepAliveState, m.keepAliveErr
+	}
+	m.keepAliveState.KeepAliveActive = opts.Enabled
+	m.keepAliveState.KeepAwakeActive = opts.KeepAwake
+	m.keepAliveState.BatteryOptimizationIgnored = m.batteryOptIgnored
+	return m.keepAliveState, nil
+}
+
+func (m *MockPhotoLibrary) GetKeepAliveState(ctx context.Context) (KeepAliveState, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return KeepAliveState{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.keepAliveState
+	st.BatteryOptimizationIgnored = m.batteryOptIgnored
+	return st, nil
+}
+
+func (m *MockPhotoLibrary) RequestIgnoreBatteryOptimizations(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batteryOptCalls++
+	if m.batteryOptErr != nil {
+		return m.batteryOptErr
+	}
+	m.batteryOptIgnored = true
+	m.keepAliveState.BatteryOptimizationIgnored = true
+	return nil
+}
+
+func (m *MockPhotoLibrary) KeepAliveCalls() []KeepAliveOptions {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]KeepAliveOptions, len(m.keepAliveCalls))
+	copy(out, m.keepAliveCalls)
+	return out
+}
+
+func (m *MockPhotoLibrary) LastKeepAliveCall() (KeepAliveOptions, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.keepAliveCalls) == 0 {
+		return KeepAliveOptions{}, false
+	}
+	return m.keepAliveCalls[len(m.keepAliveCalls)-1], true
+}
+
+func (m *MockPhotoLibrary) ResetKeepAliveCalls() {
+	m.mu.Lock()
+	m.keepAliveCalls = nil
+	m.batteryOptCalls = 0
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) SetKeepAliveError(err error) {
+	m.mu.Lock()
+	m.keepAliveErr = err
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) SetBatteryOptimizationIgnored(v bool) {
+	m.mu.Lock()
+	m.batteryOptIgnored = v
+	m.keepAliveState.BatteryOptimizationIgnored = v
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) SetBatteryOptError(err error) {
+	m.mu.Lock()
+	m.batteryOptErr = err
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) BatteryOptCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.batteryOptCalls
+}

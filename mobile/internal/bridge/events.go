@@ -62,6 +62,8 @@ func (b *Bridge) StartEventLoop(ctx context.Context) {
 	b.eventMu.Lock()
 	b.eventDone = done
 	b.eventMu.Unlock()
+	b.SyncKeepAlive(ctx)
+	b.startKeepAliveMonitor(ctx)
 	go func() {
 		defer close(done)
 		b.eventLoop(ctx)
@@ -338,6 +340,7 @@ func (b *Bridge) handleMediaStreamRequestEvent(ev HubEvent) {
 	if req.AssetID == 0 {
 		req.AssetID = sse.AssetID
 	}
+	b.markActivity()
 
 	b.streamsMu.Lock()
 	if b.activeStreams == nil {
@@ -358,6 +361,7 @@ func (b *Bridge) handleMediaStreamRequestEvent(ev HubEvent) {
 			delete(b.activeStreams, req.StreamID)
 			b.streamsMu.Unlock()
 		}()
+		defer b.markActivity()
 		select {
 		case b.streamSem <- struct{}{}:
 			defer func() { <-b.streamSem }()
@@ -400,6 +404,7 @@ func (b *Bridge) cancelAllMediaStreams() {
 }
 
 func (b *Bridge) runMediaStream(ctx context.Context, cfg Config, req mediaStreamRequestPayload) {
+	defer b.markActivity()
 	reqCfg := cfg
 	if req.SourceID != "" {
 		reqCfg.SourceID = req.SourceID

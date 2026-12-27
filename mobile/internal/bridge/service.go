@@ -62,6 +62,14 @@ type Bridge struct {
 	mediaEndpointMu sync.Mutex
 	mediaEndpoint   *MediaStreamEndpoint
 
+	keepAliveMu           sync.Mutex
+	lastActivityAt        time.Time
+	idlePaused            bool
+	lastKeepAliveState    KeepAliveState
+	lastKeepAliveErr      string
+	keepAlivePollInterval time.Duration
+	keepAliveNow          func() time.Time
+
 	streamsMu     sync.Mutex
 	activeStreams map[string]context.CancelFunc
 	streamSem     chan struct{}
@@ -94,15 +102,16 @@ func NewBridge(cfgStore *ConfigStore, lib PhotoLibrary) *Bridge {
 		lib = NewMockPhotoLibrary()
 	}
 	b := &Bridge{
-		cfgStore:      cfgStore,
-		lib:           lib,
-		status:        SyncStatus{Phase: "idle"},
-		previews:      map[string]previewRecord{},
-		previewPath:   filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
-		thumbCache:    newLocalThumbCache(160, 8<<20),
-		eventNotify:   make(chan struct{}, 1),
-		activeStreams: map[string]context.CancelFunc{},
-		streamSem:     make(chan struct{}, 8),
+		cfgStore:       cfgStore,
+		lib:            lib,
+		status:         SyncStatus{Phase: "idle"},
+		previews:       map[string]previewRecord{},
+		previewPath:    filepath.Join(cfgStore.DataDir(), "mobile_preview_state.json"),
+		thumbCache:     newLocalThumbCache(160, 8<<20),
+		eventNotify:    make(chan struct{}, 1),
+		activeStreams:  map[string]context.CancelFunc{},
+		streamSem:      make(chan struct{}, 8),
+		lastActivityAt: time.Now(),
 	}
 	cfgStore.setOnChange(func(old, next Config) {
 		if old.HubURL != next.HubURL || old.AuthToken != next.AuthToken || old.SourceID != next.SourceID {
@@ -158,6 +167,7 @@ func (b *Bridge) Config() Config { return b.cfgStore.Get() }
 // HubURL changes the old SourceID is cleared (unless explicitly replaced) and
 // the local preview state for the previous Hub is reset.
 func (b *Bridge) UpdateConfig(patch ConfigPatch) (Config, error) {
+	oldCfg := b.cfgStore.Get()
 	hubChanged := false
 	err := b.cfgStore.Update(func(c *Config) error {
 		oldURL := strings.TrimRight(strings.TrimSpace(c.HubURL), "/")
@@ -182,25 +192,36 @@ func (b *Bridge) UpdateConfig(patch ConfigPatch) (Config, error) {
 	if hubChanged {
 		b.resetPreviewState()
 	}
-	return b.cfgStore.Get(), nil
+	nextCfg := b.cfgStore.Get()
+	if patch.KeepAliveEnabled != nil || patch.KeepAwakeEnabled != nil || patch.KeepAliveIdleMinutes != nil ||
+		patch.HubURL != nil || patch.AuthToken != nil || patch.SourceID != nil ||
+		oldCfg.KeepAliveEnabled != nextCfg.KeepAliveEnabled ||
+		oldCfg.KeepAwakeEnabled != nextCfg.KeepAwakeEnabled ||
+		oldCfg.KeepAliveIdleMinutes != nextCfg.KeepAliveIdleMinutes {
+		b.markActivity()
+		b.SyncKeepAlive(context.Background())
+	}
+	return nextCfg, nil
 }
 
 // StatusResponse is returned by GET /_mobile/status.
 type StatusResponse struct {
-	Configured          bool       `json:"configured"`
-	HubURL              string     `json:"hub_url"`
-	AuthTokenSet        bool       `json:"auth_token_set"`
-	AuthTokenMasked     string     `json:"auth_token_masked,omitempty"`
-	DeviceName          string     `json:"device_name"`
-	DeviceID            string     `json:"device_id"`
-	SourceID            string     `json:"source_id"`
-	LastSyncAt          string     `json:"last_sync_at,omitempty"`
-	DefaultSinceDays    int        `json:"default_since_days"`
-	MaxWidth            int        `json:"max_width"`
-	FrameCount          int        `json:"frame_count"`
-	SelectedAlbums      []string   `json:"selected_albums"`
-	Sync                SyncStatus `json:"sync"`
-	PendingDeletesCount int        `json:"pending_deletes_count"`
+	Configured          bool            `json:"configured"`
+	HubURL              string          `json:"hub_url"`
+	AuthTokenSet        bool            `json:"auth_token_set"`
+	AuthTokenMasked     string          `json:"auth_token_masked,omitempty"`
+	DeviceName          string          `json:"device_name"`
+	DeviceID            string          `json:"device_id"`
+	SourceID            string          `json:"source_id"`
+	LastSyncAt          string          `json:"last_sync_at,omitempty"`
+	DefaultSinceDays    int             `json:"default_since_days"`
+	MaxWidth            int             `json:"max_width"`
+	FrameCount          int             `json:"frame_count"`
+	SelectedAlbums      []string        `json:"selected_albums"`
+	Platform            string          `json:"platform,omitempty"`
+	KeepAlive           KeepAliveStatus `json:"keep_alive"`
+	Sync                SyncStatus      `json:"sync"`
+	PendingDeletesCount int             `json:"pending_deletes_count"`
 }
 
 func maskToken(token string) string {
@@ -283,6 +304,7 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 	}
 	selectedAlbums := make([]string, len(cfg.SelectedAlbums))
 	copy(selectedAlbums, cfg.SelectedAlbums)
+	info, _ := b.nativeDeviceInfo(ctx)
 	resp := StatusResponse{
 		Configured:       strings.TrimSpace(cfg.HubURL) != "",
 		HubURL:           cfg.HubURL,
@@ -296,6 +318,8 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 		MaxWidth:         cfg.MaxWidth,
 		FrameCount:       cfg.FrameCount,
 		SelectedAlbums:   selectedAlbums,
+		Platform:         strings.TrimSpace(info.Platform),
+		KeepAlive:        b.keepAliveStatus(ctx),
 		Sync:             b.SyncStatus(),
 	}
 	if strings.TrimSpace(cfg.HubURL) != "" {

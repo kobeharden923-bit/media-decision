@@ -114,6 +114,24 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONResp(w, http.StatusOK, p.bridge.Status(r.Context()))
+	case r.URL.Path == "/_mobile/foreground":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		p.bridge.OnAppForeground()
+		writeJSONResp(w, http.StatusOK, p.bridge.Status(r.Context()))
+	case r.URL.Path == "/_mobile/keepalive/battery-opt":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		supported, err := p.bridge.RequestIgnoreBatteryOptimizations(r.Context())
+		if err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "battery_opt_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"ok": true, "supported": supported})
 	case r.URL.Path == "/_mobile/test-hub":
 		if r.Method != http.MethodPost {
 			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")

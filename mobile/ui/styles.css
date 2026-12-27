@@ -634,3 +634,91 @@ input:focus, select:focus, textarea:focus {
 .toast.success { background: var(--success); }
 .toast.error { background: var(--danger); }
 .toast.warn { background: var(--warn); }
+
+/* Background keep-alive & blackout idle mode */
+.toggle-row {
+  flex-direction: row !important;
+  align-items: flex-start;
+  gap: 9px !important;
+  font-weight: 400 !important;
+  color: var(--text) !important;
+  padding: 2px 0;
+}
+.toggle-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--primary);
+  flex-shrink: 0;
+}
+.toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.toggle-copy strong { font-size: 13px; font-weight: 600; color: var(--text); }
+.toggle-copy small { font-size: 11px; line-height: 1.4; font-weight: 400; }
+.battery-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid #FDE68A;
+  background: var(--warn-soft);
+  border-radius: 10px;
+  font-size: 11px;
+}
+.battery-opt-row .btn { flex-shrink: 0; }
+.keepalive-status-bar {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 9px;
+}
+.keepalive-status-bar.active { color: var(--success); background: var(--success-soft); border-color: #A7F3D0; }
+.keepalive-status-bar.paused { color: var(--warn); background: var(--warn-soft); border-color: #FDE68A; }
+
+.blackout-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  background: #000;
+  color: #d1d5db;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+.blackout-exit {
+  position: absolute;
+  top: calc(10px + env(safe-area-inset-top));
+  right: 12px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(255, 255, 255, 0.22);
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.55;
+}
+.blackout-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  padding: 24px;
+}
+.blackout-clock {
+  font-size: 52px;
+  font-weight: 300;
+  letter-spacing: 1px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.72);
+}
+.blackout-status { font-size: 13px; color: rgba(255, 255, 255, 0.58); line-height: 1.5; max-width: 280px; }
+.blackout-hint { margin-top: 12px; font-size: 11px; color: rgba(255, 255, 255, 0.26); }

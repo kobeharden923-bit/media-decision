@@ -13,6 +13,42 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     private var mediaServerAlive: Bool = false
     private let mediaStreamQueue = DispatchQueue(label: "dev.mygo.photolib.media-stream", attributes: .concurrent)
 
+    private let keepAliveLock = NSLock()
+    private var keepAliveEnabled = false
+    private var keepAwakeEnabled = false
+    private var audioKeepAliveActive = false
+    private var keepAwakeActive = false
+    private var audioPlayer: AVAudioPlayer?
+    private var silentWavData: Data?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var keepAliveObservers: [NSObjectProtocol] = []
+
+    init() {
+        self.registerKeepAliveObservers()
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for observer in keepAliveObservers {
+            center.removeObserver(observer)
+        }
+        keepAliveObservers.removeAll()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        let task = backgroundTaskID
+        backgroundTaskID = .invalid
+        if task != .invalid {
+            UIApplication.shared.endBackgroundTask(task)
+        }
+        if Thread.isMainThread {
+            UIApplication.shared.isIdleTimerDisabled = false
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+    }
+
     // MARK: - Argument helpers
 
     private func intValue(_ args: [String: Any], _ key: String, _ fallback: Int = 0) -> Int {
@@ -46,9 +82,261 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             startMediaServer(args, reply)
         case "trashAssets":
             trashAssets(args, reply)
+        case "setKeepAlive":
+            setKeepAlive(args, reply)
+        case "getKeepAliveState":
+            getKeepAliveState(reply)
+        case "requestIgnoreBatteryOptimizations":
+            reply(.success(["ok": true, "supported": false]))
         default:
             reply(.failure(PluginFailure("NoMethod", method)))
         }
+    }
+
+    // MARK: - Background keep-alive & screen awake
+
+    private func runOnMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.sync(execute: block)
+        }
+    }
+
+    private func registerKeepAliveObservers() {
+        let center = NotificationCenter.default
+        keepAliveObservers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleDidEnterBackground()
+        })
+        keepAliveObservers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleWillEnterForeground()
+        })
+        keepAliveObservers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            self?.handleAudioInterruption(note)
+        })
+        keepAliveObservers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleMediaServicesReset()
+        })
+    }
+
+    private func makeSilentWavData() -> Data {
+        let sampleRate: UInt32 = 8000
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+        let byteRate: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let dataSize: UInt32 = byteRate * 1
+        var data = Data()
+        func appendAscii(_ text: String) {
+            if let bytes = text.data(using: .ascii) {
+                data.append(bytes)
+            }
+        }
+        func appendUInt16(_ value: UInt16) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                data.append(contentsOf: raw)
+            }
+        }
+        func appendUInt32(_ value: UInt32) {
+            var le = value.littleEndian
+            withUnsafeBytes(of: &le) { raw in
+                data.append(contentsOf: raw)
+            }
+        }
+        appendAscii("RIFF")
+        appendUInt32(36 + dataSize)
+        appendAscii("WAVE")
+        appendAscii("fmt ")
+        appendUInt32(16)
+        appendUInt16(1)
+        appendUInt16(channels)
+        appendUInt32(sampleRate)
+        appendUInt32(byteRate)
+        appendUInt16(blockAlign)
+        appendUInt16(bitsPerSample)
+        appendAscii("data")
+        appendUInt32(dataSize)
+        data.append(Data(count: Int(dataSize)))
+        return data
+    }
+
+    private func startSilentAudio() {
+        if let existing = audioPlayer, existing.isPlaying {
+            keepAliveLock.lock()
+            audioKeepAliveActive = true
+            keepAliveLock.unlock()
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if silentWavData == nil {
+                silentWavData = makeSilentWavData()
+            }
+            guard let wav = silentWavData else {
+                keepAliveLock.lock()
+                audioKeepAliveActive = false
+                keepAliveLock.unlock()
+                return
+            }
+            let player = try AVAudioPlayer(data: wav)
+            player.numberOfLoops = -1
+            player.volume = 0.0
+            player.prepareToPlay()
+            let started = player.play()
+            audioPlayer = started ? player : nil
+            keepAliveLock.lock()
+            audioKeepAliveActive = started
+            keepAliveLock.unlock()
+        } catch {
+            audioPlayer = nil
+            keepAliveLock.lock()
+            audioKeepAliveActive = false
+            keepAliveLock.unlock()
+        }
+    }
+
+    private func stopSilentAudio() {
+        keepAliveLock.lock()
+        let wasActive = audioKeepAliveActive || audioPlayer != nil
+        audioKeepAliveActive = false
+        keepAliveLock.unlock()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        if wasActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func applyKeepAwakeState() {
+        keepAliveLock.lock()
+        let desired = keepAwakeEnabled
+        keepAliveLock.unlock()
+        UIApplication.shared.isIdleTimerDisabled = desired
+        keepAliveLock.lock()
+        keepAwakeActive = desired
+        keepAliveLock.unlock()
+    }
+
+    private func keepAliveStateDictionary() -> [String: Any] {
+        keepAliveLock.lock()
+        let alive = audioKeepAliveActive
+        let awake = keepAwakeActive
+        keepAliveLock.unlock()
+        return [
+            "keepAliveActive": alive,
+            "keepAwakeActive": awake,
+            "batteryOptimizationIgnored": false,
+            "notificationGranted": true,
+        ]
+    }
+
+    private func setKeepAlive(_ args: [String: Any], _ reply: @escaping PluginReply) {
+        let enabled = (args["enabled"] as? Bool) ?? ((args["enabled"] as? NSNumber)?.boolValue ?? false)
+        let keepAwake = (args["keepAwake"] as? Bool) ?? ((args["keepAwake"] as? NSNumber)?.boolValue ?? false)
+        keepAliveLock.lock()
+        keepAliveEnabled = enabled
+        keepAwakeEnabled = keepAwake
+        keepAliveLock.unlock()
+        runOnMain {
+            self.applyKeepAwakeState()
+            if enabled {
+                self.startSilentAudio()
+            } else {
+                self.stopSilentAudio()
+            }
+        }
+        reply(.success(self.keepAliveStateDictionary()))
+    }
+
+    private func getKeepAliveState(_ reply: @escaping PluginReply) {
+        reply(.success(self.keepAliveStateDictionary()))
+    }
+
+    private func handleAudioInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let rawValue = info[AVAudioSessionInterruptionTypeKey] else {
+            return
+        }
+        let raw: UInt
+        if let v = rawValue as? UInt {
+            raw = v
+        } else if let n = rawValue as? NSNumber {
+            raw = n.uintValue
+        } else {
+            return
+        }
+        guard let type = AVAudioSession.InterruptionType(rawValue: raw), type == .ended else {
+            return
+        }
+        keepAliveLock.lock()
+        let enabled = keepAliveEnabled
+        keepAliveLock.unlock()
+        if enabled {
+            startSilentAudio()
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        keepAliveLock.lock()
+        let enabled = keepAliveEnabled
+        keepAliveLock.unlock()
+        if enabled {
+            audioPlayer = nil
+            startSilentAudio()
+        }
+    }
+
+    private func beginBackgroundRenewal() {
+        if backgroundTaskID != .invalid {
+            return
+        }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "DecisionStudioBackgroundSync") { [weak self] in
+            self?.endBackgroundRenewal()
+        }
+    }
+
+    private func endBackgroundRenewal() {
+        let task = backgroundTaskID
+        backgroundTaskID = .invalid
+        if task != .invalid {
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+
+    private func handleDidEnterBackground() {
+        beginBackgroundRenewal()
+    }
+
+    private func handleWillEnterForeground() {
+        endBackgroundRenewal()
+        keepAliveLock.lock()
+        let enabled = keepAliveEnabled
+        keepAliveLock.unlock()
+        if enabled {
+            if audioPlayer == nil || !(audioPlayer?.isPlaying ?? false) {
+                startSilentAudio()
+            }
+        }
+        applyKeepAwakeState()
     }
 
     // MARK: - Permission

@@ -32,6 +32,9 @@ const state = {
   qrTimer: null,
   qrDecoding: false,
   nativeEventBound: false,
+  blackoutOpen: false,
+  blackoutTimer: null,
+  blackoutLastTap: 0,
 };
 
 const isAndroidWebView = typeof window.mygoAndroid !== 'undefined';
@@ -128,6 +131,136 @@ function syncRangeText(days) {
   return `最近 ${days} 天（增量）`;
 }
 
+function keepAlivePlatform(st) {
+  const raw = String(st?.platform || '').toLowerCase();
+  if (raw === 'android' || raw === 'ios') return raw;
+  if (typeof window.mygoAndroid !== 'undefined') return 'android';
+  const ua = String(navigator.userAgent || '');
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+  if (/Android/i.test(ua)) return 'android';
+  return raw || 'mobile';
+}
+
+function renderKeepAliveControls(st) {
+  const ka = st?.keep_alive || {};
+  const platform = keepAlivePlatform(st);
+  const cb = $('cfgKeepAliveEnabled');
+  const awake = $('cfgKeepAwakeEnabled');
+  const idleSel = $('cfgKeepAliveIdleMinutes');
+  const desc = $('keepAliveDesc');
+  if (cb) cb.checked = Boolean(ka.enabled);
+  if (awake) awake.checked = ka.keep_awake !== false;
+  if (idleSel) {
+    const idleVal = String(Number(ka.idle_minutes ?? 30));
+    if ([...idleSel.options].some((o) => o.value === idleVal)) idleSel.value = idleVal;
+    else idleSel.value = '30';
+  }
+  if (desc) {
+    if (platform === 'android') {
+      desc.textContent = 'Android 将启动前台服务并持有网络/唤醒锁，锁屏或切后台后仍可继续响应电脑端原图请求。';
+    } else if (platform === 'ios') {
+      desc.textContent = 'iOS 将使用静音音频在后台保持连接（不打断其他音频），锁屏或切后台后仍可继续向电脑端提供原图。';
+    } else {
+      desc.textContent = '开启后切后台或锁屏仍可保持与 Hub 的连接。';
+    }
+  }
+  const batteryRow = $('batteryOptRow');
+  if (batteryRow) {
+    const show = platform === 'android' && !ka.battery_optimization_ignored;
+    batteryRow.classList.toggle('hidden', !show);
+  }
+  const statusBar = $('keepAliveStatusBar');
+  if (statusBar) {
+    let cls = '';
+    let text = '未开启';
+    if (ka.enabled) {
+      if (ka.idle_paused) {
+        cls = 'paused';
+        text = '空闲已自动暂停，回前台自动恢复';
+      } else if (ka.keep_alive_active || st?.sync?.running) {
+        cls = 'active';
+        const idleMinutes = Number(ka.idle_minutes || 0);
+        if (idleMinutes > 0) {
+          const remSec = Math.max(0, Number(ka.idle_remaining_sec || 0));
+          const remMin = Math.max(1, Math.ceil(remSec / 60));
+          text = `后台保活运行中（剩余 ${remMin} 分钟省电暂停）`;
+        } else {
+          text = '后台保活运行中（不自动关闭省电）';
+        }
+      } else {
+        text = '后台保活已开启（等待原生生效）';
+      }
+    }
+    if (ka.last_error) text += ` · ${ka.last_error}`;
+    statusBar.textContent = text;
+    statusBar.className = `keepalive-status-bar${cls ? ' ' + cls : ''}`;
+  }
+}
+
+async function saveKeepAlivePatch(patch, okMessage) {
+  try {
+    const st = await api('/_mobile/config', { method: 'PUT', body: patch });
+    if (st && typeof st === 'object') state.status = st;
+    renderStatus();
+    if (okMessage) toast(okMessage, 'success');
+  } catch (err) {
+    toast(`保存保活设置失败：${err.message}`, 'error');
+    refreshStatus(false).catch(() => {});
+  }
+}
+
+function updateBlackoutView() {
+  const clock = $('blackoutClock');
+  const status = $('blackoutStatus');
+  const now = new Date();
+  if (clock) clock.textContent = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  if (!status) return;
+  const st = state.status || {};
+  const ka = st.keep_alive || {};
+  const sync = st.sync || {};
+  if (sync.running) {
+    const total = Number(sync.missing_frames_total || 0);
+    const uploaded = Number(sync.uploaded_frames || 0);
+    status.textContent = sync.phase === 'uploading'
+      ? `正在同步 · 已上传 ${uploaded}/${total} 帧`
+      : `正在扫描相册 · 已扫描 ${Number(sync.scanned || 0)} 项`;
+  } else if (ka.enabled) {
+    if (ka.idle_paused) {
+      status.textContent = '空闲已自动暂停保活 · 回到前台自动恢复';
+    } else if (ka.keep_alive_active) {
+      status.textContent = `后台保活运行中 · ${st.device_name || '本机'} 在线`;
+    } else {
+      status.textContent = '后台保活已开启 · 等待原生生效';
+    }
+  } else {
+    status.textContent = st.configured ? '已连接 Hub · 未开启后台保活' : '尚未配对 Hub';
+  }
+}
+
+function openBlackoutMode() {
+  const overlay = $('blackoutOverlay');
+  if (!overlay) return;
+  state.blackoutOpen = true;
+  state.blackoutLastTap = 0;
+  overlay.classList.remove('hidden');
+  updateBlackoutView();
+  if (state.blackoutTimer) clearInterval(state.blackoutTimer);
+  state.blackoutTimer = setInterval(() => {
+    if (!state.blackoutOpen) return;
+    updateBlackoutView();
+  }, 1000);
+}
+
+function closeBlackoutMode() {
+  const overlay = $('blackoutOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  state.blackoutOpen = false;
+  if (state.blackoutTimer) {
+    clearInterval(state.blackoutTimer);
+    state.blackoutTimer = null;
+  }
+}
+
 function renderStatus() {
   const st = state.status;
   const configured = !!st?.configured;
@@ -193,6 +326,8 @@ function renderStatus() {
 
   const count = Number(st?.pending_deletes_count || state.pendingDeletes.length || 0);
   updateDeleteBadge(count);
+  renderKeepAliveControls(st);
+  if (state.blackoutOpen) updateBlackoutView();
 
   if (state.tab === 'gallery') {
     $('headerSub').textContent = configured ? `已配对 · ${st.device_name || '本机'}` : '本机照片与视频（未配对 Hub）';
@@ -775,6 +910,9 @@ function connectSSE() {
         const name = evt?.event;
         if (name === 'delete_intents.changed' || name === 'mobile.ack') {
           loadPendingDeletes().catch(() => {});
+        }
+        if (name === 'mobile.keepalive') {
+          refreshStatus(false).catch(() => {});
         }
       });
     }
@@ -1412,6 +1550,42 @@ function bindEvents() {
   });
   $('connPill').addEventListener('click', () => switchTab('connect'));
 
+  $('cfgKeepAliveEnabled')?.addEventListener('change', (e) => {
+    saveKeepAlivePatch({ keep_alive_enabled: Boolean(e.target.checked) }, e.target.checked ? '已开启后台保持连接' : '已关闭后台保持连接');
+  });
+  $('cfgKeepAwakeEnabled')?.addEventListener('change', (e) => {
+    saveKeepAlivePatch({ keep_awake_enabled: Boolean(e.target.checked) }, e.target.checked ? '已开启前台屏幕常亮' : '已关闭前台屏幕常亮');
+  });
+  $('cfgKeepAliveIdleMinutes')?.addEventListener('change', (e) => {
+    const minutes = Number(e.target.value);
+    saveKeepAlivePatch({ keep_alive_idle_minutes: Number.isFinite(minutes) ? minutes : 30 }, minutes > 0 ? `已设置 ${minutes} 分钟空闲后自动暂停保活` : '已设置不自动关闭保活');
+  });
+  $('batteryOptBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/_mobile/keepalive/battery-opt', { method: 'POST' });
+      if (res?.supported) toast('已请求关闭电池优化，请按系统提示允许', 'success');
+      else toast('当前平台无需设置电池优化白名单', 'info');
+      refreshStatus(false).catch(() => {});
+    } catch (err) {
+      toast(`请求电池优化白名单失败：${err.message}`, 'error');
+    }
+  });
+  $('blackoutModeBtn')?.addEventListener('click', openBlackoutMode);
+  $('blackoutExitBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeBlackoutMode();
+  });
+  $('blackoutOverlay')?.addEventListener('click', (e) => {
+    if (e.target.closest('#blackoutExitBtn')) return;
+    const now = Date.now();
+    if (now - state.blackoutLastTap < 350) {
+      state.blackoutLastTap = 0;
+      closeBlackoutMode();
+    } else {
+      state.blackoutLastTap = now;
+    }
+  });
+
   $('grantPermBtn').addEventListener('click', async () => {
     try {
       await api('/_mobile/permission', { method: 'POST' });
@@ -1538,9 +1712,20 @@ function bindEvents() {
     }
   }, 15000);
 
-  // Fallback refresh when the app returns to the foreground.
+  // App returned to foreground: notify Go bridge (double insurance with native
+  // lifecycle hooks), refresh keep-alive status and pending deletes.
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.status?.configured) {
+    if (document.hidden) return;
+    api('/_mobile/foreground', { method: 'POST' })
+      .then((st) => {
+        if (st && typeof st === 'object') {
+          state.status = st;
+          renderStatus();
+        }
+      })
+      .catch(() => {});
+    refreshStatus(false).catch(() => {});
+    if (state.status?.configured) {
       loadPendingDeletes().catch(() => {});
     }
   });
