@@ -2,10 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -204,7 +206,7 @@ func (s *Server) proxyMobileMediaStream(w http.ResponseWriter, r *http.Request, 
 	})
 	s.publish(protocol.SSEEvent{Type: "media.stream_request", SourceID: asset.SourceID, AssetID: asset.ID, Data: data})
 
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(25 * time.Second)
 	defer timer.Stop()
 	var att *streamAttachment
 	select {
@@ -251,6 +253,161 @@ func (s *Server) proxyMobileMediaStream(w http.ResponseWriter, r *http.Request, 
 	if ctype == "" {
 		ctype = fallbackContentType(asset)
 	}
+	rangePresent := r.Header.Get("Range") != "" || status == http.StatusPartialContent
+
+	// For browser-incompatible images (HEIC/HEIF/RAW) without raw=1/Range,
+	// peek the first bytes to sniff HEIF magic, then transcode to JPEG.
+	// Other requests keep the original direct streaming path untouched.
+	var prefix []byte
+	prefixEOF := false
+	var prefixReadErr error
+	potentialTranscode := asset != nil && asset.MediaType == protocol.MediaTypeImage &&
+		r.URL.Query().Get("raw") != "1" && r.Header.Get("Range") == "" &&
+		r.Method != http.MethodHead && att.pr != nil
+	if potentialTranscode {
+		buf := make([]byte, 64)
+		n, er := att.pr.Read(buf)
+		if n > 0 {
+			prefix = append([]byte(nil), buf[:n]...)
+		}
+		if er != nil {
+			prefixEOF = true
+			if er != io.EOF && er != io.ErrClosedPipe {
+				prefixReadErr = er
+			}
+		}
+	}
+	needTranscode := potentialTranscode && shouldTranscodeImage(r, asset, ctype, prefix)
+	if needTranscode {
+		const maxTranscodeInput = int64(64 << 20)
+		inExt := safeTranscodeInputExt(asset.Filename)
+		if inExt == ".img" && isHEIFMagic(prefix) {
+			inExt = ".heic"
+		}
+		tmp, terr := os.CreateTemp("", "md-mobile-stream-*"+inExt)
+		if terr != nil {
+			_ = att.pr.Close()
+			writeError(w, http.StatusBadGateway, "无法读取手机原图流", "mobile_stream_error")
+			return
+		}
+		tmpPath := tmp.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		readDone := make(chan struct{})
+		go func() {
+			select {
+			case <-r.Context().Done():
+				_ = att.pr.Close()
+			case <-readDone:
+			}
+		}()
+		closeReadDone := sync.OnceFunc(func() { close(readDone) })
+		defer closeReadDone()
+		tooLarge := false
+		var written int64
+		writeChunk := func(b []byte) error {
+			if len(b) == 0 {
+				return nil
+			}
+			if int64(len(b)) > maxTranscodeInput-written {
+				tooLarge = true
+				return errors.New("stream too large")
+			}
+			n, err := tmp.Write(b)
+			written += int64(n)
+			return err
+		}
+		if prefixReadErr != nil {
+			closeReadDone()
+			_ = tmp.Close()
+			_ = att.pr.Close()
+			writeError(w, http.StatusBadGateway, "读取手机原图流失败", "mobile_stream_error")
+			return
+		}
+		if werr := writeChunk(prefix); werr != nil {
+			closeReadDone()
+			_ = tmp.Close()
+			_ = att.pr.Close()
+			if tooLarge {
+				writeError(w, http.StatusBadGateway, "手机原图超过 64MB 转码上限", "mobile_stream_error")
+			} else {
+				writeError(w, http.StatusBadGateway, "保存手机原图临时文件失败", "mobile_stream_error")
+			}
+			return
+		}
+		if !prefixEOF {
+			buf := make([]byte, 32*1024)
+			for {
+				n, er := att.pr.Read(buf)
+				if n > 0 {
+					if werr := writeChunk(buf[:n]); werr != nil {
+						closeReadDone()
+						_ = tmp.Close()
+						_ = att.pr.Close()
+						s.cancelMobileStream(streamID, asset.SourceID)
+						if tooLarge {
+							writeError(w, http.StatusBadGateway, "手机原图超过 64MB 转码上限", "mobile_stream_error")
+						} else {
+							writeError(w, http.StatusBadGateway, "保存手机原图临时文件失败", "mobile_stream_error")
+						}
+						return
+					}
+				}
+				if er != nil {
+					if r.Context().Err() != nil {
+						closeReadDone()
+						_ = tmp.Close()
+						_ = att.pr.Close()
+						s.cancelMobileStream(streamID, asset.SourceID)
+						return
+					}
+					if er != io.EOF && er != io.ErrClosedPipe {
+						closeReadDone()
+						_ = tmp.Close()
+						_ = att.pr.Close()
+						writeError(w, http.StatusBadGateway, "读取手机原图流失败", "mobile_stream_error")
+						return
+					}
+					break
+				}
+			}
+		}
+		closeReadDone()
+		_ = att.pr.Close()
+		_ = tmp.Close()
+		if r.Context().Err() != nil {
+			s.cancelMobileStream(streamID, asset.SourceID)
+			return
+		}
+		if data, e := s.transcodeImageFile(r.Context(), tmpPath); e == nil && len(data) > 0 {
+			writeTranscodedJPEGResponse(w, r, asset, data)
+			return
+		}
+		// Transcode failed: fall back to streaming the original bytes intact
+		// instead of returning an empty/truncated response.
+		fallback, e := os.Open(tmpPath)
+		if e != nil {
+			writeError(w, http.StatusBadGateway, "手机原图不可用", "mobile_stream_error")
+			return
+		}
+		defer fallback.Close()
+		w.Header().Set("Content-Type", ctype)
+		w.Header().Set("Accept-Ranges", "bytes")
+		if st, serr := fallback.Stat(); serr == nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+		} else if hdrs.ContentLength >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(hdrs.ContentLength, 10))
+		}
+		if asset != nil && asset.Fingerprint != "" {
+			w.Header().Set("ETag", fmt.Sprintf("\"%s\"", asset.Fingerprint))
+		}
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.Copy(w, fallback)
+		}
+		return
+	}
+
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Accept-Ranges", "bytes")
 	if hdrs.ContentRange != "" {
@@ -259,11 +416,10 @@ func (s *Server) proxyMobileMediaStream(w http.ResponseWriter, r *http.Request, 
 	if hdrs.ContentLength >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(hdrs.ContentLength, 10))
 	}
-	if asset.Fingerprint != "" {
+	if asset != nil && asset.Fingerprint != "" {
 		w.Header().Set("ETag", fmt.Sprintf("\"%s\"", asset.Fingerprint))
 	}
-	rangePresent := r.Header.Get("Range") != "" || status == http.StatusPartialContent
-	if !rangePresent && status == http.StatusOK && asset.MediaType == protocol.MediaTypeImage {
+	if !rangePresent && status == http.StatusOK && asset != nil && asset.MediaType == protocol.MediaTypeImage {
 		w.Header().Set("Cache-Control", "private, max-age=300")
 	} else {
 		w.Header().Set("Cache-Control", "private, max-age=60")
@@ -287,22 +443,35 @@ func (s *Server) proxyMobileMediaStream(w http.ResponseWriter, r *http.Request, 
 	buf := make([]byte, 32*1024)
 	flusher, _ := w.(http.Flusher)
 	var copyErr error
-	for {
-		n, er := att.pr.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				copyErr = werr
+	writeBody := func(chunk []byte) bool {
+		if len(chunk) == 0 {
+			return true
+		}
+		if _, werr := w.Write(chunk); werr != nil {
+			copyErr = werr
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+	if len(prefix) > 0 && !writeBody(prefix) {
+		// copyErr already recorded
+	} else if prefixReadErr != nil {
+		copyErr = prefixReadErr
+	} else if !prefixEOF {
+		for {
+			n, er := att.pr.Read(buf)
+			if n > 0 && !writeBody(buf[:n]) {
 				break
 			}
-			if flusher != nil {
-				flusher.Flush()
+			if er != nil {
+				if er != io.EOF && er != io.ErrClosedPipe {
+					copyErr = er
+				}
+				break
 			}
-		}
-		if er != nil {
-			if er != io.EOF && er != io.ErrClosedPipe {
-				copyErr = er
-			}
-			break
 		}
 	}
 	close(copyDone)

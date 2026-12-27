@@ -257,6 +257,14 @@ var loopbackStreamClient = &http.Client{
 	},
 }
 
+func (b *Bridge) invalidateMediaServer(ep MediaStreamEndpoint) {
+	b.mediaEndpointMu.Lock()
+	if b.mediaEndpoint != nil && *b.mediaEndpoint == ep {
+		b.mediaEndpoint = nil
+	}
+	b.mediaEndpointMu.Unlock()
+}
+
 func (b *Bridge) ensureMediaServer(ctx context.Context) (MediaStreamEndpoint, error) {
 	b.mediaEndpointMu.Lock()
 	defer b.mediaEndpointMu.Unlock()
@@ -268,6 +276,34 @@ func (b *Bridge) ensureMediaServer(ctx context.Context) (MediaStreamEndpoint, er
 		return MediaStreamEndpoint{}, errors.New("当前手机端不支持原媒体流服务")
 	}
 	ep, err := provider.StartMediaServer(ctx)
+	if err != nil {
+		return MediaStreamEndpoint{}, err
+	}
+	if strings.TrimSpace(ep.BaseURL) == "" || strings.TrimSpace(ep.Token) == "" {
+		return MediaStreamEndpoint{}, errors.New("原生媒体流服务返回了无效地址")
+	}
+	b.mediaEndpoint = &ep
+	return ep, nil
+}
+
+func (b *Bridge) restartMediaServer(ctx context.Context, stale MediaStreamEndpoint) (MediaStreamEndpoint, error) {
+	b.mediaEndpointMu.Lock()
+	defer b.mediaEndpointMu.Unlock()
+	if b.mediaEndpoint != nil && *b.mediaEndpoint != stale {
+		return *b.mediaEndpoint, nil
+	}
+	b.mediaEndpoint = nil
+	var (
+		ep  MediaStreamEndpoint
+		err error
+	)
+	if restarter, ok := b.lib.(MediaStreamRestarter); ok {
+		ep, err = restarter.RestartMediaServer(ctx)
+	} else if provider, ok := b.lib.(MediaStreamProvider); ok {
+		ep, err = provider.StartMediaServer(ctx)
+	} else {
+		return MediaStreamEndpoint{}, errors.New("当前手机端不支持原媒体流服务")
+	}
 	if err != nil {
 		return MediaStreamEndpoint{}, err
 	}
@@ -376,21 +412,32 @@ func (b *Bridge) runMediaStream(ctx context.Context, cfg Config, req mediaStream
 		fail(err.Error())
 		return
 	}
-	localURL := strings.TrimRight(endpoint.BaseURL, "/") + "/media?localId=" + url.QueryEscape(req.AssetKey)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method != http.MethodHead {
 		method = http.MethodGet
 	}
-	localReq, err := http.NewRequestWithContext(ctx, method, localURL, nil)
-	if err != nil {
-		fail(err.Error())
-		return
+	doLocal := func(ep MediaStreamEndpoint) (*http.Response, error) {
+		localURL := strings.TrimRight(ep.BaseURL, "/") + "/media?localId=" + url.QueryEscape(req.AssetKey)
+		localReq, err := http.NewRequestWithContext(ctx, method, localURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		localReq.Header.Set("X-Stream-Token", ep.Token)
+		if req.Range != "" {
+			localReq.Header.Set("Range", req.Range)
+		}
+		return loopbackStreamClient.Do(localReq)
 	}
-	localReq.Header.Set("X-Stream-Token", endpoint.Token)
-	if req.Range != "" {
-		localReq.Header.Set("Range", req.Range)
+	localResp, err := doLocal(endpoint)
+	if err != nil && ctx.Err() == nil {
+		// The iOS host can reclaim the loopback listening socket while the app
+		// is suspended. Force the native plugin to rebind a fresh port once
+		// before retrying so we never get handed back the same defunct socket.
+		if retryEP, retryErr := b.restartMediaServer(ctx, endpoint); retryErr == nil {
+			endpoint = retryEP
+			localResp, err = doLocal(endpoint)
+		}
 	}
-	localResp, err := loopbackStreamClient.Do(localReq)
 	if err != nil {
 		fail(err.Error())
 		return

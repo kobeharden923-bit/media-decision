@@ -106,6 +106,13 @@ type MediaStreamProvider interface {
 	StartMediaServer(ctx context.Context) (MediaStreamEndpoint, error)
 }
 
+// MediaStreamRestarter is an optional PhotoLibrary extension that forces the
+// native plugin to tear down a potentially reclaimed loopback socket and bind
+// a fresh listening port before retrying a failed local stream request.
+type MediaStreamRestarter interface {
+	RestartMediaServer(ctx context.Context) (MediaStreamEndpoint, error)
+}
+
 // NativeDeviceInfo describes the phone's native model identity.
 type NativeDeviceInfo struct {
 	Name         string `json:"name"`

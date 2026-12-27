@@ -34,6 +34,7 @@ type Library struct {
 var _ bridge.PhotoLibrary = (*Library)(nil)
 var _ bridge.AlbumLister = (*Library)(nil)
 var _ bridge.MediaStreamProvider = (*Library)(nil)
+var _ bridge.MediaStreamRestarter = (*Library)(nil)
 var _ bridge.DeviceInfoProvider = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
@@ -314,12 +315,27 @@ func (l *Library) DeviceInfo(ctx context.Context) (bridge.NativeDeviceInfo, erro
 // StartMediaServer asks the native plugin to start (or reuse) its local
 // 127.0.0.1 token-protected original media streaming HTTP server.
 func (l *Library) StartMediaServer(ctx context.Context) (bridge.MediaStreamEndpoint, error) {
+	return l.startMediaServer(ctx, false)
+}
+
+// RestartMediaServer asks the native plugin to close any existing loopback
+// media server socket and bind a fresh listening port.
+func (l *Library) RestartMediaServer(ctx context.Context) (bridge.MediaStreamEndpoint, error) {
+	return l.startMediaServer(ctx, true)
+}
+
+// StartMediaServerArgs are the optional JSON arguments for startMediaServer.
+type StartMediaServerArgs struct {
+	ForceRestart bool `json:"forceRestart,omitempty"`
+}
+
+func (l *Library) startMediaServer(ctx context.Context, forceRestart bool) (bridge.MediaStreamEndpoint, error) {
 	caller, err := l.c()
 	if err != nil {
 		return bridge.MediaStreamEndpoint{}, err
 	}
 	var resp StartMediaServerResponse
-	if err := caller.Call(ctx, "startMediaServer", RequestArgs{}, &resp); err != nil {
+	if err := caller.Call(ctx, "startMediaServer", StartMediaServerArgs{ForceRestart: forceRestart}, &resp); err != nil {
 		return bridge.MediaStreamEndpoint{}, err
 	}
 	if strings.TrimSpace(resp.BaseURL) == "" || strings.TrimSpace(resp.Token) == "" {

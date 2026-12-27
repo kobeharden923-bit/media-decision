@@ -10,6 +10,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     private var mediaServerSocket: Int32 = -1
     private var mediaServerPort: UInt16 = 0
     private var mediaStreamToken: String = ""
+    private var mediaServerAlive: Bool = false
     private let mediaStreamQueue = DispatchQueue(label: "dev.mygo.photolib.media-stream", attributes: .concurrent)
 
     // MARK: - Argument helpers
@@ -42,7 +43,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         case "getFrames":
             getFrames(args, reply)
         case "startMediaServer":
-            startMediaServer(reply)
+            startMediaServer(args, reply)
         case "trashAssets":
             trashAssets(args, reply)
         default:
@@ -396,6 +397,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         case "png": return "image/png"
         case "webp": return "image/webp"
         case "heic": return "image/heic"
+        case "heif": return "image/heif"
         default: return mediaType == "video" ? "video/mp4" : "image/jpeg"
         }
     }
@@ -436,6 +438,55 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     private func sendRangeNotSatisfiable(_ fd: Int32, totalSize: Int64) {
         let response = "HTTP/1.1 416 Range Not Satisfiable\r\nAccess-Control-Allow-Origin: *\r\nContent-Range: bytes */\(totalSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         _ = sendString(fd, response)
+    }
+
+    private func mimeTypeForUTI(_ uti: String?, filename: String, mediaType: String) -> String {
+        let u = (uti ?? "").lowercased()
+        switch u {
+        case "public.heic", "public.heif", "public.heic.sequence", "public.heif.sequence":
+            return "image/heic"
+        case "public.png":
+            return "image/png"
+        case "public.jpeg", "public.jpg":
+            return "image/jpeg"
+        case "public.tiff":
+            return "image/tiff"
+        case "com.compuserve.gif":
+            return "image/gif"
+        case "org.webmproject.webp", "public.webp":
+            return "image/webp"
+        default:
+            return mediaMimeType(filename: filename, mediaType: mediaType)
+        }
+    }
+
+    private func sendImageDataResponse(_ fd: Int32, data: Data, mime: String, rangeHeader: String, method: String) {
+        let total = Int64(data.count)
+        if total <= 0 {
+            sendEmptyError(fd, 502, "Bad Gateway")
+            return
+        }
+        let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
+        if !rangeHeader.isEmpty && range == nil {
+            sendRangeNotSatisfiable(fd, totalSize: total)
+            return
+        }
+        let start = range?.0 ?? 0
+        let end = range?.1 ?? (total - 1)
+        let contentLen = end - start + 1
+        let status = range != nil ? 206 : 200
+        var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
+        head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+        if status == 206 {
+            head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        if !sendString(fd, head) { return }
+        if method == "HEAD" { return }
+        let lower = Int(start)
+        let upper = Int(end) + 1
+        if lower < 0 || upper > data.count || lower >= upper { return }
+        _ = sendAll(fd, data.subdata(in: lower..<upper))
     }
 
     private func parseSwiftRangeHeader(_ header: String, totalSize: Int64) -> (Int64, Int64)? {
@@ -493,14 +544,21 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         return (String(parts[0]).uppercased(), String(parts[1]), headers)
     }
 
-    private func startMediaServer(_ reply: @escaping PluginReply) {
+    private func startMediaServer(_ args: [String: Any], _ reply: @escaping PluginReply) {
+        let forceRestart = (args["forceRestart"] as? Bool) ?? ((args["forceRestart"] as? NSNumber)?.boolValue ?? false)
         mediaServerLock.lock()
-        if mediaServerSocket >= 0 {
+        if !forceRestart && mediaServerAlive && mediaServerSocket >= 0 && mediaServerPort > 0 {
             let ep = ["baseUrl": "http://127.0.0.1:\(mediaServerPort)", "token": mediaStreamToken]
             mediaServerLock.unlock()
             reply(.success(ep))
             return
         }
+        if mediaServerSocket >= 0 {
+            close(mediaServerSocket)
+        }
+        mediaServerSocket = -1
+        mediaServerPort = 0
+        mediaServerAlive = false
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             mediaServerLock.unlock()
@@ -549,6 +607,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         mediaServerSocket = fd
         mediaServerPort = port
         mediaStreamToken = token
+        mediaServerAlive = true
         mediaServerLock.unlock()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -570,6 +629,16 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                     self?.handleMediaStreamClient(cfd, token: token)
                 }
             }
+            guard let self = self else { return }
+            self.mediaServerLock.lock()
+            if self.mediaServerSocket == fd {
+                close(fd)
+                self.mediaServerSocket = -1
+                self.mediaServerPort = 0
+                self.mediaStreamToken = ""
+                self.mediaServerAlive = false
+            }
+            self.mediaServerLock.unlock()
         }
         reply(.success(["baseUrl": "http://127.0.0.1:\(port)", "token": token]))
     }
@@ -608,9 +677,52 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         let rangeHeader = req.headers["range"] ?? ""
         let isVideo = asset.mediaType == .video
 
+        if !isVideo {
+            let imgOpts = PHImageRequestOptions()
+            imgOpts.isNetworkAccessAllowed = true
+            imgOpts.version = .current
+            imgOpts.deliveryMode = .highQualityFormat
+            imgOpts.isSynchronous = false
+            let sem = DispatchSemaphore(value: 0)
+            let resultLock = NSLock()
+            var completed = false
+            var imageData: Data?
+            var imageUTI: String?
+            let _ = PHImageManager.default().requestImageDataAndOrientation(
+                for: asset,
+                options: imgOpts
+            ) { data, dataUTI, _, info in
+                if let degraded = info?[PHImageResultIsDegradedKey] as? Bool, degraded {
+                    return
+                }
+                resultLock.lock()
+                if completed {
+                    resultLock.unlock()
+                    return
+                }
+                completed = true
+                imageData = data
+                imageUTI = dataUTI
+                resultLock.unlock()
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 22)
+            resultLock.lock()
+            let fetchedData = imageData
+            let fetchedUTI = imageUTI
+            resultLock.unlock()
+            if let fullData = fetchedData, !fullData.isEmpty {
+                let resourcesForImage = PHAssetResource.assetResources(for: asset)
+                let resFilename = resourcesForImage.first?.originalFilename ?? ""
+                let mime = self.mimeTypeForUTI(fetchedUTI, filename: resFilename, mediaType: "image")
+                self.sendImageDataResponse(fd, data: fullData, mime: mime, rangeHeader: rangeHeader, method: req.method)
+                return
+            }
+        }
+
         if isVideo {
             let options = PHVideoRequestOptions()
-            options.isNetworkAccessAllowed = false
+            options.isNetworkAccessAllowed = true
             options.version = .current
             let sem = DispatchSemaphore(value: 0)
             var localURL: URL?
@@ -620,7 +732,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 }
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 10)
+            _ = sem.wait(timeout: .now() + 22)
             if let url = localURL, let handle = try? FileHandle(forReadingFrom: url) {
                 defer { try? handle.close() }
                 let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
@@ -661,7 +773,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         }
 
         let resources = PHAssetResource.assetResources(for: asset)
-        let preferred: [PHAssetResourceType] = isVideo ? [.video, .fullSizeVideo] : [.photo, .fullSizePhoto]
+        let preferred: [PHAssetResourceType] = isVideo ? [.video, .fullSizeVideo] : [.fullSizePhoto, .photo]
         guard let resource = preferred.compactMap({ type in resources.first(where: { $0.type == type }) }).first ?? resources.first else {
             sendEmptyError(fd, 404, "No Resource")
             return
@@ -672,22 +784,84 @@ final class PhotoLibraryPlugin: MyGoPlugin {
         let total = resourceFileSize(resource)
         let manager = PHAssetResourceManager.default()
         let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = false
+        options.isNetworkAccessAllowed = true
 
-        // Unknown resource size with no Range: stream without Content-Length
-        // until completion closes the socket.
-        if total <= 0 && rangeHeader.isEmpty {
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-            if !sendString(fd, head) { return }
-            if req.method == "HEAD" { return }
-            closeInCompletion = true
-            var requestID: PHAssetResourceDataRequestID?
-            var cancelNeeded = false
-            let rid = manager.requestData(
-                for: resource,
-                options: options,
-                dataReceivedHandler: { data in
-                    if data.isEmpty { return }
+        if req.method == "HEAD" {
+            if total <= 0 && rangeHeader.isEmpty {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                _ = sendString(fd, head)
+                return
+            }
+            let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
+            if !rangeHeader.isEmpty && (range == nil || total <= 0) {
+                sendRangeNotSatisfiable(fd, totalSize: total)
+                return
+            }
+            let start = range?.0 ?? 0
+            let end = range?.1 ?? max(0, total - 1)
+            let contentLen = total > 0 ? end - start + 1 : 0
+            let status = range != nil ? 206 : 200
+            var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
+            head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+            if status == 206 {
+                head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+            }
+            head += "Connection: close\r\n\r\n"
+            _ = sendString(fd, head)
+            return
+        }
+
+        if !rangeHeader.isEmpty {
+            let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
+            if range == nil || total <= 0 {
+                sendRangeNotSatisfiable(fd, totalSize: total)
+                return
+            }
+        }
+        let hasTotal = total > 0
+        let parsedRange = hasTotal ? parseSwiftRangeHeader(rangeHeader, totalSize: total) : nil
+        let start = parsedRange?.0 ?? 0
+        let end = parsedRange?.1 ?? (hasTotal ? total - 1 : 0)
+        let contentLen = hasTotal ? (end - start + 1) : 0
+        let useRange = parsedRange != nil
+
+        func fallbackHead() -> String {
+            if !hasTotal {
+                return "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            }
+            let status = useRange ? 206 : 200
+            var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
+            head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
+            if status == 206 {
+                head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+            }
+            head += "Connection: close\r\n\r\n"
+            return head
+        }
+
+        closeInCompletion = true
+        var headersSent = false
+        var offset: Int64 = 0
+        var sent: Int64 = 0
+        var requestID: PHAssetResourceDataRequestID?
+        var cancelNeeded = false
+        let rid = manager.requestData(
+            for: resource,
+            options: options,
+            dataReceivedHandler: { data in
+                if data.isEmpty { return }
+                if !headersSent {
+                    headersSent = true
+                    if !self.sendString(fd, fallbackHead()) {
+                        if let id = requestID {
+                            manager.cancelDataRequest(id)
+                        } else {
+                            cancelNeeded = true
+                        }
+                        return
+                    }
+                }
+                if !hasTotal {
                     if !self.sendAll(fd, data) {
                         if let id = requestID {
                             manager.cancelDataRequest(id)
@@ -695,45 +869,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                             cancelNeeded = true
                         }
                     }
-                },
-                completionHandler: { _ in
-                    close(fd)
+                    return
                 }
-            )
-            requestID = rid
-            if cancelNeeded {
-                manager.cancelDataRequest(rid)
-            }
-            return
-        }
-
-        let range = parseSwiftRangeHeader(rangeHeader, totalSize: total)
-        if !rangeHeader.isEmpty && (range == nil || total <= 0) {
-            sendRangeNotSatisfiable(fd, totalSize: total)
-            return
-        }
-        let start = range?.0 ?? 0
-        let end = range?.1 ?? max(0, total - 1)
-        let contentLen = total > 0 ? end - start + 1 : 0
-        let status = range != nil ? 206 : 200
-        var head = "HTTP/1.1 \(status == 206 ? "206 Partial Content" : "200 OK")\r\n"
-        head += "Content-Type: \(mime)\r\nAccess-Control-Allow-Origin: *\r\nAccept-Ranges: bytes\r\nContent-Length: \(contentLen)\r\n"
-        if status == 206 {
-            head += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
-        }
-        head += "Connection: close\r\n\r\n"
-        if !sendString(fd, head) { return }
-        if req.method == "HEAD" || contentLen <= 0 { return }
-
-        var offset: Int64 = 0
-        var sent: Int64 = 0
-        var requestID: PHAssetResourceDataRequestID?
-        var cancelNeeded = false
-        closeInCompletion = true
-        let rid = manager.requestData(
-            for: resource,
-            options: options,
-            dataReceivedHandler: { data in
                 if sent >= contentLen {
                     if let id = requestID {
                         manager.cancelDataRequest(id)
@@ -769,6 +906,9 @@ final class PhotoLibraryPlugin: MyGoPlugin {
                 }
             },
             completionHandler: { _ in
+                if !headersSent {
+                    self.sendEmptyError(fd, 502, "Bad Gateway")
+                }
                 close(fd)
             }
         )

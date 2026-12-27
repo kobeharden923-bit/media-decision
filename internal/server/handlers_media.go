@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"media-decision/internal/protocol"
 	"mime"
@@ -225,6 +226,19 @@ func (s *Server) handleAssetMedia(w http.ResponseWriter, r *http.Request) {
 	ctype := mime.TypeByExtension(strings.ToLower(filepath.Ext(abs)))
 	if ctype == "" {
 		ctype = "application/octet-stream"
+	}
+	var sniff [32]byte
+	n, _ := f.Read(sniff[:])
+	_, _ = f.Seek(0, 0)
+	header := sniff[:n]
+	if shouldTranscodeImage(r, asset, ctype, header) {
+		if data, terr := s.transcodeImageFile(r.Context(), abs); terr == nil && len(data) > 0 {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "private, max-age=300")
+			outName := strings.TrimSuffix(asset.Filename, filepath.Ext(asset.Filename)) + ".jpg"
+			http.ServeContent(w, r, outName, st.ModTime(), bytes.NewReader(data))
+			return
+		}
 	}
 	w.Header().Set("Content-Type", ctype)
 	http.ServeContent(w, r, asset.Filename, st.ModTime(), f)

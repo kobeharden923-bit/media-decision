@@ -2818,3 +2818,97 @@ func TestQRDecodeJSONBase64MultipartAndErrors(t *testing.T) {
 	h.proxy.ServeHTTP(rec, req)
 	checkDecoded("multipart", rec)
 }
+
+func TestMobileStreamingRecoversDeadLoopbackEndpoint(t *testing.T) {
+	now := time.Now().Unix()
+	image := NativeAsset{LocalID: "image:401", Filename: "RECOVER.JPG", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 10}
+	h := newHarness(t, DefaultConfig(), []NativeAsset{image}, nil)
+	defer h.lib.Close()
+	recoverBytes := []byte("RECOVERABLE-IMAGE-" + strings.Repeat("r", 200))
+	h.lib.SetMediaData("image:401", recoverBytes, "image/jpeg")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan HubEvent, 256)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+	h.b.StartEventLoop(ctx)
+	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "initial connected")
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	srcID := h.b.Config().SourceID
+	if srcID == "" {
+		t.Fatal("SourceID not persisted after sync")
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/sources", nil, "secret-token")
+		var sources []mp.Source
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &sources) != nil {
+			return false
+		}
+		for _, s := range sources {
+			if s.ID == srcID {
+				return s.Online
+			}
+		}
+		return false
+	}, "Hub source online via mobile SSE")
+	rec := callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&page_size=20", nil, "secret-token")
+	if rec.Code != 200 {
+		t.Fatalf("list assets: %s", rec.Body.String())
+	}
+	var page mp.AssetPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	var imageID int64
+	for _, a := range page.Items {
+		if a.AssetKey == "image:401" {
+			imageID = a.ID
+		}
+	}
+	if imageID == 0 {
+		t.Fatalf("missing image asset ID: %+v", page.Items)
+	}
+
+	// First request lazily starts the loopback media server and caches its endpoint.
+	first := callHubMedia(t, h.env.Handler, http.MethodGet, fmt.Sprintf("/api/v1/assets/%d/media", imageID), "secret-token", nil)
+	if first.Code != 200 || !bytes.Equal(first.Body.Bytes(), recoverBytes) {
+		t.Fatalf("first media stream failed: code=%d body=%s", first.Code, first.Body.String())
+	}
+	h.b.mediaEndpointMu.Lock()
+	oldEp := *h.b.mediaEndpoint
+	h.b.mediaEndpointMu.Unlock()
+	if oldEp.BaseURL == "" || oldEp.Token == "" {
+		t.Fatalf("expected cached media endpoint after first stream: %+v", oldEp)
+	}
+
+	// Simulate iOS suspending the app and reclaiming the POSIX listening socket:
+	// the mock server is closed (and its stale endpoint forgotten by the native
+	// provider), while the Go Bridge still caches the old dead endpoint.
+	h.lib.Close()
+
+	// Next request must detect connection failure, invalidate the stale endpoint,
+	// call StartMediaServer to rebind a fresh port, and retry successfully.
+	second := callHubMedia(t, h.env.Handler, http.MethodGet, fmt.Sprintf("/api/v1/assets/%d/media", imageID), "secret-token", nil)
+	if second.Code != 200 {
+		t.Fatalf("stream after dead loopback endpoint failed: code=%d body=%s", second.Code, second.Body.String())
+	}
+	if !bytes.Equal(second.Body.Bytes(), recoverBytes) {
+		t.Fatalf("recovered stream body mismatch len=%d want=%d", second.Body.Len(), len(recoverBytes))
+	}
+	h.b.mediaEndpointMu.Lock()
+	newEp := *h.b.mediaEndpoint
+	h.b.mediaEndpointMu.Unlock()
+	if newEp.BaseURL == "" || newEp.Token == "" {
+		t.Fatalf("expected refreshed cached endpoint: %+v", newEp)
+	}
+	if newEp == oldEp {
+		t.Fatalf("expected new StartMediaServer endpoint after invalidate, still %+v", newEp)
+	}
+}

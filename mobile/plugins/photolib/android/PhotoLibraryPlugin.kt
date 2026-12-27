@@ -107,7 +107,7 @@ class PhotoLibraryPlugin : MyGoPlugin {
             "listAlbums" -> listAlbums(reply)
             "scanAssets" -> scanAssets(args, reply)
             "getFrames" -> getFrames(args, reply)
-            "startMediaServer" -> startMediaServer(reply)
+            "startMediaServer" -> startMediaServer(args, reply)
             "trashAssets" -> trashAssets(args, reply)
             else -> reply.failure(PluginFailure("NoMethod", method))
         }
@@ -577,11 +577,20 @@ class PhotoLibraryPlugin : MyGoPlugin {
 
     // MARK: - Local loopback original media streaming server
 
-    private fun startMediaServer(reply: PluginReply) {
+    private fun startMediaServer(args: JSONObject, reply: PluginReply) {
+        val forceRestart = args.optBoolean("forceRestart", false)
         synchronized(streamLock) {
-            mediaServerEndpoint?.let {
-                reply.success(it)
-                return
+            val existingSocket = mediaServerSocket
+            if (!forceRestart && existingSocket != null && !existingSocket.isClosed) {
+                mediaServerEndpoint?.let {
+                    reply.success(it)
+                    return
+                }
+            }
+            if (existingSocket != null) {
+                try { existingSocket.close() } catch (_: Exception) {}
+                mediaServerSocket = null
+                mediaServerEndpoint = null
             }
             try {
                 val server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))

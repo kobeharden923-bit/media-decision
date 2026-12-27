@@ -26,14 +26,15 @@ import (
 
 // Server holds all dependencies for the Decision Hub HTTP API.
 type Server struct {
-	Store         *store.Store
-	Previewer     *media.Previewer
-	Quarantine    quarantine.Manager
-	Broker        *jobs.Broker
-	Runner        *jobs.Runner
-	VisionIndexer *vision.Indexer
-	Embedder      embed.Embedder
-	EmbedIndexer  *embed.Indexer
+	Store           *store.Store
+	Previewer       *media.Previewer
+	Quarantine      quarantine.Manager
+	Broker          *jobs.Broker
+	Runner          *jobs.Runner
+	VisionIndexer   *vision.Indexer
+	Embedder        embed.Embedder
+	EmbedIndexer    *embed.Indexer
+	ImageTranscoder ImageTranscodeFunc
 
 	MagpieBase  string
 	MagpieToken string

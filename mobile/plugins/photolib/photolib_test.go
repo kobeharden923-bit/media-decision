@@ -256,6 +256,19 @@ func TestStartMediaServerCallMapping(t *testing.T) {
 	if len(mc.calls) != 1 || mc.calls[0].Method != "startMediaServer" {
 		t.Fatalf("unexpected calls: %+v", mc.calls)
 	}
+	if _, ok := mc.calls[0].Args["forceRestart"]; ok {
+		t.Fatalf("StartMediaServer should not pass forceRestart: %+v", mc.calls[0].Args)
+	}
+	restarted, err := lib.RestartMediaServer(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.BaseURL != "http://127.0.0.1:43210" || restarted.Token != "abc123" {
+		t.Fatalf("restartMediaServer result mismatch: %+v", restarted)
+	}
+	if len(mc.calls) != 2 || mc.calls[1].Args["forceRestart"] != true {
+		t.Fatalf("RestartMediaServer should pass forceRestart=true: %+v", mc.calls)
+	}
 	incomplete := &mockCaller{replies: map[string]any{"startMediaServer": map[string]any{"baseUrl": "", "token": "x"}}}
 	if _, err := NewWithCaller(incomplete).StartMediaServer(context.Background()); err == nil {
 		t.Fatal("incomplete endpoint should error")

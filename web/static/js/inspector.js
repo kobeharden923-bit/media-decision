@@ -10,6 +10,7 @@ let streamImageFailed = false;
 let videoFailed = false;
 let overrideBusy = false;
 let overriddenInPreview = false;
+let mediaRetryToken = '';
 
 function $id(id) {
   return document.getElementById(id);
@@ -57,19 +58,23 @@ function clearSlideshowTimer() {
 }
 
 function imageMediaSrc(asset) {
+  const bust = mediaRetryToken ? `&_r=${encodeURIComponent(mediaRetryToken)}` : '';
   if (isMobileAsset(asset)) {
     const v = encodeURIComponent(asset.fingerprint || asset.preview_key || '1');
-    return withToken(`/api/v1/assets/${asset.id}/media?v=${v}`);
+    return withToken(`/api/v1/assets/${asset.id}/media?v=${v}${bust}`);
   }
-  return withToken(`/api/v1/assets/${asset.id}/media`);
+  const localBust = mediaRetryToken ? `?_r=${encodeURIComponent(mediaRetryToken)}` : '';
+  return withToken(`/api/v1/assets/${asset.id}/media${localBust}`);
 }
 
 function videoSrcFor(asset) {
+  const bust = mediaRetryToken ? `&_r=${encodeURIComponent(mediaRetryToken)}` : '';
   if (isMobileAsset(asset)) {
     const v = encodeURIComponent(asset.fingerprint || asset.preview_key || '1');
-    return withToken(`/api/v1/assets/${asset.id}/media?v=${v}`);
+    return withToken(`/api/v1/assets/${asset.id}/media?v=${v}${bust}`);
   }
-  return withToken(`/api/v1/assets/${asset.id}/media`);
+  const localBust = mediaRetryToken ? `?_r=${encodeURIComponent(mediaRetryToken)}` : '';
+  return withToken(`/api/v1/assets/${asset.id}/media${localBust}`);
 }
 
 function framePreviewSrc(asset, frames) {
@@ -348,8 +353,11 @@ function renderPreviewStage(asset) {
       const hint = mobile && !streamable
         ? '当前显示预览图 · 打开手机 App（同一局域网）可查看高清原图'
         : '原图加载失败 · 已回退显示预览图';
+      const retryBtn = streamImageFailed
+        ? '<button class="btn btn-mini preview-retry-btn" data-preview-retry-media type="button">重试原图</button>'
+        : '';
       html = `<img class="preview-image preview-fallback-image" src="${escapeHtml(fallback)}" alt="${escapeHtml(asset.filename || '预览图')}">
-        <div class="stream-status-hint">${escapeHtml(hint)}</div>`;
+        <div class="stream-status-hint"><span>${escapeHtml(hint)}</span>${retryBtn}</div>`;
     } else {
       html = `<img id="previewImage" class="preview-image" src="${imageMediaSrc(asset)}" alt="${escapeHtml(asset.filename || '预览图')}" data-asset-id="${asset.id}">`;
     }
@@ -442,6 +450,7 @@ export async function loadPreviewAsset(id) {
   state.inspectorPreviewOverride = false;
   state.inspectorPreviewIndex = 0;
   state.inspectorFrames = [];
+  mediaRetryToken = '';
   const summary = state.gallery.items.find((a) => a.id === targetId) || null;
   renderPreviewLoading(summary);
   const rs = currentRuleSet();
@@ -734,6 +743,15 @@ export function initInspector() {
       renderStageAndFrames();
       return;
     }
+    if (e.target.closest('[data-preview-retry-media]')) {
+      const asset = state.currentAsset;
+      if (!asset) return;
+      streamImageFailed = false;
+      mediaRetryToken = String(Date.now());
+      renderPreviewStage(asset);
+      renderPreviewFrames(asset);
+      return;
+    }
     const frameBtn = e.target.closest('[data-preview-frame-idx]');
     if (frameBtn) {
       state.inspectorPreviewIndex = Number(frameBtn.dataset.previewFrameIdx) || 0;
@@ -778,10 +796,14 @@ export function initInspector() {
     const asset = state.currentAsset;
     if (!asset || !isMobileAsset(asset)) return;
     if (evt?.source_id && evt.source_id !== asset.source_id) return;
+    const viewport = $id('previewMediaViewport');
+    const hadRetryableFallback = streamImageFailed || videoFailed ||
+      !(viewport && (viewport.querySelector('#previewImage') || viewport.querySelector('#previewVideo')));
     if (evt?.online === true) {
       streamImageFailed = false;
       videoFailed = false;
       state.inspectorPreviewOverride = false;
+      if (hadRetryableFallback) mediaRetryToken = String(Date.now());
     }
     renderPreviewStage(asset);
     renderPreviewFrames(asset);
