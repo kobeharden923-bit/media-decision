@@ -35,6 +35,59 @@ func (s *Store) UpsertAsset(ctx context.Context, source string, in protocol.Asse
 	return id, e
 }
 
+// UpsertedAssetMeta is the lightweight row identity/preview metadata returned
+// by UpsertAssetsBatch.
+type UpsertedAssetMeta struct {
+	ID                int64
+	PreviewKey        string
+	PreviewFrameCount int
+}
+
+// UpsertAssetsBatch upserts many assets for one source in a single SQLite
+// write transaction. On conflict, preview_key/preview_frame_count are left
+// untouched and the existing stored values are returned, matching UpsertAsset.
+func (s *Store) UpsertAssetsBatch(ctx context.Context, source string, inputs []protocol.AssetInput) ([]UpsertedAssetMeta, error) {
+	out := make([]UpsertedAssetMeta, 0, len(inputs))
+	if len(inputs) == 0 {
+		return out, nil
+	}
+	for _, in := range inputs {
+		if source == "" || in.AssetKey == "" || in.RelPath == "" {
+			return nil, fmt.Errorf("%w: source and asset_key/rel_path required", ErrInvalidArgument)
+		}
+	}
+	tx, e := s.writeDB.BeginTx(ctx, nil)
+	if e != nil {
+		return nil, e
+	}
+	defer tx.Rollback()
+	stmt, e := tx.PrepareContext(ctx, `INSERT INTO assets(source_id,asset_key,abs_path,rel_path,filename,folder,media_type,size,mtime,taken_at,width,height,duration,fingerprint,quick_hash,sha1_hash,preview_key,preview_frame_count,state,seen_generation,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_id,asset_key) DO UPDATE SET abs_path=excluded.abs_path,rel_path=excluded.rel_path,filename=excluded.filename,folder=excluded.folder,media_type=excluded.media_type,size=excluded.size,mtime=excluded.mtime,taken_at=excluded.taken_at,width=excluded.width,height=excluded.height,duration=excluded.duration,fingerprint=excluded.fingerprint,state=excluded.state,seen_generation=excluded.seen_generation,updated_at=excluded.updated_at RETURNING id, COALESCE(preview_key,''), COALESCE(preview_frame_count,0)`)
+	if e != nil {
+		return nil, e
+	}
+	defer stmt.Close()
+	now := protocol.NowISO()
+	for _, in := range inputs {
+		fp := in.Fingerprint
+		if fp == "" {
+			fp = protocol.Fingerprint(in.Size, in.Mtime)
+		}
+		folder := in.Folder
+		if folder == "" {
+			folder = protocol.FolderOf(in.RelPath)
+		}
+		var meta UpsertedAssetMeta
+		if e := stmt.QueryRowContext(ctx, source, in.AssetKey, in.AbsPath, in.RelPath, in.Filename, folder, in.MediaType, in.Size, in.Mtime, in.TakenAt, in.Width, in.Height, in.Duration, fp, in.QuickHash, in.SHA1Hash, in.PreviewKey, in.PreviewFrameCount, protocol.AssetStateActive, in.SeenGeneration, now, now).Scan(&meta.ID, &meta.PreviewKey, &meta.PreviewFrameCount); e != nil {
+			return nil, e
+		}
+		out = append(out, meta)
+	}
+	if e := tx.Commit(); e != nil {
+		return nil, e
+	}
+	return out, nil
+}
+
 const assetCols = `a.id,a.source_id,a.asset_key,COALESCE(a.abs_path,''),a.rel_path,a.filename,a.folder,a.media_type,a.size,a.mtime,a.taken_at,COALESCE(a.width,0),COALESCE(a.height,0),COALESCE(a.duration,0),a.fingerprint,COALESCE(a.quick_hash,''),COALESCE(a.sha1_hash,''),COALESCE(a.preview_key,''),COALESCE(a.preview_frame_count,0),a.state,a.seen_generation,COALESCE(a.created_at,''),COALESCE(a.updated_at,'')`
 
 func scanAsset(sc interface{ Scan(...any) error }) (*protocol.Asset, error) {

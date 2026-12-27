@@ -731,3 +731,157 @@ func TestRerouteByRuleSetPreservesTargetManualAndErrorRows(t *testing.T) {
 		t.Fatalf("ordinary reroute mismatch: %+v err=%v", d3, err)
 	}
 }
+
+func TestUpsertAssetsBatchNewConflictPreservePreviewAndRollback(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateSource(ctx, &protocol.Source{ID: "batch-src", Name: "batch", Kind: protocol.SourceKindLocal}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty input is a no-op.
+	if out, err := s.UpsertAssetsBatch(ctx, "batch-src", nil); err != nil || len(out) != 0 {
+		t.Fatalf("empty batch out=%v err=%v", out, err)
+	}
+	// Invalid arguments roll back the whole batch without inserting earlier rows.
+	badBatch := []protocol.AssetInput{
+		{AssetKey: "rollback.jpg", RelPath: "DCIM/rollback.jpg", Filename: "rollback.jpg", MediaType: protocol.MediaTypeImage, Size: 10, Mtime: 1700000000, Fingerprint: "rb", PreviewKey: "rb-pk", PreviewFrameCount: 1},
+		{AssetKey: "missing-rel.jpg", RelPath: "", Filename: "missing-rel.jpg", MediaType: protocol.MediaTypeImage, Size: 11, Mtime: 1700000001},
+	}
+	if _, err := s.UpsertAssetsBatch(ctx, "batch-src", badBatch); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid batch err=%v want ErrInvalidArgument", err)
+	}
+	var rollbackCount int
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM assets WHERE source_id=? AND asset_key='rollback.jpg'`, "batch-src").Scan(&rollbackCount); err != nil {
+		t.Fatal(err)
+	}
+	if rollbackCount != 0 {
+		t.Fatalf("invalid batch should not insert rollback.jpg, count=%d", rollbackCount)
+	}
+	emptyKeyBatch := []protocol.AssetInput{
+		{AssetKey: "rollback2.jpg", RelPath: "DCIM/rollback2.jpg", Filename: "rollback2.jpg", MediaType: protocol.MediaTypeImage, Size: 10, Fingerprint: "rb2"},
+		{AssetKey: "", RelPath: "DCIM/bad.jpg", Filename: "bad.jpg", MediaType: protocol.MediaTypeImage, Size: 11},
+	}
+	if _, err := s.UpsertAssetsBatch(ctx, "batch-src", emptyKeyBatch); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("empty asset key batch err=%v want ErrInvalidArgument", err)
+	}
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM assets WHERE source_id=? AND asset_key='rollback2.jpg'`, "batch-src").Scan(&rollbackCount); err != nil {
+		t.Fatal(err)
+	}
+	if rollbackCount != 0 {
+		t.Fatalf("invalid empty-key batch should not insert rollback2.jpg, count=%d", rollbackCount)
+	}
+	if _, err := s.UpsertAssetsBatch(ctx, "", []protocol.AssetInput{{AssetKey: "x.jpg", RelPath: "x.jpg"}}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("empty source err=%v want ErrInvalidArgument", err)
+	}
+
+	// New rows: defaults for fingerprint/folder match UpsertAsset; preview
+	// fields are stored and returned.
+	inputs := []protocol.AssetInput{
+		{
+			AssetKey: "b1.jpg", RelPath: "DCIM/b1.jpg", Filename: "b1.jpg", MediaType: protocol.MediaTypeImage,
+			Size: 100, Mtime: 1700000000, TakenAt: 1700000001,
+			PreviewKey: "pk-b1", PreviewFrameCount: 2,
+		},
+		{
+			AssetKey: "b2.jpg", RelPath: "FOLDER/b2.jpg", Filename: "b2.jpg", Folder: "CustomFolder",
+			MediaType: protocol.MediaTypeImage, Size: 200, Mtime: 1700000010,
+			Fingerprint: "explicit-fp", TakenAt: 1700000011,
+			PreviewKey: "pk-b2", PreviewFrameCount: 1,
+		},
+	}
+	metas, err := s.UpsertAssetsBatch(ctx, "batch-src", inputs)
+	if err != nil {
+		t.Fatalf("UpsertAssetsBatch new: %v", err)
+	}
+	if len(metas) != 2 {
+		t.Fatalf("metas=%d want 2", len(metas))
+	}
+	if metas[0].ID == 0 || metas[1].ID == 0 || metas[0].ID == metas[1].ID {
+		t.Fatalf("bad batch IDs: %+v", metas)
+	}
+	if metas[0].PreviewKey != "pk-b1" || metas[0].PreviewFrameCount != 2 ||
+		metas[1].PreviewKey != "pk-b2" || metas[1].PreviewFrameCount != 1 {
+		t.Fatalf("batch metas preview wrong: %+v", metas)
+	}
+	a1, err := s.GetAsset(ctx, metas[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.Folder != "DCIM" || a1.Fingerprint != protocol.Fingerprint(100, 1700000000) ||
+		a1.PreviewKey != "pk-b1" || a1.PreviewFrameCount != 2 || a1.TakenAt != 1700000001 {
+		t.Fatalf("batch asset defaults wrong: %+v", a1)
+	}
+	a2, err := s.GetAsset(ctx, metas[1].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.Folder != "CustomFolder" || a2.Fingerprint != "explicit-fp" {
+		t.Fatalf("batch explicit fields wrong: %+v", a2)
+	}
+
+	// Conflict update: scalar fields update, while stored preview_key/frame
+	// count are preserved and returned (even if the client echoes stale/empty
+	// preview values or a different key).
+	updates := []protocol.AssetInput{
+		{
+			AssetKey: "b1.jpg", RelPath: "DCIM/b1-renamed.jpg", Filename: "b1-renamed.jpg",
+			MediaType: protocol.MediaTypeImage, Size: 150, Mtime: 1700000020,
+			Fingerprint: "updated-fp", SeenGeneration: 99,
+			PreviewKey: "", PreviewFrameCount: 0,
+		},
+		{
+			AssetKey: "b2.jpg", RelPath: "FOLDER/b2.jpg", Filename: "b2.jpg",
+			MediaType: protocol.MediaTypeImage, Size: 250, Mtime: 1700000021,
+			PreviewKey: "ignored-new-key", PreviewFrameCount: 9, SeenGeneration: 99,
+		},
+		{
+			AssetKey: "b3.jpg", RelPath: "DCIM/b3.jpg", Filename: "b3.jpg",
+			MediaType: protocol.MediaTypeImage, Size: 300, Mtime: 1700000022,
+			PreviewKey: "pk-b3", PreviewFrameCount: 3, SeenGeneration: 99,
+		},
+	}
+	metas2, err := s.UpsertAssetsBatch(ctx, "batch-src", updates)
+	if err != nil {
+		t.Fatalf("UpsertAssetsBatch update: %v", err)
+	}
+	if len(metas2) != 3 || metas2[0].ID != metas[0].ID || metas2[1].ID != metas[1].ID || metas2[2].ID == 0 {
+		t.Fatalf("conflict IDs/order wrong: %+v vs %+v", metas2, metas)
+	}
+	if metas2[0].PreviewKey != "pk-b1" || metas2[0].PreviewFrameCount != 2 {
+		t.Fatalf("conflict should preserve b1 preview metadata: %+v", metas2[0])
+	}
+	if metas2[1].PreviewKey != "pk-b2" || metas2[1].PreviewFrameCount != 1 {
+		t.Fatalf("conflict should preserve b2 preview metadata: %+v", metas2[1])
+	}
+	if metas2[2].PreviewKey != "pk-b3" || metas2[2].PreviewFrameCount != 3 {
+		t.Fatalf("new b3 preview metadata wrong: %+v", metas2[2])
+	}
+	a1, err = s.GetAsset(ctx, metas2[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.RelPath != "DCIM/b1-renamed.jpg" || a1.Filename != "b1-renamed.jpg" || a1.Size != 150 ||
+		a1.Fingerprint != "updated-fp" || a1.SeenGeneration != 99 ||
+		a1.PreviewKey != "pk-b1" || a1.PreviewFrameCount != 2 {
+		t.Fatalf("conflict update result wrong: %+v", a1)
+	}
+	a2, err = s.GetAsset(ctx, metas2[1].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2.Size != 250 || a2.PreviewKey != "pk-b2" || a2.PreviewFrameCount != 1 {
+		t.Fatalf("conflict b2 result wrong: %+v", a2)
+	}
+	var total int
+	if err := s.ReadDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM assets WHERE source_id=?`, "batch-src").Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 3 {
+		t.Fatalf("asset total=%d want 3", total)
+	}
+}

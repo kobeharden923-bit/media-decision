@@ -181,3 +181,113 @@ func TestSaveUploadedFramesCleansStaleFrames(t *testing.T) {
 		t.Fatalf("stale frames not cleaned: %v", jpgs)
 	}
 }
+
+func TestPreviewerEvictThrottleAndThresholdLRU(t *testing.T) {
+	dir := t.TempDir()
+	p := NewPreviewer(dir, 1) // 1 MiB budget, 256 KiB evict byte threshold, sync eviction
+	small := bytes.Repeat([]byte{'a'}, 100)
+	if err := p.SaveUploadedFrames("k1", [][]byte{small}); err != nil {
+		t.Fatal(err)
+	}
+	p.evictMu.Lock()
+	last1 := p.lastEvict
+	p.evictMu.Unlock()
+	if last1.IsZero() {
+		t.Fatal("first write should have run initial eviction")
+	}
+
+	// Create an oversized stale directory after the first eviction.
+	staleDir := filepath.Join(dir, "stale")
+	if err := os.MkdirAll(staleDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "0.jpg"), bytes.Repeat([]byte{'s'}, 1100*1024), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "meta.json"), []byte(`{"frame_count":1}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	_ = os.Chtimes(filepath.Join(staleDir, "0.jpg"), old, old)
+	_ = os.Chtimes(staleDir, old, old)
+
+	// Small write below byte threshold and within 60s must NOT trigger another
+	// full-directory eviction pass.
+	if err := p.SaveUploadedFrames("k2", [][]byte{bytes.Repeat([]byte{'b'}, 1024)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staleDir); err != nil {
+		t.Fatalf("stale dir should survive throttled small write: %v", err)
+	}
+	p.evictMu.Lock()
+	last2 := p.lastEvict
+	bytesSince := p.bytesSinceEvict
+	p.evictMu.Unlock()
+	if !last2.Equal(last1) {
+		t.Fatalf("eviction ran again below threshold: last %v -> %v", last1, last2)
+	}
+	if bytesSince <= 0 || bytesSince >= p.evictByteThreshold() {
+		t.Fatalf("bytesSinceEvict=%d threshold=%d unexpected", bytesSince, p.evictByteThreshold())
+	}
+
+	// Crossing the byte threshold triggers synchronous eviction; the oldest
+	// oversized stale directory is removed first (LRU) while newer k1/k2/k3 stay.
+	if err := p.SaveUploadedFrames("k3", [][]byte{bytes.Repeat([]byte{'c'}, 300*1024)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("stale dir should be evicted after threshold crossed: %v", err)
+	}
+	for _, k := range []string{"k1", "k2", "k3"} {
+		if _, err := os.Stat(filepath.Join(dir, k, "0.jpg")); err != nil {
+			t.Fatalf("newer preview %s should be retained: %v", k, err)
+		}
+	}
+	p.evictMu.Lock()
+	last3 := p.lastEvict
+	p.evictMu.Unlock()
+	if !last3.After(last1) {
+		t.Fatal("eviction timestamp did not advance after threshold eviction")
+	}
+}
+
+func TestPreviewerHasThumbReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	p := NewPreviewer(dir, 1)
+	if p.HasThumb("") || p.HasThumb("missing") {
+		t.Fatal("HasThumb should report false for empty/missing preview keys")
+	}
+	if err := p.SaveUploadedFrames("thumbkey", [][]byte{[]byte("jpeg")}); err != nil {
+		t.Fatal(err)
+	}
+	keyDir := filepath.Join(dir, "thumbkey")
+	thumbPath := filepath.Join(keyDir, "0.jpg")
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(thumbPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keyDir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(keyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeMtime := before.ModTime()
+	if !p.HasThumb("thumbkey") {
+		t.Fatal("HasThumb should find existing 0.jpg")
+	}
+	after, err := os.Stat(keyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(beforeMtime) {
+		t.Fatalf("HasThumb modified directory mtime: %v -> %v", beforeMtime, after.ModTime())
+	}
+	if err := os.Remove(thumbPath); err != nil {
+		t.Fatal(err)
+	}
+	if p.HasThumb("thumbkey") {
+		t.Fatal("HasThumb should be false after 0.jpg is removed")
+	}
+}

@@ -11,10 +11,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	previewEvictMaxBytes       = int64(16 << 20)
+	previewEvictMinBytes       = int64(256 << 10)
+	previewEvictMinInterval    = 60 * time.Second
+	previewEvictSyncLimitBytes = int64(32 << 20)
 )
 
 type Previewer struct {
@@ -23,6 +31,11 @@ type Previewer struct {
 	sem   chan struct{}
 	mu    sync.Mutex
 	keys  map[string]*sync.Mutex
+
+	evictMu         sync.Mutex
+	bytesSinceEvict int64
+	lastEvict       time.Time
+	evicting        bool
 }
 
 func NewPreviewer(d string, m int) *Previewer {
@@ -95,6 +108,7 @@ func (p *Previewer) Frames(ctx context.Context, path string, w, n int) (string, 
 	if video {
 		count = n
 	}
+	var addedBytes int64
 	for i := 0; i < count; i++ {
 		out := filepath.Join(dir, strconv.Itoa(i)+".jpg")
 		args := []string{"-y", "-v", "error"}
@@ -119,13 +133,17 @@ func (p *Previewer) Frames(ctx context.Context, path string, w, n int) (string, 
 		} else if err != nil {
 			return "", nil, dur, err
 		}
+		if st, se := os.Stat(out); se == nil && st.Size() > 0 {
+			addedBytes += st.Size()
+		}
 	}
 	m, _ := json.Marshal(map[string]any{"frame_count": count, "duration": dur, "created_at": protocol.NowISO()})
 	_ = os.WriteFile(filepath.Join(dir, "meta.json"), m, 0644)
+	addedBytes += int64(len(m))
 	u, e := readURLs(dir, count)
 	if e == nil {
 		touch(dir)
-		p.evict()
+		p.maybeEvict(addedBytes)
 	}
 	return key, u, dur, e
 }
@@ -199,6 +217,19 @@ func (p *Previewer) ReadFrames(k string) ([]string, error) {
 	}
 	return u, e
 }
+
+// HasThumb is a lightweight read-only existence check for a preview's 0.jpg.
+// Unlike ThumbFile it never touches the directory mtime, avoiding thousands of
+// Chtimes inode writes during incremental mobile sync lists.
+func (p *Previewer) HasThumb(k string) bool {
+	k = strings.TrimSpace(k)
+	if k == "" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(p.Dir, k, "0.jpg"))
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
+
 func (p *Previewer) ThumbFile(k string) (string, error) {
 	d := filepath.Join(p.Dir, k)
 	f := filepath.Join(d, "0.jpg")
@@ -210,38 +241,106 @@ func (p *Previewer) ThumbFile(k string) (string, error) {
 }
 func (p *Previewer) SaveUploadedFrames(k string, j [][]byte) error {
 	d := filepath.Join(p.Dir, k)
+	_, statErr := os.Stat(d)
+	existed := statErr == nil
 	if e := os.MkdirAll(d, 0755); e != nil {
 		return e
 	}
+	var addedBytes int64
 	for i, b := range j {
 		if e := os.WriteFile(filepath.Join(d, strconv.Itoa(i)+".jpg"), b, 0644); e != nil {
 			return e
 		}
+		addedBytes += int64(len(b))
 	}
-	// Drop stale frame files: numeric indices >= len(j), plus any legacy
-	// frame_*.jpg or other .jpg names not part of the current frame set.
-	if entries, err := os.ReadDir(d); err == nil {
-		for _, ent := range entries {
-			name := ent.Name()
-			if !strings.HasSuffix(strings.ToLower(name), ".jpg") {
-				continue
+	// Only existing preview directories can contain stale frames; newly created
+	// directories skip this readdir entirely.
+	if existed {
+		// Drop stale frame files: numeric indices >= len(j), plus any legacy
+		// frame_*.jpg or other .jpg names not part of the current frame set.
+		if entries, err := os.ReadDir(d); err == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if !strings.HasSuffix(strings.ToLower(name), ".jpg") {
+					continue
+				}
+				base := strings.TrimSuffix(name, filepath.Ext(name))
+				n, err := strconv.Atoi(base)
+				if err == nil && n >= 0 && n < len(j) {
+					continue
+				}
+				_ = os.Remove(filepath.Join(d, name))
 			}
-			base := strings.TrimSuffix(name, filepath.Ext(name))
-			n, err := strconv.Atoi(base)
-			if err == nil && n >= 0 && n < len(j) {
-				continue
-			}
-			_ = os.Remove(filepath.Join(d, name))
 		}
 	}
 	b, _ := json.Marshal(map[string]any{"frame_count": len(j), "duration": 0, "created_at": protocol.NowISO()})
 	if e := os.WriteFile(filepath.Join(d, "meta.json"), b, 0644); e != nil {
 		return e
 	}
+	addedBytes += int64(len(b))
 	touch(d)
-	p.evict()
+	p.maybeEvict(addedBytes)
 	return nil
 }
+func (p *Previewer) maxBytes() int64 {
+	mb := p.MaxMB
+	if mb <= 0 {
+		mb = 2048
+	}
+	return int64(mb) * 1024 * 1024
+}
+
+func (p *Previewer) evictByteThreshold() int64 {
+	lim := p.maxBytes()
+	threshold := previewEvictMaxBytes
+	if lim/4 < threshold {
+		threshold = lim / 4
+	}
+	if threshold < previewEvictMinBytes {
+		threshold = previewEvictMinBytes
+	}
+	return threshold
+}
+
+// maybeEvict accumulates written bytes and triggers at most one single-flight
+// eviction when the byte threshold, first-use condition or 60s interval is met.
+// Large production caches evict asynchronously; small caches (tests) evict
+// synchronously so existing deterministic eviction expectations still hold.
+func (p *Previewer) maybeEvict(addedBytes int64) {
+	if addedBytes < 0 {
+		addedBytes = 0
+	}
+	threshold := p.evictByteThreshold()
+	lim := p.maxBytes()
+	p.evictMu.Lock()
+	p.bytesSinceEvict += addedBytes
+	shouldEvict := false
+	if !p.evicting && (p.bytesSinceEvict >= threshold || p.lastEvict.IsZero() || time.Since(p.lastEvict) >= previewEvictMinInterval) {
+		p.evicting = true
+		p.bytesSinceEvict = 0
+		shouldEvict = true
+	}
+	p.evictMu.Unlock()
+	if !shouldEvict {
+		return
+	}
+	if lim <= previewEvictSyncLimitBytes {
+		p.runEvict()
+		return
+	}
+	go p.runEvict()
+}
+
+func (p *Previewer) runEvict() {
+	defer func() {
+		p.evictMu.Lock()
+		p.evicting = false
+		p.lastEvict = time.Now()
+		p.evictMu.Unlock()
+	}()
+	p.evict()
+}
+
 func (p *Previewer) evict() {
 	ents, _ := os.ReadDir(p.Dir)
 	type x struct {
@@ -249,36 +348,42 @@ func (p *Previewer) evict() {
 		t time.Time
 		s int64
 	}
-	all := []x{}
+	all := make([]x, 0, len(ents))
 	var total int64
 	for _, e := range ents {
 		if !e.IsDir() {
 			continue
 		}
+		info, er := e.Info()
+		if er != nil {
+			continue
+		}
 		d := filepath.Join(p.Dir, e.Name())
 		var s int64
-		_ = filepath.Walk(d, func(_ string, i os.FileInfo, er error) error {
-			if er == nil && i != nil {
-				s += i.Size()
+		if files, err := os.ReadDir(d); err == nil {
+			for _, f := range files {
+				if f.IsDir() {
+					continue
+				}
+				if fi, ierr := f.Info(); ierr == nil {
+					s += fi.Size()
+				}
 			}
-			return nil
-		})
-		st, er := os.Stat(d)
-		if er == nil {
-			all = append(all, x{d, st.ModTime(), s})
-			total += s
 		}
+		all = append(all, x{d: d, t: info.ModTime(), s: s})
+		total += s
 	}
-	lim := int64(p.MaxMB) * 1024 * 1024
-	for total > lim && len(all) > 0 {
-		z := 0
-		for i := range all {
-			if all[i].t.Before(all[z].t) {
-				z = i
-			}
+	lim := p.maxBytes()
+	if total <= lim {
+		return
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	for i := range all {
+		if total <= lim {
+			break
 		}
-		_ = os.RemoveAll(all[z].d)
-		total -= all[z].s
-		all = append(all[:z], all[z+1:]...)
+		if err := os.RemoveAll(all[i].d); err == nil {
+			total -= all[i].s
+		}
 	}
 }

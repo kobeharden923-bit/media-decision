@@ -190,6 +190,12 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		Assets:                 []protocol.MobileSyncedAsset{},
 		AssetMap:               map[string]protocol.MobileSyncedAsset{},
 	}
+	type preparedMobileAsset struct {
+		assetKey string
+		filename string
+	}
+	prepared := make([]preparedMobileAsset, 0, len(req.Assets))
+	inputs := make([]protocol.AssetInput, 0, len(req.Assets))
 	for _, in := range req.Assets {
 		assetKey := strings.TrimSpace(in.AssetKey)
 		if assetKey == "" {
@@ -219,40 +225,38 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		if fp == "" {
 			fp = protocol.Fingerprint(in.Size, in.Mtime)
 		}
-		ai := protocol.AssetInput{
+		inputs = append(inputs, protocol.AssetInput{
 			AssetKey: assetKey, AbsPath: in.AbsPath, RelPath: rel, Filename: filename,
 			Folder: folder, MediaType: mediaType, Size: in.Size, Mtime: in.Mtime,
 			TakenAt: in.TakenAt, Width: in.Width, Height: in.Height, Duration: in.Duration,
 			Fingerprint: fp, QuickHash: in.QuickHash, SHA1Hash: in.SHA1Hash,
 			PreviewKey: in.PreviewKey, PreviewFrameCount: in.PreviewFrameCount, SeenGeneration: gen,
-		}
-		id, err := s.Store.UpsertAsset(r.Context(), sourceID, ai)
-		if err != nil {
-			writeStoreError(w, err)
-			return
-		}
+		})
+		prepared = append(prepared, preparedMobileAsset{assetKey: assetKey, filename: filename})
+	}
+	metas, err := s.Store.UpsertAssetsBatch(r.Context(), sourceID, inputs)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	for i, pa := range prepared {
+		meta := metas[i]
+		id := meta.ID
 		// Preview presence is decided by what the Hub actually has on disk,
 		// not by fields the client echoes back. That way a rebuilt database
 		// or an LRU-evicted preview cache correctly asks the phone to upload
-		// frames again.
-		previewKey, previewFrameCount := "", 0
-		if stored, gerr := s.Store.GetAsset(r.Context(), id); gerr == nil && stored != nil {
-			previewKey, previewFrameCount = stored.PreviewKey, stored.PreviewFrameCount
-		}
-		hasPreview := false
-		if previewKey != "" && previewFrameCount > 0 && s.Previewer != nil {
-			if _, perr := s.Previewer.ThumbFile(previewKey); perr == nil {
-				hasPreview = true
-			}
-		}
+		// frames again. HasThumb is a read-only os.Stat and does not touch
+		// directory mtime.
+		previewKey, previewFrameCount := meta.PreviewKey, meta.PreviewFrameCount
+		hasPreview := previewKey != "" && previewFrameCount > 0 && s.Previewer != nil && s.Previewer.HasThumb(previewKey)
 		missingPreview := !hasPreview
 		synced := protocol.MobileSyncedAsset{
-			ID: id, AssetKey: assetKey, Filename: filename,
+			ID: id, AssetKey: pa.assetKey, Filename: pa.filename,
 			PreviewKey: previewKey, PreviewFrameCount: previewFrameCount,
 			MissingPreview: missingPreview,
 		}
 		resp.Assets = append(resp.Assets, synced)
-		resp.AssetMap[assetKey] = synced
+		resp.AssetMap[pa.assetKey] = synced
 		if missingPreview {
 			resp.MissingPreviewAssetIDs = append(resp.MissingPreviewAssetIDs, id)
 		}
@@ -315,8 +319,10 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		resp.TargetMaxWidth = targetWidth
 	}
 	writeJSON(w, http.StatusOK, resp)
-	s.enqueueVisionSource(sourceID)
-	s.enqueueEmbedSource(sourceID)
+	if len(resp.MissingPreviewAssetIDs) == 0 {
+		s.enqueueVisionSource(sourceID)
+		s.enqueueEmbedSource(sourceID)
+	}
 	s.recordMobileSyncActivity(sourceID, resp.Upserted, 0, resp.MissingMarked, len(resp.MissingPreviewAssetIDs) > 0)
 }
 
@@ -352,9 +358,11 @@ func (s *Server) recordMobileSyncActivity(sourceID string, upserted, uploadedFra
 		s.mobileSync[sourceID] = st
 		first = true
 	}
+	prevUploadedFrames := st.uploadedFrames
 	st.upserted += upserted
 	st.uploadedFrames += uploadedFrames
 	st.missingMarked += missingMarked
+	shouldEnqueueIndexers := uploadedFrames > 0 && st.uploadedFrames/32 > prevUploadedFrames/32
 	if pendingFrames {
 		st.pendingFrames = true
 	}
@@ -385,6 +393,10 @@ func (s *Server) recordMobileSyncActivity(sourceID string, upserted, uploadedFra
 	s.mobileSyncMu.Unlock()
 	if emitProgress {
 		s.publish(protocol.SSEEvent{Type: "mobile.syncing", SourceID: sourceID, Data: progressData})
+	}
+	if shouldEnqueueIndexers {
+		s.enqueueVisionSource(sourceID)
+		s.enqueueEmbedSource(sourceID)
 	}
 }
 
@@ -555,8 +567,6 @@ func (s *Server) handleMobileFrames(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "asset_id": asset.ID, "preview_key": key,
 		"preview_frame_count": len(frames), "duration": asset.Duration,
 	})
-	s.enqueueVisionSource(sourceID)
-	s.enqueueEmbedSource(sourceID)
 	s.recordMobileSyncActivity(sourceID, 0, 1, 0, true)
 }
 
