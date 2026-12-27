@@ -55,7 +55,91 @@ function cardStatusClass(status) {
 }
 
 function isTaskRunning() {
-  return Boolean(state.task && ['running', 'queued'].includes(state.task.status));
+  const cur = state.currentSourceId;
+  const activeForCurrent = (t) => Boolean(
+    t && ['running', 'queued'].includes(t.status) && (!t.source_id || !cur || t.source_id === cur),
+  );
+  if (activeForCurrent(state.task)) return true;
+  return (state.taskList || []).some(activeForCurrent);
+}
+
+const SCREENING_LOCK_TITLE = '筛选进行中，暂停或完成后可操作';
+let screeningLocked = false;
+
+function isScreeningLocked() {
+  return isTaskRunning();
+}
+
+function lockControl(el, locked) {
+  if (!el) return;
+  if (locked) {
+    if (!el.hasAttribute('data-lock-title')) {
+      el.setAttribute('data-lock-title', el.getAttribute('title') || '');
+      el.setAttribute('data-lock-disabled', el.disabled ? '1' : '0');
+    }
+    el.disabled = true;
+    el.setAttribute('title', SCREENING_LOCK_TITLE);
+    return;
+  }
+  if (el.hasAttribute('data-lock-title')) {
+    const prevTitle = el.getAttribute('data-lock-title') || '';
+    if (prevTitle) el.setAttribute('title', prevTitle);
+    else el.removeAttribute('title');
+    el.disabled = el.getAttribute('data-lock-disabled') === '1';
+    el.removeAttribute('data-lock-title');
+    el.removeAttribute('data-lock-disabled');
+  }
+}
+
+function applyScreeningLockControls() {
+  const locked = isScreeningLocked();
+  document.querySelectorAll('#statusTabs button').forEach((btn) => lockControl(btn, locked));
+  const ids = [
+    'gallerySearch', 'semanticSearchToggle', 'gallerySort', 'batchModeBtn', 'viewFilterMenuBtn',
+    'densityBtn', 'toggleCheckFilterBtn', 'checkFilterName', 'checkFilterMin',
+    'applyCheckFilterBtn', 'clearCheckFilterBtn', 'batchMoreBtn', 'batchSelectLoadedBtn',
+    'clearSelectionBtn', 'batchInvertBtn', 'batchKeepBtn', 'batchReviewBtn', 'batchFilterBtn',
+    'batchRescreenBtn', 'batchRescueSimilarBtn', 'batchUpgradeRescreenBtn', 'batchTrashBtn',
+    'batchIntentBtn', 'galleryRetryBtn',
+  ];
+  ids.forEach((id) => lockControl(document.getElementById(id), locked));
+  document.querySelectorAll('#batchActionBar button').forEach((btn) => lockControl(btn, locked));
+  document.querySelectorAll('#galleryGrid .asset-card input[data-select-asset]').forEach((input) => {
+    lockControl(input, locked);
+  });
+}
+
+function syncScreeningLock() {
+  const locked = isTaskRunning();
+  const center = document.getElementById('centerPanel');
+  const area = document.getElementById('galleryArea');
+  if (center) center.classList.toggle('is-screening-locked', locked);
+  if (area) area.classList.toggle('is-screening-locked', locked);
+  const bar = document.getElementById('screeningLockBar');
+  if (bar) bar.classList.toggle('hidden', !locked);
+  if (locked && !screeningLocked) {
+    closeViewFilterMenu();
+    closeBatchMoreMenu();
+    const previewModal = document.getElementById('previewModal');
+    if (previewModal && !previewModal.classList.contains('hidden')) {
+      emit('preview-close');
+    }
+    if (state.batchMode || state.selected.size) {
+      state.batchMode = false;
+      state.selected.clear();
+      state.lastSelectedAssetId = null;
+    }
+    followPausedByUser = false;
+    followScreening = true;
+    setScreeningFollowPillVisible(false);
+    renderSelectionState();
+  } else if (!locked && screeningLocked) {
+    followPausedByUser = false;
+    clearAllLiveAnimations();
+    renderSelectionState();
+  }
+  screeningLocked = locked;
+  applyScreeningLockControls();
 }
 
 function setScreeningFollowPillVisible(visible) {
@@ -142,6 +226,7 @@ function followActiveCard(assetId, { force = false } = {}) {
 }
 
 function pauseFollowByUser() {
+  if (isScreeningLocked()) return;
   if (!followScreening || followPausedByUser || !isTaskRunning()) return;
   followPausedByUser = true;
   setScreeningFollowPillVisible(true);
@@ -177,6 +262,7 @@ function applyScreeningStarted(payload) {
     }
     renderStatusTabs();
   }
+  syncScreeningLock();
 }
 
 function applySseEvaluating(payload) {
@@ -288,6 +374,7 @@ function renderStatusTabs() {
     `<button data-status="${key}" type="button" class="${state.gallery.statusTab === key ? 'active' : ''}">
       ${label}<span class="tab-count">${count ?? 0}</span>
     </button>`).join('');
+  applyScreeningLockControls();
 }
 
 function renderBatchButtons() {
@@ -390,6 +477,7 @@ function renderSelectionState() {
     const box = card.querySelector('[data-select-asset]');
     if (box) box.checked = checked;
   });
+  applyScreeningLockControls();
 }
 
 function updateCardDOM(item, { pulse = false } = {}) {
@@ -1397,6 +1485,7 @@ export function initGallery() {
   });
   document.getElementById('resetCalibrationRuleBtn')?.addEventListener('click', () => { resetActiveCalibration(); });
   document.getElementById('statusTabs')?.addEventListener('click', (e) => {
+    if (isScreeningLocked()) return;
     const btn = e.target.closest('[data-status]');
     if (!btn) return;
     state.gallery.statusTab = btn.dataset.status;
@@ -1406,6 +1495,7 @@ export function initGallery() {
     loadAssets();
   });
   document.getElementById('gallerySearch')?.addEventListener('input', (e) => {
+    if (isScreeningLocked()) return;
     clearTimeout(searchTimer);
     const val = e.target.value.trim();
     const g = state.gallery;
@@ -1436,12 +1526,14 @@ export function initGallery() {
     }, 300);
   });
   document.getElementById('gallerySearch')?.addEventListener('keydown', (e) => {
+    if (isScreeningLocked()) return;
     if (e.key !== 'Enter' || !state.gallery.semanticMode) return;
     e.preventDefault();
     clearTimeout(searchTimer);
     runSemanticSearch();
   });
   document.getElementById('semanticSearchToggle')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
     if (!state.embedStatus?.available) return toast('本地 SigLIP 2 图文向量尚不可用', 'warn');
     const g = state.gallery;
     const input = document.getElementById('gallerySearch');
@@ -1466,10 +1558,12 @@ export function initGallery() {
     }
   });
   document.getElementById('gallerySort')?.addEventListener('change', (e) => {
+    if (isScreeningLocked()) return;
     state.gallery.sort = e.target.value;
     loadAssets();
   });
   document.getElementById('viewFilterMenuBtn')?.addEventListener('click', (e) => {
+    if (isScreeningLocked()) return;
     e.stopPropagation();
     const menu = document.getElementById('viewFilterMenu');
     const btn = document.getElementById('viewFilterMenuBtn');
@@ -1480,11 +1574,13 @@ export function initGallery() {
     if (btn) btn.setAttribute('aria-expanded', String(open));
   });
   document.getElementById('densityBtn')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
     state.gallery.density = state.gallery.density === 'compact' ? 'normal' : 'compact';
     renderAllCards();
     closeViewFilterMenu();
   });
   document.getElementById('toggleCheckFilterBtn')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
     checkFilterOpen = !checkFilterOpen;
     renderCheckFilterState();
     closeViewFilterMenu();
@@ -1511,8 +1607,12 @@ export function initGallery() {
     closeViewFilterMenu();
     closeBatchMoreMenu();
   });
-  document.getElementById('applyCheckFilterBtn')?.addEventListener('click', applyCheckFilter);
+  document.getElementById('applyCheckFilterBtn')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
+    applyCheckFilter();
+  });
   document.getElementById('clearCheckFilterBtn')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
     const nameEl = document.getElementById('checkFilterName');
     const minEl = document.getElementById('checkFilterMin');
     if (nameEl) nameEl.value = '';
@@ -1534,7 +1634,10 @@ export function initGallery() {
     else loadMoreAssets();
   });
 
-  document.getElementById('batchModeBtn')?.addEventListener('click', toggleBatchMode);
+  document.getElementById('batchModeBtn')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
+    toggleBatchMode();
+  });
   document.getElementById('batchSelectLoadedBtn')?.addEventListener('click', selectAllLoaded);
   document.getElementById('batchInvertBtn')?.addEventListener('click', invertLoadedSelection);
   document.getElementById('clearSelectionBtn')?.addEventListener('click', clearSelection);
@@ -1562,14 +1665,28 @@ export function initGallery() {
   document.getElementById('similarRescueApplyAllBtn')?.addEventListener('click', applyAllRescueKept);
 
   const galleryArea = document.getElementById('galleryArea');
-  galleryArea?.addEventListener('wheel', pauseFollowByUser, { passive: true });
-  galleryArea?.addEventListener('touchmove', pauseFollowByUser, { passive: true });
+  galleryArea?.addEventListener('wheel', (e) => {
+    if (isScreeningLocked()) {
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
+    pauseFollowByUser();
+  }, { passive: false });
+  galleryArea?.addEventListener('touchmove', (e) => {
+    if (isScreeningLocked()) {
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
+    pauseFollowByUser();
+  }, { passive: false });
   galleryArea?.addEventListener('scroll', () => {
+    if (isScreeningLocked()) return;
     if (!followScreening || followPausedByUser || !isTaskRunning()) return;
     if (Date.now() < programmaticScrollUntil) return;
     pauseFollowByUser();
   }, { passive: true });
   document.getElementById('screeningFollowPill')?.addEventListener('click', () => {
+    if (isScreeningLocked()) return;
     followPausedByUser = false;
     setScreeningFollowPillVisible(false);
     const latest = latestEvaluatingAssetId || Array.from(evaluatingIds).slice(-1)[0] || null;
@@ -1580,6 +1697,10 @@ export function initGallery() {
   });
 
   document.getElementById('galleryGrid')?.addEventListener('click', (e) => {
+    if (isScreeningLocked()) {
+      e.preventDefault();
+      return;
+    }
     const checkWrap = e.target.closest('.asset-check');
     if (checkWrap) {
       e.stopPropagation();
@@ -1612,6 +1733,7 @@ export function initGallery() {
   on('scope-changed', () => loadAssets());
   on('source-changed', () => {
     clearAllLiveAnimations();
+    syncScreeningLock();
     rescueSeq++;
     rescueMatches = [];
     document.getElementById('similarRescueModal')?.classList.add('hidden');
@@ -1659,10 +1781,15 @@ export function initGallery() {
   });
   on('task-screening-started', applyScreeningStarted);
   on('sse-evaluating', applySseEvaluating);
+  on('task-state-changed', () => syncScreeningLock());
   on('task-status-changed', (task) => {
     const status = task?.status || '';
-    if (status === 'running' || status === 'queued') return;
+    if (status === 'running' || status === 'queued') {
+      syncScreeningLock();
+      return;
+    }
     clearAllLiveAnimations();
+    syncScreeningLock();
   });
   on('sse-decision', (evt) => {
     const data = evt?.data && !evt?.decision ? evt.data : evt;
@@ -1689,4 +1816,5 @@ export function initGallery() {
   renderBatchButtons();
   renderStreamStatus();
   renderSelectionState();
+  syncScreeningLock();
 }

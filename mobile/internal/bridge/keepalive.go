@@ -224,6 +224,7 @@ func (b *Bridge) OnAppForeground() {
 		defer mcancel()
 		_, _ = b.ensureMediaServer(mctx)
 	}()
+	go b.recheckNetworkOnForeground()
 }
 
 // OnAppBackground refreshes the last-activity timestamp so the idle power-save

@@ -37,6 +37,7 @@ var _ bridge.MediaStreamProvider = (*Library)(nil)
 var _ bridge.MediaStreamRestarter = (*Library)(nil)
 var _ bridge.DeviceInfoProvider = (*Library)(nil)
 var _ bridge.KeepAliveProvider = (*Library)(nil)
+var _ bridge.NetworkPermissionProvider = (*Library)(nil)
 
 // NewWithCaller creates a Library with an injected caller.
 func NewWithCaller(c Caller) *Library { return &Library{caller: c} }
@@ -413,4 +414,35 @@ func (l *Library) RequestIgnoreBatteryOptimizations(ctx context.Context) error {
 		OK bool `json:"ok"`
 	}
 	return caller.Call(ctx, "requestIgnoreBatteryOptimizations", RequestArgs{}, &resp)
+}
+
+// CheckNetworkPermissionArgs are the JSON arguments for checkNetworkPermission.
+type CheckNetworkPermissionArgs struct {
+	Probe bool `json:"probe"`
+}
+
+// CheckNetworkPermission queries the native plugin for wireless-data and
+// local-network permission/connectivity status.
+func (l *Library) CheckNetworkPermission(ctx context.Context, probe bool) (bridge.NetworkPermissionState, error) {
+	caller, err := l.c()
+	if err != nil {
+		return bridge.NetworkPermissionState{}, err
+	}
+	var resp bridge.NetworkPermissionState
+	if err := caller.Call(ctx, "checkNetworkPermission", CheckNetworkPermissionArgs{Probe: probe}, &resp); err != nil {
+		return bridge.NetworkPermissionState{}, err
+	}
+	return resp, nil
+}
+
+// OpenAppSettings opens the OS app settings page for Decision Studio.
+func (l *Library) OpenAppSettings(ctx context.Context) error {
+	caller, err := l.c()
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		OK bool `json:"ok"`
+	}
+	return caller.Call(ctx, "openAppSettings", RequestArgs{}, &resp)
 }

@@ -250,8 +250,8 @@
           </div>
           <div class="toolbar-row toolbar-main-row">
             <div class="search-box-group">
-              <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
               <button id="semanticSearchToggle" class="semantic-search-toggle hidden" type="button" aria-pressed="false" title="切换 SigLIP 2 语义秒搜">语义搜</button>
+              <input id="gallerySearch" class="search-input" type="search" placeholder="搜索文件名 / 路径 / OCR 文字 / 原因标签…" autocomplete="off">
             </div>
             <select id="gallerySort" title="排序">
               <option value="score_desc">匹配分从高到低</option>
@@ -280,6 +280,8 @@
             <button id="clearCheckFilterBtn" class="btn btn-mini" type="button">清除</button>
           </div>
         </div>
+
+        <div id="screeningLockBar" class="screening-lock-bar hidden" role="status">筛选进行中，列表已锁定跟随 · 可随时点击顶部暂停或取消</div>
 
         <div id="calibrationBanner" class="calibration-banner hidden" role="status">
           <div class="calibration-banner-text">

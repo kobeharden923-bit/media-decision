@@ -23,6 +23,18 @@
     </header>
 
     <main class="tab-host">
+      <!-- 全局网络权限横幅（所有 Tab 顶部可见） -->
+      <div id="networkPermBanner" class="network-perm-banner hidden" role="alert">
+        <div class="network-perm-text">
+          <strong id="networkPermTitle"></strong>
+          <span id="networkPermDetail"></span>
+        </div>
+        <div class="network-perm-actions">
+          <button id="networkOpenSettingsBtn" class="btn btn-primary btn-sm" type="button">前往设置</button>
+          <button id="networkRecheckBtn" class="btn btn-soft btn-sm" type="button">重新检测</button>
+        </div>
+      </div>
+
       <!-- Tab 1: 本机相册 + 勾选同步 -->
       <section id="tabGallery" class="tab-view active">
         <div id="permBanner" class="banner banner-warn hidden">
@@ -94,11 +106,6 @@
           <div id="deleteEmptyText">暂无待删除照片；在电脑 Web 控制台筛选提交后会同步到这里</div>
         </div>
 
-        <div class="delete-footer">
-          <button id="execDeleteBtn" class="btn btn-danger btn-block" type="button" disabled>
-            确认移入系统回收站（0 项）
-          </button>
-        </div>
       </section>
 
       <!-- Tab 3: 连接 Hub（扫码或手动配置） -->
@@ -178,6 +185,12 @@
         </div>
       </section>
     </main>
+
+    <div id="deleteFooter" class="delete-footer hidden">
+      <button id="execDeleteBtn" class="btn btn-danger btn-block" type="button" disabled>
+        确认移入系统回收站（0 项）
+      </button>
+    </div>
 
     <nav class="bottom-nav" aria-label="主导航">
       <button class="nav-btn active" data-tab="gallery" type="button">
@@ -268,10 +281,23 @@
     <div class="lightbox-body">
       <button id="lightboxPrevBtn" class="lightbox-nav lightbox-prev" type="button" aria-label="上一项">‹</button>
       <div id="lightboxStage" class="lightbox-stage">
-        <img id="lightboxImg" src="" alt="预览图">
-        <video id="lightboxVideo" class="hidden" controls playsinline preload="metadata"></video>
+        <div id="lightboxTrack" class="lightbox-track">
+          <div class="lightbox-slide lightbox-slide-prev">
+            <img id="lightboxPrevImg" src="" alt="上一张预览">
+            <span id="lightboxPrevBadge" class="lightbox-slide-badge hidden">▶</span>
+          </div>
+          <div class="lightbox-slide lightbox-slide-current">
+            <img id="lightboxImg" src="" alt="预览图">
+            <video id="lightboxVideo" class="hidden" controls playsinline preload="metadata"></video>
+          </div>
+          <div class="lightbox-slide lightbox-slide-next">
+            <img id="lightboxNextImg" src="" alt="下一张预览">
+            <span id="lightboxNextBadge" class="lightbox-slide-badge hidden">▶</span>
+          </div>
+        </div>
       </div>
       <button id="lightboxNextBtn" class="lightbox-nav lightbox-next" type="button" aria-label="下一项">›</button>
+      <button id="lightboxZoomPill" class="lightbox-zoom-pill hidden" type="button">2.4x · 点击复原</button>
     </div>
     <div id="lightboxMeta" class="lightbox-meta"></div>
   </div>

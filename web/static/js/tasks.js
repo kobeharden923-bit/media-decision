@@ -25,6 +25,10 @@ function statusLabel(status) {
   }
 }
 
+function notifyTaskChanged() {
+  emit('task-state-changed', state.task);
+}
+
 export function renderTaskUI() {
   const task = state.task;
   const bar = document.getElementById('taskBar');
@@ -104,6 +108,7 @@ export async function loadTasks() {
   if (!state.currentSourceId) {
     state.task = null;
     renderTaskUI();
+    notifyTaskChanged();
     return;
   }
   try {
@@ -115,6 +120,7 @@ export async function loadTasks() {
       : null;
     state.task = current || active || state.taskList[0] || null;
     renderTaskUI();
+    notifyTaskChanged();
   } catch (err) {
     console.error('loadTasks failed', err);
   }
@@ -205,6 +211,7 @@ async function runTaskStart({ assetIDs = null, overrides = null } = {}) {
       },
     });
     state.task = task;
+    notifyTaskChanged();
     emit('task-screening-started', {
       sourceId: src.id,
       force: Boolean(scope.force),
@@ -243,6 +250,7 @@ async function taskAction(action) {
     const idx = (state.taskList || []).findIndex((t) => t && t.id === task.id);
     if (idx >= 0) state.taskList[idx] = task;
     renderTaskUI();
+    notifyTaskChanged();
     toast(`已${labels[action]}任务`, 'success');
     if (action === 'cancel' || action === 'resume') scheduleRefresh(300);
     if (action === 'resume') loadTasks();
@@ -262,22 +270,33 @@ function ssePayload(evt) {
 function onTaskEvent(evt) {
   const task = evt?.task;
   if (!task) return;
+  const prevId = state.task?.id || '';
+  const prevStatus = state.task?.status || '';
   const listIdx = (state.taskList || []).findIndex((t) => t && t.id === task.id);
   if (listIdx >= 0) state.taskList[listIdx] = task;
+  let assigned = false;
   if (state.task && state.task.id === task.id) {
     state.task = task;
     renderTaskUI();
+    assigned = true;
   } else if (task.source_id === state.currentSourceId && ['running', 'queued', 'paused'].includes(task.status)) {
     state.task = task;
     renderTaskUI();
+    assigned = true;
   } else if (!state.task && task.source_id === state.currentSourceId) {
     state.task = task;
     renderTaskUI();
+    assigned = true;
+  }
+  if (assigned && (state.task?.id !== prevId || state.task?.status !== prevStatus)) {
+    notifyTaskChanged();
   }
   if (evt.type === 'task.status') {
+    if (['queued', 'running', 'paused', 'done', 'cancelled', 'failed'].includes(task.status)) {
+      emit('task-status-changed', task);
+    }
     if (task.status === 'done' || task.status === 'cancelled' || task.status === 'failed' || task.status === 'paused') {
       scheduleRefresh(150);
-      emit('task-status-changed', task);
     }
   }
 }
@@ -433,7 +452,9 @@ export function initTasks() {
   on('render-task', renderTaskUI);
   on('source-changed', () => {
     state.task = null;
+    state.taskList = [];
     renderTaskUI();
+    notifyTaskChanged();
     loadTasks();
   });
   on('ruleset-changed', renderTaskUI);

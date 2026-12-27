@@ -16,6 +16,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -119,6 +121,8 @@ class PhotoLibraryPlugin : MyGoPlugin {
             "setKeepAlive" -> setKeepAlive(args, reply)
             "getKeepAliveState" -> getKeepAliveState(reply)
             "requestIgnoreBatteryOptimizations" -> requestIgnoreBatteryOptimizations(reply)
+            "checkNetworkPermission" -> checkNetworkPermission(args, reply)
+            "openAppSettings" -> openAppSettings(reply)
             else -> reply.failure(PluginFailure("NoMethod", method))
         }
     }
@@ -246,6 +250,59 @@ class PhotoLibraryPlugin : MyGoPlugin {
         } catch (_: Exception) {
             false
         }
+    }
+
+    // MARK: - Network permission compatibility
+
+    private fun checkNetworkPermission(args: JSONObject, reply: PluginReply) {
+        val ctx = PluginHost.context
+        var wifiConnected = false
+        var pathSatisfied = false
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val caps = if (network != null) cm?.getNetworkCapabilities(network) else null
+            if (caps != null) {
+                val wifiTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                wifiConnected = wifiTransport
+                pathSatisfied = wifiTransport || hasInternet
+            }
+        } catch (_: Exception) {
+            // Permission or system service unavailable: report no Wi-Fi.
+        }
+        val ok = wifiConnected && pathSatisfied
+        val status = if (ok) "ok" else "no_wifi"
+        val detail = if (ok) "" else "当前未连接 Wi-Fi，请连接到与 Mac Hub 同一局域网的 WLAN"
+        reply.success(
+            JSONObject()
+                .put("status", status)
+                .put("cellularRestricted", false)
+                .put("localNetworkDenied", false)
+                .put("wifiConnected", wifiConnected)
+                .put("pathSatisfied", pathSatisfied)
+                .put("detail", detail),
+        )
+    }
+
+    private fun openAppSettings(reply: PluginReply) {
+        val ctx = PluginHost.context
+        val detailIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${ctx.packageName}"),
+        )
+        if (tryStartSettingsIntent(detailIntent)) {
+            reply.success(JSONObject().put("ok", true))
+            return
+        }
+        val fallback = Intent(Settings.ACTION_SETTINGS)
+        if (tryStartSettingsIntent(fallback)) {
+            reply.success(JSONObject().put("ok", true))
+            return
+        }
+        reply.failure(PluginFailure("OpenSettingsFailed", "no app settings activity available"))
     }
 
     // MARK: - Permission

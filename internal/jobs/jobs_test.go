@@ -1038,3 +1038,36 @@ func TestRunnerSyncActiveRoutingWhilePaused(t *testing.T) {
 		}
 	}
 }
+
+func TestCancelBySourceMarksPersistedActiveTasksCancelledOnlyForSource(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	addLocalSource(t, ctx, st, "cancel-src-a")
+	addLocalSource(t, ctx, st, "cancel-src-b")
+	running, _ := createTask(t, ctx, st, "cancel-src-a", protocol.TaskStatusRunning, protocol.TaskScope{})
+	paused, _ := createTask(t, ctx, st, "cancel-src-a", protocol.TaskStatusPaused, protocol.TaskScope{})
+	queued, _ := createTask(t, ctx, st, "cancel-src-a", protocol.TaskStatusQueued, protocol.TaskScope{})
+	otherQueued, _ := createTask(t, ctx, st, "cancel-src-b", protocol.TaskStatusQueued, protocol.TaskScope{})
+	done, _ := createTask(t, ctx, st, "cancel-src-a", protocol.TaskStatusDone, protocol.TaskScope{})
+
+	r := NewRunner(st, NewBroker(), &mockPreviewer{})
+	r.CancelBySource("cancel-src-a")
+
+	for _, id := range []string{running.ID, paused.ID, queued.ID} {
+		tk, err := st.GetTask(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tk.Status != protocol.TaskStatusCancelled || tk.FinishedAt == nil {
+			t.Fatalf("task %s should be cancelled with finished_at: %+v", id, tk)
+		}
+	}
+	other, err := st.GetTask(ctx, otherQueued.ID)
+	if err != nil || other.Status != protocol.TaskStatusQueued {
+		t.Fatalf("other source task changed: %+v err=%v", other, err)
+	}
+	doneAfter, err := st.GetTask(ctx, done.ID)
+	if err != nil || doneAfter.Status != protocol.TaskStatusDone {
+		t.Fatalf("done task changed: %+v err=%v", doneAfter, err)
+	}
+}

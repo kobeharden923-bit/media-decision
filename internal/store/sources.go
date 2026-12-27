@@ -154,16 +154,82 @@ func (s *Store) UpdateSource(ctx context.Context, src *protocol.Source) error {
 	return nil
 }
 
-// DeleteSource removes a source and cascades assets/decisions/intents/tasks.
+// DeleteSource removes a source and all source-scoped rows. It keeps the
+// historical signature; callers that need the exclusive preview keys for
+// disk-cache cleanup should use DeleteSourceReturningPreviewKeys.
 func (s *Store) DeleteSource(ctx context.Context, id string) error {
-	res, err := s.writeDB.ExecContext(ctx, `DELETE FROM sources WHERE id = ?`, id)
+	_, err := s.DeleteSourceReturningPreviewKeys(ctx, id)
+	return err
+}
+
+// DeleteSourceReturningPreviewKeys removes a source together with its assets,
+// decisions, delete intents, screening tasks, Vision features and embeddings
+// in one write transaction. It returns preview keys that were referenced only
+// by this source (not shared with any other source) so the caller can delete
+// those preview cache entries after the transaction commits.
+func (s *Store) DeleteSourceReturningPreviewKeys(ctx context.Context, id string) ([]string, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sources WHERE id = ?`, id).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
 	}
-	return nil
+
+	keys := make([]string, 0)
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT preview_key FROM assets
+		WHERE source_id = ? AND preview_key IS NOT NULL AND preview_key != ''
+		  AND preview_key NOT IN (
+			SELECT DISTINCT preview_key FROM assets
+			WHERE source_id != ? AND preview_key IS NOT NULL AND preview_key != ''
+		  )
+		ORDER BY preview_key`, id, id)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// Delete explicitly by source_id instead of relying solely on legacy
+	// foreign-key cascades, so old databases never keep orphaned rows.
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{`DELETE FROM delete_intents WHERE source_id = ?`, []any{id}},
+		{`DELETE FROM decisions WHERE source_id = ? OR asset_id IN (SELECT id FROM assets WHERE source_id = ?)`, []any{id, id}},
+		{`DELETE FROM asset_vision_features WHERE source_id = ? OR asset_id IN (SELECT id FROM assets WHERE source_id = ?)`, []any{id, id}},
+		{`DELETE FROM asset_embeddings WHERE source_id = ? OR asset_id IN (SELECT id FROM assets WHERE source_id = ?)`, []any{id, id}},
+		{`DELETE FROM screening_tasks WHERE source_id = ?`, []any{id}},
+		{`DELETE FROM assets WHERE source_id = ?`, []any{id}},
+		{`DELETE FROM sources WHERE id = ?`, []any{id}},
+	}
+	for _, stmt := range statements {
+		if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
 // TouchSourceScan records the last scan time.

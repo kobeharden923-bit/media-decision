@@ -444,14 +444,55 @@ async function rescanCurrent() {
   }
 }
 
+function clearFrontendStateForDeletedSource() {
+  emit('preview-close');
+  state.task = null;
+  state.taskList = [];
+  state.selected.clear();
+  state.lastSelectedAssetId = null;
+  state.batchMode = false;
+  state.currentAssetId = null;
+  state.currentAsset = null;
+  state.inspectorFrames = [];
+  state.inspectorPreviewIndex = 0;
+  const g = state.gallery;
+  g.items = [];
+  g.total = 0;
+  g.page = 0;
+  g.hasMore = false;
+  g.loading = false;
+  g.loadingMore = false;
+  g.error = '';
+  g.statusTab = 'all';
+  g.q = '';
+  g.counts = { all: 0, kept: 0, review: 0, filtered: 0, pending: 0, error: 0 };
+  g.semanticMode = false;
+  g.semanticActive = false;
+  g.semanticQuery = '';
+  g.semanticLoading = false;
+  g.semanticError = '';
+  g.semanticTotal = 0;
+  g.semanticIndexed = 0;
+  const input = document.getElementById('gallerySearch');
+  if (input) input.value = '';
+  emit('render-task');
+  emit('task-status-changed', { status: 'cancelled' });
+}
+
 async function deleteCurrent() {
   const src = currentSource();
   if (!src) return;
-  const ok = await confirmAction('删除媒体源', `确定删除「${src.name}」及其资产/决策/任务记录吗？不会删除磁盘原文件。`, '删除源');
+  const ok = await confirmAction(
+    '删除媒体源',
+    `确定删除「${src.name}」吗？\n仅删除 Hub 上的索引、决策、任务记录与预览缓存，不会删除手机或磁盘上的原图文件，也不会删除磁盘上的本地源目录。`,
+    '删除源',
+  );
   if (!ok) return;
   try {
-    await api(`/api/v1/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' });
-    toast('媒体源已删除', 'success');
+    const res = await api(`/api/v1/sources/${encodeURIComponent(src.id)}`, { method: 'DELETE' });
+    const removed = Number(res?.removed_previews || 0);
+    toast(removed > 0 ? `媒体源已删除，同时清理 ${removed} 个预览缓存` : '媒体源已删除', 'success');
+    clearFrontendStateForDeletedSource();
     await loadSources(true);
   } catch (err) {
     toast(`删除失败: ${err.message}`, 'error');
@@ -482,10 +523,11 @@ async function refreshSourcesSilently() {
     renderSources();
     return;
   }
+  if (prevId) clearFrontendStateForDeletedSource();
   state.currentSourceId = nextId;
   persistenceSet('source', nextId);
   renderSources();
-  await loadFolders();
+  if (nextId) await loadFolders();
   emit('source-changed');
 }
 

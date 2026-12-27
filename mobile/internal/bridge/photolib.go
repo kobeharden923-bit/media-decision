@@ -136,6 +136,24 @@ type PhotoLibrary interface {
 	TrashAssets(ctx context.Context, localIDs []string) ([]TrashOutcome, error)
 }
 
+// NetworkPermissionState is the network permission / connectivity snapshot
+// reported by the native plugin and returned in /_mobile/status.
+type NetworkPermissionState struct {
+	Status             string `json:"status"`
+	CellularRestricted bool   `json:"cellularRestricted"`
+	LocalNetworkDenied bool   `json:"localNetworkDenied"`
+	WifiConnected      bool   `json:"wifiConnected"`
+	PathSatisfied      bool   `json:"pathSatisfied"`
+	Detail             string `json:"detail,omitempty"`
+}
+
+// NetworkPermissionProvider is an optional PhotoLibrary extension implemented
+// by the native iOS/Android plugins and MockPhotoLibrary.
+type NetworkPermissionProvider interface {
+	CheckNetworkPermission(ctx context.Context, probe bool) (NetworkPermissionState, error)
+	OpenAppSettings(ctx context.Context) error
+}
+
 // MockPhotoLibrary is a thread-safe in-memory PhotoLibrary for tests and the
 // desktop fallback build.
 type MockPhotoLibrary struct {
@@ -173,26 +191,35 @@ type MockPhotoLibrary struct {
 	batteryOptCalls   int
 	batteryOptErr     error
 	batteryOptIgnored bool
+
+	networkPermissionState NetworkPermissionState
+	networkPermissionCalls int
+	networkProbeCalls      int
+	networkPermissionErr   error
+	openSettingsCalls      int
+	openSettingsErr        error
 }
 
 var _ AlbumLister = (*MockPhotoLibrary)(nil)
 var _ MediaStreamProvider = (*MockPhotoLibrary)(nil)
 var _ DeviceInfoProvider = (*MockPhotoLibrary)(nil)
 var _ KeepAliveProvider = (*MockPhotoLibrary)(nil)
+var _ NetworkPermissionProvider = (*MockPhotoLibrary)(nil)
 
 // NewMockPhotoLibrary creates a mock library with authorized permission.
 func NewMockPhotoLibrary(assets ...NativeAsset) *MockPhotoLibrary {
 	m := &MockPhotoLibrary{
-		permission:     PermissionAuthorized,
-		getByID:        map[string]int{},
-		customFrames:   map[string][][]byte{},
-		customDur:      map[string]float64{},
-		frameErrors:    map[string]error{},
-		trashOutcomes:  map[string]TrashOutcome{},
-		trashed:        map[string]bool{},
-		customMedia:    map[string][]byte{},
-		customMime:     map[string]string{},
-		keepAliveState: KeepAliveState{NotificationGranted: true},
+		permission:             PermissionAuthorized,
+		getByID:                map[string]int{},
+		customFrames:           map[string][][]byte{},
+		customDur:              map[string]float64{},
+		frameErrors:            map[string]error{},
+		trashOutcomes:          map[string]TrashOutcome{},
+		trashed:                map[string]bool{},
+		customMedia:            map[string][]byte{},
+		customMime:             map[string]string{},
+		keepAliveState:         KeepAliveState{NotificationGranted: true},
+		networkPermissionState: defaultNetworkPermissionState(),
 	}
 	m.assets = append(m.assets, assets...)
 	return m
@@ -563,6 +590,9 @@ func (m *MockPhotoLibrary) ResetCounters() {
 	m.trashCalls = nil
 	m.framesReqs = nil
 	m.scanReqs = nil
+	m.networkPermissionCalls = 0
+	m.networkProbeCalls = 0
+	m.openSettingsCalls = 0
 }
 
 // StartMediaServer starts an in-process 127.0.0.1 loopback HTTP server serving
@@ -774,4 +804,74 @@ func (m *MockPhotoLibrary) BatteryOptCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.batteryOptCalls
+}
+
+// --- NetworkPermissionProvider mock methods ---
+
+func (m *MockPhotoLibrary) CheckNetworkPermission(ctx context.Context, probe bool) (NetworkPermissionState, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return NetworkPermissionState{}, err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.networkPermissionCalls++
+	if probe {
+		m.networkProbeCalls++
+	}
+	if m.networkPermissionErr != nil {
+		return m.networkPermissionState, m.networkPermissionErr
+	}
+	return m.networkPermissionState, nil
+}
+
+func (m *MockPhotoLibrary) OpenAppSettings(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.openSettingsCalls++
+	return m.openSettingsErr
+}
+
+func (m *MockPhotoLibrary) SetNetworkPermissionState(st NetworkPermissionState) {
+	m.mu.Lock()
+	m.networkPermissionState = st
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) SetNetworkPermissionError(err error) {
+	m.mu.Lock()
+	m.networkPermissionErr = err
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) SetOpenAppSettingsError(err error) {
+	m.mu.Lock()
+	m.openSettingsErr = err
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) NetworkPermissionCalls() (total int, probes int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.networkPermissionCalls, m.networkProbeCalls
+}
+
+func (m *MockPhotoLibrary) ResetNetworkPermissionCalls() {
+	m.mu.Lock()
+	m.networkPermissionCalls = 0
+	m.networkProbeCalls = 0
+	m.openSettingsCalls = 0
+	m.mu.Unlock()
+}
+
+func (m *MockPhotoLibrary) OpenAppSettingsCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.openSettingsCalls
 }

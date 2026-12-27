@@ -168,6 +168,8 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("Hub events HTTP %d", resp.StatusCode)
 	}
+	b.eventConnected.Store(true)
+	defer b.eventConnected.Store(false)
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 2<<20)

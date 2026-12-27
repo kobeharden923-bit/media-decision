@@ -885,3 +885,163 @@ func TestUpsertAssetsBatchNewConflictPreservePreviewAndRollback(t *testing.T) {
 		t.Fatalf("asset total=%d want 3", total)
 	}
 }
+
+func TestDeleteSourceReturningPreviewKeysCleansAllTablesAndPreservesShared(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	rs := &protocol.RuleSet{ID: "rules-del", Name: "del", Checks: []protocol.Check{{Name: "matches_brief", Type: "yesno", Enabled: true}}}
+	if err := s.CreateRuleSet(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	src1 := &protocol.Source{ID: "src-del-1", Name: "one", Kind: protocol.SourceKindMobile}
+	src2 := &protocol.Source{ID: "src-del-2", Name: "two", Kind: protocol.SourceKindMobile}
+	if err := s.CreateSource(ctx, src1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSource(ctx, src2); err != nil {
+		t.Fatal(err)
+	}
+
+	a1, err := s.UpsertAsset(ctx, src1.ID, protocol.AssetInput{
+		AssetKey: "a1.jpg", RelPath: "a1.jpg", Filename: "a1.jpg", MediaType: "image",
+		Size: 10, Fingerprint: "fp-a1", PreviewKey: "exclusive-key-1", PreviewFrameCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := s.UpsertAsset(ctx, src1.ID, protocol.AssetInput{
+		AssetKey: "a2.jpg", RelPath: "a2.jpg", Filename: "a2.jpg", MediaType: "image",
+		Size: 10, Fingerprint: "fp-a2", PreviewKey: "shared-key", PreviewFrameCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.UpsertAsset(ctx, src1.ID, protocol.AssetInput{
+		AssetKey: "a3.jpg", RelPath: "a3.jpg", Filename: "a3.jpg", MediaType: "image",
+		Size: 10, Fingerprint: "fp-a3", PreviewKey: "exclusive-key-2", PreviewFrameCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := s.UpsertAsset(ctx, src2.ID, protocol.AssetInput{
+		AssetKey: "b1.jpg", RelPath: "b1.jpg", Filename: "b1.jpg", MediaType: "image",
+		Size: 10, Fingerprint: "fp-b1", PreviewKey: "shared-key", PreviewFrameCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := s.UpsertAsset(ctx, src2.ID, protocol.AssetInput{
+		AssetKey: "b2.jpg", RelPath: "b2.jpg", Filename: "b2.jpg", MediaType: "image",
+		Size: 10, Fingerprint: "fp-b2", PreviewKey: "other-source-key", PreviewFrameCount: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: a1, SourceID: src1.ID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
+		AssetFingerprint: "fp-a1", Status: protocol.StatusKept, Scores: map[string]float64{"matches_brief": 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: b1, SourceID: src2.ID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
+		AssetFingerprint: "fp-b1", Status: protocol.StatusReview, Scores: map[string]float64{"matches_brief": 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateDeleteIntent(ctx, &protocol.DeleteIntent{
+		SourceID: src1.ID, AssetID: a1, AssetKey: "a1.jpg", Reason: "test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertAssetVision(ctx, protocol.AssetVision{
+		AssetID: a1, SourceID: src1.ID, AssetFingerprint: "fp-a1", PersonCount: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertAssetVision(ctx, protocol.AssetVision{
+		AssetID: b1, SourceID: src2.ID, AssetFingerprint: "fp-b1", PersonCount: 2,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	vec := []byte{0, 0, 128, 63, 0, 0, 0, 64}
+	if err := s.UpsertAssetEmbeddings(ctx, []AssetEmbedding{
+		{AssetID: a2, SourceID: src1.ID, ModelID: "test-model", AssetFingerprint: "fp-a2", Dim: 2, Vector: vec},
+		{AssetID: b1, SourceID: src2.ID, ModelID: "test-model", AssetFingerprint: "fp-b1", Dim: 2, Vector: vec},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateTask(ctx, &protocol.ScreeningTask{
+		ID: "task-del", SourceID: src1.ID, RuleSetID: rs.ID, RuleSignature: rs.Signature,
+		Status: protocol.TaskStatusPaused, Scope: protocol.TaskScope{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	keys, err := s.DeleteSourceReturningPreviewKeys(ctx, src1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 || keys[0] != "exclusive-key-1" || keys[1] != "exclusive-key-2" {
+		t.Fatalf("exclusive preview keys mismatch: %+v", keys)
+	}
+
+	count := func(table, where string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := s.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE "+where, args...).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		table string
+		where string
+	}{
+		{"assets", "source_id=?"},
+		{"decisions", "source_id=?"},
+		{"screening_tasks", "source_id=?"},
+		{"delete_intents", "source_id=?"},
+		{"asset_vision_features", "source_id=?"},
+		{"asset_embeddings", "source_id=?"},
+	} {
+		if n := count(tc.table, tc.where, src1.ID); n != 0 {
+			t.Fatalf("%s still has %d rows for deleted source", tc.table, n)
+		}
+	}
+	if _, err := s.GetSource(ctx, src1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted source lookup err=%v want ErrNotFound", err)
+	}
+
+	// Other source rows and its shared preview key remain intact.
+	if got, err := s.GetSource(ctx, src2.ID); err != nil || got.ID != src2.ID {
+		t.Fatalf("other source lost: %+v err=%v", got, err)
+	}
+	if n := count("assets", "source_id=?", src2.ID); n != 2 {
+		t.Fatalf("other source assets=%d want 2", n)
+	}
+	if n := count("decisions", "source_id=?", src2.ID); n != 1 {
+		t.Fatalf("other source decisions=%d want 1", n)
+	}
+	if n := count("asset_vision_features", "source_id=?", src2.ID); n != 1 {
+		t.Fatalf("other source vision=%d want 1", n)
+	}
+	if n := count("asset_embeddings", "source_id=?", src2.ID); n != 1 {
+		t.Fatalf("other source embeddings=%d want 1", n)
+	}
+	if n := count("assets", "id=? AND preview_key=?", b1, "shared-key"); n != 1 {
+		t.Fatalf("other source shared preview asset lost")
+	}
+	if n := count("assets", "id=? AND preview_key=?", b2, "other-source-key"); n != 1 {
+		t.Fatalf("other source preview asset lost")
+	}
+	if _, err := s.DeleteSourceReturningPreviewKeys(ctx, src1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete err=%v want ErrNotFound", err)
+	}
+}

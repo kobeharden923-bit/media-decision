@@ -91,14 +91,28 @@ func (s *Server) handleGetSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteSource(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.Store.DeleteSource(r.Context(), id); err != nil {
+	if s.Runner != nil {
+		s.Runner.CancelBySource(id)
+	}
+	s.cancelMobileSync(id)
+	s.failPendingStreams(id)
+	previewKeys, err := s.Store.DeleteSourceReturningPreviewKeys(r.Context(), id)
+	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	s.cancelMobileSync(id)
-	data, _ := json.Marshal(map[string]any{"source_id": id, "action": "deleted"})
+	removedPreviews := 0
+	if s.Previewer != nil && len(previewKeys) > 0 {
+		removedPreviews = s.Previewer.RemoveKeys(previewKeys)
+	}
+	data, _ := json.Marshal(map[string]any{
+		"source_id": id, "action": "deleted", "removed_previews": removedPreviews,
+	})
 	s.publish(protocol.SSEEvent{Type: "sources.changed", SourceID: id, Data: data})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "source_id": id, "removed_previews": removedPreviews,
+		"removed_preview_keys": len(previewKeys),
+	})
 }
 
 func (s *Server) handleScanSource(w http.ResponseWriter, r *http.Request) {

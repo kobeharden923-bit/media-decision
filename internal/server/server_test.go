@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -2865,6 +2866,202 @@ func TestCalibrationApplyDuringRunningTaskSyncsTaskAndDecisions(t *testing.T) {
 		decodeJSONBody(t, rec, &detail)
 		if detail.Decision == nil || detail.Decision.RuleSignature != newSig || detail.Status == protocol.StatusPending {
 			t.Fatalf("asset %d straggler after calibration apply: %+v", item.ID, detail)
+		}
+	}
+}
+
+type blockingDecisionEngine struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingDecisionEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	return nil, nil, 0, 0, ctx.Err()
+}
+
+func TestDeleteSourceCancelsRunningTaskAndCleansRowsAndPreviews(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, defaultRT(t))
+	eng := &blockingDecisionEngine{started: make(chan struct{})}
+	e.srv.Runner.EngineFactory = func(cfg protocol.Settings) decision.Engine { return eng }
+
+	// Preview cache entries: one exclusive to source 1, one shared with source 2.
+	if err := e.srv.Previewer.SaveUploadedFrames("exclusive-preview", [][]byte{[]byte("exclusive-frame")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.Previewer.SaveUploadedFrames("shared-preview", [][]byte{[]byte("shared-frame")}); err != nil {
+		t.Fatal(err)
+	}
+
+	createMobile := func(name string) protocol.Source {
+		rec := e.do("POST", "/api/v1/sources", map[string]any{"name": name, "kind": "mobile"}, nil)
+		mustStatus(t, rec, 201)
+		var src protocol.Source
+		decodeJSONBody(t, rec, &src)
+		return src
+	}
+	src := createMobile("delete-running-phone")
+	other := createMobile("keep-phone")
+
+	rec := e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 1,
+		Assets: []protocol.MobileAsset{
+			{
+				AssetKey: "ex1.jpg", RelPath: "DCIM/ex1.jpg", Filename: "ex1.jpg", MediaType: "image",
+				Size: 100, Mtime: 1700000100, Fingerprint: "fp-ex1",
+				PreviewKey: "exclusive-preview", PreviewFrameCount: 1,
+			},
+			{
+				AssetKey: "ex2.jpg", RelPath: "DCIM/ex2.jpg", Filename: "ex2.jpg", MediaType: "image",
+				Size: 100, Mtime: 1700000101, Fingerprint: "fp-ex2",
+				PreviewKey: "shared-preview", PreviewFrameCount: 1,
+			},
+		},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	rec = e.do("POST", "/api/v1/mobile/"+other.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 1,
+		Assets: []protocol.MobileAsset{{
+			AssetKey: "keep.jpg", RelPath: "DCIM/keep.jpg", Filename: "keep.jpg", MediaType: "image",
+			Size: 100, Mtime: 1700000102, Fingerprint: "fp-keep",
+			PreviewKey: "shared-preview", PreviewFrameCount: 1,
+		}},
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	// Fetch asset ids for the source being deleted.
+	rec = e.do("GET", "/api/v1/assets?source_id="+src.ID+"&page_size=10", nil, nil)
+	mustStatus(t, rec, 200)
+	var page protocol.AssetPage
+	decodeJSONBody(t, rec, &page)
+	if len(page.Items) != 2 {
+		t.Fatalf("source assets=%d want 2", len(page.Items))
+	}
+	var exAsset protocol.Asset
+	for _, a := range page.Items {
+		if a.AssetKey == "ex1.jpg" {
+			exAsset = a
+		}
+	}
+	if exAsset.ID == 0 {
+		t.Fatal("missing ex1.jpg asset")
+	}
+
+	// Seed every source-scoped table that delete must clean.
+	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
+		AssetID: exAsset.ID, SourceID: src.ID, RuleSetID: "seed-rule", RuleSignature: "seed-sig",
+		AssetFingerprint: exAsset.Fingerprint, Status: protocol.StatusFiltered, Scores: map[string]float64{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.CreateDeleteIntent(ctx, &protocol.DeleteIntent{
+		SourceID: src.ID, AssetID: exAsset.ID, AssetKey: exAsset.AssetKey, Reason: "seed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpsertAssetVision(ctx, protocol.AssetVision{
+		AssetID: exAsset.ID, SourceID: src.ID, AssetFingerprint: exAsset.Fingerprint, PersonCount: 1,
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.UpsertAssetEmbeddings(ctx, []store.AssetEmbedding{{
+		AssetID: exAsset.ID, SourceID: src.ID, ModelID: "seed-model",
+		AssetFingerprint: exAsset.Fingerprint, Dim: 2, Vector: []byte{1, 2, 3, 4},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
+	mustStatus(t, rec, 200)
+	var active protocol.RuleSet
+	decodeJSONBody(t, rec, &active)
+
+	ch, unsub := e.broker.Subscribe()
+	defer unsub()
+	col := collectEvents(ch)
+
+	rec = e.do("POST", "/api/v1/tasks", map[string]any{
+		"source_id": src.ID, "rule_set_id": store.ActiveRuleSetID, "rule_signature": active.Signature,
+		"scope": map[string]any{"concurrency": 1},
+	}, nil)
+	mustStatus(t, rec, 201)
+	var task protocol.ScreeningTask
+	decodeJSONBody(t, rec, &task)
+
+	// Wait until the screening goroutine is actually in Evaluate and blocked.
+	select {
+	case <-eng.started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for running screening engine to start")
+	}
+
+	rec = e.do("DELETE", "/api/v1/sources/"+src.ID, nil, nil)
+	mustStatus(t, rec, 200)
+	var delRes struct {
+		OK                 bool   `json:"ok"`
+		SourceID           string `json:"source_id"`
+		RemovedPreviews    int    `json:"removed_previews"`
+		RemovedPreviewKeys int    `json:"removed_preview_keys"`
+	}
+	decodeJSONBody(t, rec, &delRes)
+	if !delRes.OK || delRes.SourceID != src.ID || delRes.RemovedPreviews != 1 || delRes.RemovedPreviewKeys != 1 {
+		t.Fatalf("delete response mismatch: %+v", delRes)
+	}
+
+	// The running task goroutine was safely cancelled before deletion.
+	evs := waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
+		return len(eventsOfType(evs, "sources.changed", src.ID)) >= 1
+	})
+	taskEvs := eventsOfType(evs, "task.status", src.ID)
+	if len(taskEvs) == 0 {
+		t.Fatalf("expected task.status event during source delete cancel, got %+v", evs)
+	}
+	lastTaskEv := taskEvs[len(taskEvs)-1]
+	if lastTaskEv.Task == nil || lastTaskEv.Task.ID != task.ID || lastTaskEv.Task.Status != protocol.TaskStatusCancelled {
+		t.Fatalf("task should be cancelled before source delete: %+v", lastTaskEv.Task)
+	}
+
+	// Every source-scoped table has zero rows for the deleted source.
+	for _, table := range []string{"assets", "decisions", "screening_tasks", "delete_intents", "asset_vision_features", "asset_embeddings"} {
+		var n int
+		if err := e.st.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE source_id=?", src.ID).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s still has %d rows for deleted source", table, n)
+		}
+	}
+	if _, err := e.st.GetSource(ctx, src.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted source still exists: %v", err)
+	}
+
+	// Disk preview cleanup: exclusive removed, shared and other source untouched.
+	if _, err := os.Stat(filepath.Join(e.srv.Previewer.Dir, "exclusive-preview")); !os.IsNotExist(err) {
+		t.Fatalf("exclusive preview dir should be removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.srv.Previewer.Dir, "shared-preview", "0.jpg")); err != nil {
+		t.Fatalf("shared preview dir should survive: %v", err)
+	}
+	if _, err := e.st.GetSource(ctx, other.ID); err != nil {
+		t.Fatalf("other source should survive: %v", err)
+	}
+	var otherAssets int
+	if err := e.st.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM assets WHERE source_id=?", other.ID).Scan(&otherAssets); err != nil || otherAssets != 1 {
+		t.Fatalf("other source assets=%d err=%v", otherAssets, err)
+	}
+
+	// No late writes from the cancelled goroutine after the response returned.
+	time.Sleep(150 * time.Millisecond)
+	for _, table := range []string{"assets", "decisions", "screening_tasks", "delete_intents"} {
+		var n int
+		if err := e.st.ReadDB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE source_id=?", src.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("late write detected in %s after delete: %d rows", table, n)
 		}
 	}
 }

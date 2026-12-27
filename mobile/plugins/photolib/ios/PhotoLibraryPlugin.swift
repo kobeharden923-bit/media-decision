@@ -4,6 +4,9 @@ import Photos
 import AVFoundation
 import CoreGraphics
 import Darwin
+import CoreTelephony
+import Network
+import WebKit
 
 final class PhotoLibraryPlugin: MyGoPlugin {
     private let mediaServerLock = NSLock()
@@ -23,8 +26,28 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var keepAliveObservers: [NSObjectProtocol] = []
 
+    private let cellularData = CTCellularData()
+    private let networkMonitor = NWPathMonitor()
+    private let networkMonitorQueue = DispatchQueue(label: "dev.mygo.photolib.network-monitor")
+    private let networkProbeQueue = DispatchQueue(label: "dev.mygo.photolib.network-probe")
+    private let networkLock = NSLock()
+    private let hostWebViewLock = NSLock()
+    private var hostWebViewConfigured = false
+    private var cellularRestricted = false
+    private var cellularObserved = false
+    private var pathObserved = false
+    private var pathSatisfied = false
+    private var pathWifi = false
+    private var pathLocalNetworkDenied = false
+    private var lastProbeBlocked = false
+    private var lastNetworkSignature = ""
+
     init() {
         self.registerKeepAliveObservers()
+        self.startNetworkMonitoring()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.configureHostWebView()
+        }
     }
 
     deinit {
@@ -33,6 +56,8 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             center.removeObserver(observer)
         }
         keepAliveObservers.removeAll()
+        self.cellularData.cellularDataRestrictionDidUpdateNotifier = nil
+        self.networkMonitor.cancel()
         audioPlayer?.stop()
         audioPlayer = nil
         let task = backgroundTaskID
@@ -67,6 +92,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     // MARK: - Plugin entry
 
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
+        self.configureHostWebView()
         switch method {
         case "requestPermission":
             requestPermission(reply)
@@ -88,8 +114,270 @@ final class PhotoLibraryPlugin: MyGoPlugin {
             getKeepAliveState(reply)
         case "requestIgnoreBatteryOptimizations":
             reply(.success(["ok": true, "supported": false]))
+        case "checkNetworkPermission":
+            checkNetworkPermission(args, reply)
+        case "openAppSettings":
+            openAppSettings(reply)
         default:
             reply(.failure(PluginFailure("NoMethod", method)))
+        }
+    }
+
+    // MARK: - Network permission detection & settings
+
+    // MARK: - Host WKWebView safe-area / bounce configuration
+
+    private func collectWebViews(in view: UIView, into out: inout [WKWebView]) {
+        if let webView = view as? WKWebView {
+            out.append(webView)
+        }
+        for sub in view.subviews {
+            self.collectWebViews(in: sub, into: &out)
+        }
+    }
+
+    private func applyHostWebViewConfiguration() {
+        self.hostWebViewLock.lock()
+        let done = self.hostWebViewConfigured
+        self.hostWebViewLock.unlock()
+        if done {
+            return
+        }
+        guard let window = PluginHost.window else { return }
+        var webViews: [WKWebView] = []
+        self.collectWebViews(in: window, into: &webViews)
+        if webViews.isEmpty {
+            return
+        }
+        for webView in webViews {
+            let scroll = webView.scrollView
+            scroll.contentInsetAdjustmentBehavior = .never
+            scroll.bounces = false
+            scroll.alwaysBounceVertical = false
+            scroll.alwaysBounceHorizontal = false
+        }
+        self.hostWebViewLock.lock()
+        self.hostWebViewConfigured = true
+        self.hostWebViewLock.unlock()
+    }
+
+    // Idempotently configures the host WKWebView's scroll view to stop WebKit
+    // from adding its own safe-area insets/bounces on top of CSS env().
+    private func configureHostWebView() {
+        self.hostWebViewLock.lock()
+        let done = self.hostWebViewConfigured
+        self.hostWebViewLock.unlock()
+        if done {
+            return
+        }
+        if Thread.isMainThread {
+            self.applyHostWebViewConfiguration()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyHostWebViewConfiguration()
+            }
+        }
+    }
+
+    private func startNetworkMonitoring() {
+        self.cellularData.cellularDataRestrictionDidUpdateNotifier = { [weak self] state in
+            guard let self = self else { return }
+            switch state {
+            case .restricted:
+                self.updateCellularRestriction(restricted: true, observed: true)
+            case .notRestricted:
+                self.updateCellularRestriction(restricted: false, observed: true)
+            case .restrictedStateUnknown:
+                self.updateCellularRestriction(restricted: false, observed: false)
+            @unknown default:
+                self.updateCellularRestriction(restricted: false, observed: false)
+            }
+        }
+        self.networkMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            let satisfied = path.status == .satisfied
+            let wifi = path.usesInterfaceType(.wifi)
+            var localDenied = false
+            if #available(iOS 14.2, *) {
+                localDenied = path.unsatisfiedReason == .localNetworkDenied
+            }
+            self.networkLock.lock()
+            self.pathObserved = true
+            self.pathSatisfied = satisfied
+            self.pathWifi = wifi
+            self.pathLocalNetworkDenied = localDenied
+            self.networkLock.unlock()
+            self.emitNetworkPermissionIfChanged()
+        }
+        self.networkMonitor.start(queue: self.networkMonitorQueue)
+    }
+
+    private func updateCellularRestriction(restricted: Bool, observed: Bool) {
+        self.networkLock.lock()
+        self.cellularRestricted = restricted
+        self.cellularObserved = observed
+        self.networkLock.unlock()
+        self.emitNetworkPermissionIfChanged()
+    }
+
+    private func refreshCellularRestrictionFromSystem() {
+        let state = self.cellularData.restrictedState
+        switch state {
+        case .restricted:
+            self.updateCellularRestriction(restricted: true, observed: true)
+        case .notRestricted:
+            self.updateCellularRestriction(restricted: false, observed: true)
+        case .restrictedStateUnknown:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func networkPermissionDictionary() -> [String: Any] {
+        self.networkLock.lock()
+        let restricted = self.cellularRestricted
+        let denied = self.pathLocalNetworkDenied
+        let probeBlocked = self.lastProbeBlocked
+        let wifi = self.pathWifi
+        let satisfied = self.pathSatisfied
+        let pathSeen = self.pathObserved
+        let cellularSeen = self.cellularObserved
+        self.networkLock.unlock()
+
+        var status = "unknown"
+        var detail = ""
+        if restricted && (!satisfied || !wifi || probeBlocked) {
+            status = "wireless_restricted"
+            detail = "请前往系统设置 → 无线数据，选择「无线局域网」或「无线局域网与蜂窝数据」，并确认开启「本地网络」"
+        } else if denied || (probeBlocked && satisfied && wifi) {
+            status = "local_network_denied"
+            detail = "请在系统设置中开启「本地网络」权限（国行机请同时确认无线数据已选「无线局域网」）"
+        } else if !pathSeen && !cellularSeen {
+            status = "unknown"
+            detail = "正在检测网络权限状态"
+        } else if !satisfied || !wifi {
+            status = "no_wifi"
+            detail = "当前未连接 Wi-Fi，请连接到与 Mac Hub 同一局域网的 WLAN"
+        } else {
+            status = "ok"
+            detail = ""
+        }
+        return [
+            "status": status,
+            "cellularRestricted": restricted,
+            "localNetworkDenied": denied || (probeBlocked && satisfied && wifi),
+            "wifiConnected": wifi,
+            "pathSatisfied": satisfied,
+            "detail": detail,
+        ]
+    }
+
+    private func emitNetworkPermissionIfChanged() {
+        let dict = self.networkPermissionDictionary()
+        let signature = [
+            String(describing: dict["status"] ?? ""),
+            String(describing: dict["cellularRestricted"] ?? ""),
+            String(describing: dict["localNetworkDenied"] ?? ""),
+            String(describing: dict["wifiConnected"] ?? ""),
+            String(describing: dict["pathSatisfied"] ?? ""),
+        ].joined(separator: "|")
+        self.networkLock.lock()
+        let previous = self.lastNetworkSignature
+        if previous.isEmpty {
+            self.lastNetworkSignature = signature
+            self.networkLock.unlock()
+            return
+        }
+        if previous == signature {
+            self.networkLock.unlock()
+            return
+        }
+        self.lastNetworkSignature = signature
+        self.networkLock.unlock()
+        PluginHost.emit("photolib", "networkPermissionChanged", dict)
+    }
+
+    // Sends a minimal mDNS query to the link-local multicast address
+    // 224.0.0.251:5353. It never resolves or contacts any external host and is
+    // only used to trigger the system wireless-data / local-network prompts.
+    private func performLocalNetworkProbe() {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(5353).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("224.0.0.251"))
+        let query: [UInt8] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x09, 0x5f, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x73,
+            0x07, 0x5f, 0x64, 0x6e, 0x73, 0x2d, 0x73, 0x64,
+            0x04, 0x5f, 0x75, 0x64, 0x70,
+            0x05, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
+            0x00,
+            0x00, 0x0c, 0x00, 0x01,
+        ]
+        var blocked = false
+        query.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let sent = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, base, query.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if sent < 0 {
+                let err = errno
+                if err == EPERM || err == EACCES || err == ENETDOWN || err == ENETUNREACH || err == EHOSTUNREACH {
+                    blocked = true
+                }
+            }
+        }
+        close(fd)
+        self.networkLock.lock()
+        self.lastProbeBlocked = blocked
+        self.networkLock.unlock()
+    }
+
+    private func checkNetworkPermission(_ args: [String: Any], _ reply: @escaping PluginReply) {
+        let probe = (args["probe"] as? Bool) ?? ((args["probe"] as? NSNumber)?.boolValue ?? false)
+        self.refreshCellularRestrictionFromSystem()
+        self.networkLock.lock()
+        let wasBlocked = self.lastProbeBlocked
+        self.networkLock.unlock()
+        if !probe && !wasBlocked {
+            reply(.success(self.networkPermissionDictionary()))
+            return
+        }
+        self.networkProbeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.performLocalNetworkProbe()
+            Thread.sleep(forTimeInterval: probe ? 0.30 : 0.12)
+            self.refreshCellularRestrictionFromSystem()
+            let state = self.networkPermissionDictionary()
+            reply(.success(state))
+        }
+    }
+
+    private func openAppSettings(_ reply: @escaping PluginReply) {
+        let open = {
+            guard let url = URL(string: UIApplication.openSettingsURLString) else {
+                reply(.failure(PluginFailure("OpenSettingsFailed", "invalid settings URL")))
+                return
+            }
+            UIApplication.shared.open(url, options: [:]) { success in
+                if success {
+                    reply(.success(["ok": true]))
+                } else {
+                    reply(.failure(PluginFailure("OpenSettingsFailed", "无法打开系统设置")))
+                }
+            }
+        }
+        if Thread.isMainThread {
+            open()
+        } else {
+            DispatchQueue.main.async(execute: open)
         }
     }
 
@@ -327,6 +615,7 @@ final class PhotoLibraryPlugin: MyGoPlugin {
     }
 
     private func handleWillEnterForeground() {
+        self.configureHostWebView()
         endBackgroundRenewal()
         keepAliveLock.lock()
         let enabled = keepAliveEnabled

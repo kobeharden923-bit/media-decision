@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mp "media-decision/mobileapi/protocol"
@@ -54,10 +55,11 @@ type Bridge struct {
 	lastPerm   PermissionStatus
 	thumbCache *localThumbCache
 
-	eventMu     sync.Mutex
-	eventSink   func(HubEvent)
-	eventNotify chan struct{}
-	eventDone   chan struct{}
+	eventMu        sync.Mutex
+	eventSink      func(HubEvent)
+	eventNotify    chan struct{}
+	eventDone      chan struct{}
+	eventConnected atomic.Bool
 
 	mediaEndpointMu sync.Mutex
 	mediaEndpoint   *MediaStreamEndpoint
@@ -69,6 +71,9 @@ type Bridge struct {
 	lastKeepAliveErr      string
 	keepAlivePollInterval time.Duration
 	keepAliveNow          func() time.Time
+
+	networkPermMu     sync.Mutex
+	networkPermission *NetworkPermissionState
 
 	streamsMu     sync.Mutex
 	activeStreams map[string]context.CancelFunc
@@ -206,22 +211,23 @@ func (b *Bridge) UpdateConfig(patch ConfigPatch) (Config, error) {
 
 // StatusResponse is returned by GET /_mobile/status.
 type StatusResponse struct {
-	Configured          bool            `json:"configured"`
-	HubURL              string          `json:"hub_url"`
-	AuthTokenSet        bool            `json:"auth_token_set"`
-	AuthTokenMasked     string          `json:"auth_token_masked,omitempty"`
-	DeviceName          string          `json:"device_name"`
-	DeviceID            string          `json:"device_id"`
-	SourceID            string          `json:"source_id"`
-	LastSyncAt          string          `json:"last_sync_at,omitempty"`
-	DefaultSinceDays    int             `json:"default_since_days"`
-	MaxWidth            int             `json:"max_width"`
-	FrameCount          int             `json:"frame_count"`
-	SelectedAlbums      []string        `json:"selected_albums"`
-	Platform            string          `json:"platform,omitempty"`
-	KeepAlive           KeepAliveStatus `json:"keep_alive"`
-	Sync                SyncStatus      `json:"sync"`
-	PendingDeletesCount int             `json:"pending_deletes_count"`
+	Configured          bool                   `json:"configured"`
+	HubURL              string                 `json:"hub_url"`
+	AuthTokenSet        bool                   `json:"auth_token_set"`
+	AuthTokenMasked     string                 `json:"auth_token_masked,omitempty"`
+	DeviceName          string                 `json:"device_name"`
+	DeviceID            string                 `json:"device_id"`
+	SourceID            string                 `json:"source_id"`
+	LastSyncAt          string                 `json:"last_sync_at,omitempty"`
+	DefaultSinceDays    int                    `json:"default_since_days"`
+	MaxWidth            int                    `json:"max_width"`
+	FrameCount          int                    `json:"frame_count"`
+	SelectedAlbums      []string               `json:"selected_albums"`
+	Platform            string                 `json:"platform,omitempty"`
+	KeepAlive           KeepAliveStatus        `json:"keep_alive"`
+	NetworkPermission   NetworkPermissionState `json:"network_permission"`
+	Sync                SyncStatus             `json:"sync"`
+	PendingDeletesCount int                    `json:"pending_deletes_count"`
 }
 
 func maskToken(token string) string {
@@ -306,21 +312,22 @@ func (b *Bridge) Status(ctx context.Context) StatusResponse {
 	copy(selectedAlbums, cfg.SelectedAlbums)
 	info, _ := b.nativeDeviceInfo(ctx)
 	resp := StatusResponse{
-		Configured:       strings.TrimSpace(cfg.HubURL) != "",
-		HubURL:           cfg.HubURL,
-		AuthTokenSet:     cfg.AuthToken != "",
-		AuthTokenMasked:  maskToken(cfg.AuthToken),
-		DeviceName:       cfg.DeviceName,
-		DeviceID:         cfg.DeviceID,
-		SourceID:         cfg.SourceID,
-		LastSyncAt:       cfg.LastSyncAt,
-		DefaultSinceDays: cfg.DefaultSinceDays,
-		MaxWidth:         cfg.MaxWidth,
-		FrameCount:       cfg.FrameCount,
-		SelectedAlbums:   selectedAlbums,
-		Platform:         strings.TrimSpace(info.Platform),
-		KeepAlive:        b.keepAliveStatus(ctx),
-		Sync:             b.SyncStatus(),
+		Configured:        strings.TrimSpace(cfg.HubURL) != "",
+		HubURL:            cfg.HubURL,
+		AuthTokenSet:      cfg.AuthToken != "",
+		AuthTokenMasked:   maskToken(cfg.AuthToken),
+		DeviceName:        cfg.DeviceName,
+		DeviceID:          cfg.DeviceID,
+		SourceID:          cfg.SourceID,
+		LastSyncAt:        cfg.LastSyncAt,
+		DefaultSinceDays:  cfg.DefaultSinceDays,
+		MaxWidth:          cfg.MaxWidth,
+		FrameCount:        cfg.FrameCount,
+		SelectedAlbums:    selectedAlbums,
+		Platform:          strings.TrimSpace(info.Platform),
+		KeepAlive:         b.keepAliveStatus(ctx),
+		NetworkPermission: b.networkPermissionStatus(ctx),
+		Sync:              b.SyncStatus(),
 	}
 	if strings.TrimSpace(cfg.HubURL) != "" {
 		pctx := ctx
@@ -365,7 +372,11 @@ func (b *Bridge) TestHub(ctx context.Context, patch *ConfigPatch) (TestHubResult
 	start := time.Now()
 	resp, err := b.hubRequest(ctx, cfg, http.MethodGet, "/health", nil, "")
 	if err != nil {
-		return res, fmt.Errorf("连接 Hub 失败: %w", err)
+		msg := fmt.Errorf("连接 Hub 失败: %w", err)
+		if hint := b.NetworkPermissionErrorHint(ctx, err); hint != "" {
+			return res, fmt.Errorf("%w；%s", msg, hint)
+		}
+		return res, msg
 	}
 	healthBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()

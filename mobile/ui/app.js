@@ -28,6 +28,13 @@ const state = {
   lightboxMediaEndpointPromise: null,
   lightboxCancelBusy: false,
   lightboxTouch: null,
+  lightboxZoom: { scale: 1, tx: 0, ty: 0 },
+  lightboxLastTap: null,
+  lightboxAnimating: false,
+  lightboxAnimSeq: 0,
+  lightboxAnimTimer: null,
+  networkPermission: null,
+  networkCheckBusy: false,
   qrStream: null,
   qrTimer: null,
   qrDecoding: false,
@@ -109,6 +116,7 @@ function switchTab(tab) {
   document.querySelectorAll('.tab-view').forEach((sec) => {
     sec.classList.toggle('active', sec.id === (tab === 'gallery' ? 'tabGallery' : tab === 'deletes' ? 'tabDeletes' : 'tabConnect'));
   });
+  $('deleteFooter')?.classList.toggle('hidden', tab !== 'deletes');
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tab);
   });
@@ -261,6 +269,88 @@ function closeBlackoutMode() {
   }
 }
 
+function renderNetworkPermissionBanner() {
+  const banner = $('networkPermBanner');
+  if (!banner) return;
+  const np = state.networkPermission || state.status?.network_permission || null;
+  const status = String(np?.status || '');
+  const configured = Boolean(state.status?.configured || state.status?.hub_url);
+  let show = false;
+  let mode = 'warn';
+  let title = '';
+  let detail = '';
+  let showSettings = false;
+  if (status === 'wireless_restricted') {
+    show = true;
+    mode = 'warn';
+    title = '需要开启网络权限';
+    detail = '国行 iPhone 重装后默认禁止联网，请前往系统设置 → 无线数据，选择「无线局域网」';
+    showSettings = true;
+  } else if (status === 'local_network_denied') {
+    show = true;
+    mode = 'warn';
+    title = '需要开启本地网络权限';
+    detail = '请前往系统设置开启「本地网络」以连接局域网 Hub';
+    showSettings = true;
+  } else if (status === 'no_wifi' && configured) {
+    show = true;
+    mode = 'info';
+    title = '当前未连接 Wi-Fi';
+    detail = '请连接到与 Mac Hub 同一局域网的 WLAN';
+    showSettings = false;
+  }
+  banner.classList.toggle('hidden', !show);
+  if (!show) return;
+  banner.classList.toggle('is-info', mode === 'info');
+  const titleEl = $('networkPermTitle');
+  const detailEl = $('networkPermDetail');
+  if (titleEl) titleEl.textContent = title;
+  if (detailEl) detailEl.textContent = detail;
+  const settingsBtn = $('networkOpenSettingsBtn');
+  const recheckBtn = $('networkRecheckBtn');
+  if (settingsBtn) {
+    settingsBtn.classList.toggle('hidden', !showSettings);
+    settingsBtn.disabled = state.networkCheckBusy;
+  }
+  if (recheckBtn) {
+    recheckBtn.disabled = state.networkCheckBusy;
+    recheckBtn.textContent = state.networkCheckBusy ? '检测中…' : '重新检测';
+  }
+}
+
+function applyNetworkPermissionSnapshot(np, opts = {}) {
+  if (!np || typeof np !== 'object') return null;
+  state.networkPermission = np;
+  if (state.status && typeof state.status === 'object') {
+    state.status.network_permission = np;
+  }
+  renderNetworkPermissionBanner();
+  if (opts.refreshStatus !== false && np.status === 'ok' && state.status?.configured) {
+    refreshStatus(false).catch(() => {});
+  }
+  return np;
+}
+
+async function checkNetworkPermission(probe = false, opts = {}) {
+  if (state.networkCheckBusy) return state.networkPermission;
+  state.networkCheckBusy = true;
+  renderNetworkPermissionBanner();
+  try {
+    const res = await api('/_mobile/network/check', {
+      method: 'POST',
+      body: { probe: Boolean(probe) },
+    });
+    const np = applyNetworkPermissionSnapshot(res?.network_permission || res, opts);
+    return np;
+  } catch (err) {
+    if (!opts.silent) toast(`网络权限检测失败：${err.message}`, 'error');
+    return null;
+  } finally {
+    state.networkCheckBusy = false;
+    renderNetworkPermissionBanner();
+  }
+}
+
 function renderStatus() {
   const st = state.status;
   const configured = !!st?.configured;
@@ -327,6 +417,10 @@ function renderStatus() {
   const count = Number(st?.pending_deletes_count || state.pendingDeletes.length || 0);
   updateDeleteBadge(count);
   renderKeepAliveControls(st);
+  if (st?.network_permission && typeof st.network_permission === 'object') {
+    state.networkPermission = st.network_permission;
+  }
+  renderNetworkPermissionBanner();
   if (state.blackoutOpen) updateBlackoutView();
 
   if (state.tab === 'gallery') {
@@ -914,6 +1008,17 @@ function connectSSE() {
         if (name === 'mobile.keepalive') {
           refreshStatus(false).catch(() => {});
         }
+        if (name === 'mobile.network') {
+          let payload = evt?.data;
+          if (typeof payload === 'string') {
+            try { payload = JSON.parse(payload); } catch { payload = null; }
+          }
+          if (payload && typeof payload === 'object') {
+            applyNetworkPermissionSnapshot(payload);
+          } else {
+            checkNetworkPermission(false, { silent: true, refreshStatus: false }).catch(() => {});
+          }
+        }
       });
     }
     return;
@@ -1013,6 +1118,83 @@ function lightboxAssetThumbUrl(assetId) {
   return `/api/v1/assets/${encodeURIComponent(assetId)}/thumb`;
 }
 
+function lightboxStageWidth() {
+  const stage = $('lightboxStage');
+  return stage && stage.clientWidth ? stage.clientWidth : 0;
+}
+
+function resetLightboxTrackInstant() {
+  const track = $('lightboxTrack');
+  if (!track) return;
+  track.style.transition = 'none';
+  const width = lightboxStageWidth();
+  track.style.transform = width > 0
+    ? `translate3d(${-width}px, 0, 0)`
+    : 'translate3d(-100%, 0, 0)';
+}
+
+function lightboxItemPreviewSrc(item, mode) {
+  if (!item) return '';
+  const localId = lightboxItemLocalId(item, mode);
+  const mediaType = lightboxItemMediaType(item, mode, localId);
+  if (localId) return thumbUrl(localId, mediaType, 720);
+  if (mode === 'deletes' && item.asset_id) return lightboxAssetThumbUrl(item.asset_id);
+  return '';
+}
+
+function lightboxItemIsVideo(item, mode) {
+  if (!item) return false;
+  const localId = lightboxItemLocalId(item, mode);
+  return lightboxItemMediaType(item, mode, localId) === 'video';
+}
+
+function renderLightboxSlideSlots() {
+  const list = currentLightboxList();
+  if (!Array.isArray(list)) return;
+  const idx = state.lightboxIndex;
+  const mode = state.lightboxMode;
+  const prev = list[idx - 1] || null;
+  const next = list[idx + 1] || null;
+  const setSlot = (imgId, badgeId, item) => {
+    const img = $(imgId);
+    const badge = $(badgeId);
+    if (!img) return;
+    img.onerror = null;
+    if (!item) {
+      img.removeAttribute('src');
+      img.style.visibility = 'hidden';
+      if (badge) badge.classList.add('hidden');
+      return;
+    }
+    img.style.visibility = 'visible';
+    const src = lightboxItemPreviewSrc(item, mode);
+    if (src) img.src = src;
+    else img.removeAttribute('src');
+    if (badge) badge.classList.toggle('hidden', !lightboxItemIsVideo(item, mode));
+  };
+  setSlot('lightboxPrevImg', 'lightboxPrevBadge', prev);
+  setSlot('lightboxNextImg', 'lightboxNextBadge', next);
+}
+
+function setLightboxCenterPreview(item, mode) {
+  stopLightboxVideo();
+  resetLightboxZoom({ animate: false });
+  const img = $('lightboxImg');
+  if (img) {
+    img.onerror = null;
+    img.classList.remove('hidden');
+    const src = lightboxItemPreviewSrc(item, mode);
+    if (src) img.src = src;
+    else img.removeAttribute('src');
+    img.dataset.fallbackStep = '0';
+    img.style.transition = 'none';
+    img.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    img.style.visibility = 'visible';
+  }
+  const stage = $('lightboxStage');
+  if (stage) stage.classList.toggle('is-image', !lightboxItemIsVideo(item, mode));
+}
+
 function getLightboxMediaEndpoint() {
   if (state.lightboxMediaEndpoint !== undefined) return Promise.resolve(state.lightboxMediaEndpoint);
   if (state.lightboxMediaEndpointPromise) return state.lightboxMediaEndpointPromise;
@@ -1038,6 +1220,135 @@ function getLightboxMediaEndpoint() {
   return state.lightboxMediaEndpointPromise;
 }
 
+function isLightboxImageActive() {
+  const img = $('lightboxImg');
+  const video = $('lightboxVideo');
+  if (!img || !img.getAttribute('src')) return false;
+  if (img.classList.contains('hidden')) return false;
+  if (video && !video.classList.contains('hidden')) return false;
+  return true;
+}
+
+function lightboxZoomMetrics() {
+  const img = $('lightboxImg');
+  const stage = $('lightboxStage');
+  if (!img || !stage || img.classList.contains('hidden')) return null;
+  const rect = stage.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const baseW = img.clientWidth || rect.width;
+  const baseH = img.clientHeight || rect.height;
+  return {
+    img,
+    stage,
+    rect,
+    baseW,
+    baseH,
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+  };
+}
+
+function clampLightboxTranslation(scale, tx, ty, metrics) {
+  const scaledW = metrics.baseW * scale;
+  const scaledH = metrics.baseH * scale;
+  const maxX = scaledW > metrics.rect.width ? (scaledW - metrics.rect.width) / 2 : 0;
+  const maxY = scaledH > metrics.rect.height ? (scaledH - metrics.rect.height) / 2 : 0;
+  return {
+    tx: Math.max(-maxX, Math.min(maxX, tx)),
+    ty: Math.max(-maxY, Math.min(maxY, ty)),
+  };
+}
+
+function updateLightboxZoomPill() {
+  const pill = $('lightboxZoomPill');
+  if (!pill) return;
+  const z = state.lightboxZoom || { scale: 1 };
+  const active = z.scale > 1.02 && isLightboxImageActive();
+  pill.classList.toggle('hidden', !active);
+  if (active) {
+    const label = z.scale >= 10 ? z.scale.toFixed(0) : z.scale.toFixed(1);
+    pill.textContent = `${label.replace(/\.0$/, '')}x · 点击复原`;
+  }
+}
+
+function applyLightboxZoomTransform(animate = false) {
+  const metrics = lightboxZoomMetrics();
+  const z = state.lightboxZoom || { scale: 1, tx: 0, ty: 0 };
+  const img = $('lightboxImg');
+  if (img) {
+    img.style.transformOrigin = 'center center';
+    img.style.transition = animate ? 'transform 0.2s cubic-bezier(.2,.8,.2,1)' : 'none';
+    img.style.transform = `translate3d(${z.tx}px, ${z.ty}px, 0) scale(${z.scale})`;
+    img.classList.toggle('is-zoomed', z.scale > 1.02);
+  }
+  if (metrics) {
+    metrics.stage.classList.toggle('is-zoomed', z.scale > 1.02);
+  }
+  updateLightboxZoomPill();
+}
+
+function resetLightboxZoom(opts = {}) {
+  state.lightboxZoom = { scale: 1, tx: 0, ty: 0 };
+  const img = $('lightboxImg');
+  if (img) {
+    img.style.transition = opts.animate ? 'transform 0.2s cubic-bezier(.2,.8,.2,1)' : 'none';
+    img.style.transform = 'translate3d(0, 0, 0) scale(1)';
+    img.classList.remove('is-zoomed');
+  }
+  const stage = $('lightboxStage');
+  if (stage) stage.classList.remove('is-zoomed');
+  updateLightboxZoomPill();
+}
+
+function lightboxSmartZoomScale(metrics) {
+  const img = metrics?.img;
+  if (!img || !metrics) return 2.4;
+  const nw = Number(img.naturalWidth || 0) || metrics.baseW;
+  const nh = Number(img.naturalHeight || 0) || metrics.baseH;
+  if (!nw || !nh || !metrics.baseW || !metrics.baseH) return 2.4;
+  const ratio = nw / nh;
+  let scale = 2.4;
+  if (ratio <= 1 / 1.6) {
+    // Long portrait screenshot: fill viewport width.
+    scale = metrics.rect.width / metrics.baseW;
+  } else if (ratio >= 1.8) {
+    // Wide panorama: fill viewport height.
+    scale = metrics.rect.height / metrics.baseH;
+  }
+  return Math.max(2.4, Math.min(4.5, scale));
+}
+
+function zoomLightboxTo(scale, focalClientX, focalClientY, animate = true) {
+  const metrics = lightboxZoomMetrics();
+  if (!metrics) return;
+  const z = state.lightboxZoom || { scale: 1, tx: 0, ty: 0 };
+  const targetScale = Math.max(1, Math.min(6, Number(scale) || 1));
+  if (targetScale <= 1.02) {
+    resetLightboxZoom({ animate });
+    return;
+  }
+  const fx = focalClientX == null ? metrics.cx : focalClientX;
+  const fy = focalClientY == null ? metrics.cy : focalClientY;
+  const vx = fx - metrics.cx;
+  const vy = fy - metrics.cy;
+  const k = targetScale / (z.scale || 1);
+  let tx = vx - k * (vx - z.tx);
+  let ty = vy - k * (vy - z.ty);
+  const clamped = clampLightboxTranslation(targetScale, tx, ty, metrics);
+  state.lightboxZoom = { scale: targetScale, tx: clamped.tx, ty: clamped.ty };
+  applyLightboxZoomTransform(animate);
+}
+
+function toggleLightboxDoubleTap(clientX, clientY) {
+  const metrics = lightboxZoomMetrics();
+  if (!metrics || !isLightboxImageActive()) return;
+  if ((state.lightboxZoom?.scale || 1) > 1.02) {
+    resetLightboxZoom({ animate: true });
+    return;
+  }
+  zoomLightboxTo(lightboxSmartZoomScale(metrics), clientX, clientY, true);
+}
+
 function stopLightboxVideo() {
   const video = $('lightboxVideo');
   if (!video) return;
@@ -1053,23 +1364,35 @@ function closeLightbox() {
   const modal = $('lightboxModal');
   if (!modal || modal.classList.contains('hidden')) return;
   state.lightboxLoadSeq++;
+  state.lightboxAnimSeq++;
+  state.lightboxAnimating = false;
   stopLightboxVideo();
-  const img = $('lightboxImg');
-  if (img) {
+  for (const id of ['lightboxImg', 'lightboxPrevImg', 'lightboxNextImg']) {
+    const img = $(id);
+    if (!img) continue;
     img.onerror = null;
     img.removeAttribute('src');
+    img.style.visibility = id === 'lightboxImg' ? '' : 'hidden';
   }
+  const prevBadge = $('lightboxPrevBadge');
+  const nextBadge = $('lightboxNextBadge');
+  if (prevBadge) prevBadge.classList.add('hidden');
+  if (nextBadge) nextBadge.classList.add('hidden');
   modal.classList.add('hidden');
   state.lightboxOpen = false;
   state.lightboxMode = '';
   state.lightboxIndex = 0;
   state.lightboxCancelBusy = false;
   state.lightboxTouch = null;
-  const stage = $('lightboxStage');
-  if (stage) {
-    stage.style.transition = 'none';
-    stage.style.transform = 'translateX(0)';
+  state.lightboxLastTap = null;
+  resetLightboxZoom({ animate: false });
+  const track = $('lightboxTrack');
+  if (track) {
+    track.style.transition = 'none';
+    track.style.transform = 'translate3d(-100%, 0, 0)';
   }
+  const stage = $('lightboxStage');
+  if (stage) stage.classList.remove('is-image', 'is-zoomed');
 }
 
 function openGalleryLightbox(localId) {
@@ -1092,11 +1415,11 @@ function openLightbox(mode, index) {
   state.lightboxIndex = Math.max(0, Math.min(Number(index) || 0, list.length - 1));
   state.lightboxCancelBusy = false;
   state.lightboxTouch = null;
-  const stage = $('lightboxStage');
-  if (stage) {
-    stage.style.transition = 'none';
-    stage.style.transform = 'translateX(0)';
-  }
+  state.lightboxLastTap = null;
+  state.lightboxAnimating = false;
+  state.lightboxAnimSeq++;
+  resetLightboxZoom({ animate: false });
+  resetLightboxTrackInstant();
   modal.classList.remove('hidden');
   renderLightboxCurrent();
 }
@@ -1135,9 +1458,12 @@ async function setupLightboxImage({ item, seq, mode, localId, mediaType }) {
   stopLightboxVideo();
   const img = $('lightboxImg');
   if (!img) return;
+  const stage = $('lightboxStage');
+  if (stage) stage.classList.add('is-image');
+  resetLightboxZoom({ animate: false });
   img.classList.remove('hidden');
   img.onerror = null;
-  const placeholder = thumbUrl(localId, mediaType, 256);
+  const placeholder = thumbUrl(localId, mediaType, 720);
   const fallback720 = thumbUrl(localId, mediaType, 720);
   img.src = placeholder;
   let candidates = [];
@@ -1172,6 +1498,11 @@ async function setupLightboxImage({ item, seq, mode, localId, mediaType }) {
 
 async function setupLightboxVideo({ item, seq, mode, localId, mediaType }) {
   stopLightboxVideo();
+  const stage = $('lightboxStage');
+  if (stage) stage.classList.remove('is-image');
+  resetLightboxZoom({ animate: false });
+  state.lightboxLastTap = null;
+  state.lightboxTouch = null;
   const img = $('lightboxImg');
   if (img) {
     img.onerror = null;
@@ -1239,6 +1570,40 @@ async function setupLightboxVideo({ item, seq, mode, localId, mediaType }) {
   tryNext();
 }
 
+function showLightboxIndex(index, opts = {}) {
+  if (!state.lightboxOpen) return;
+  const list = currentLightboxList();
+  if (!Array.isArray(list) || list.length === 0) {
+    closeLightbox();
+    return;
+  }
+  const idx = Math.max(0, Math.min(Number(index) || 0, list.length - 1));
+  const mode = state.lightboxMode;
+  const item = list[idx];
+  if (!item) {
+    closeLightbox();
+    return;
+  }
+  state.lightboxIndex = idx;
+  state.lightboxTouch = null;
+  state.lightboxLastTap = null;
+  setLightboxCenterPreview(item, mode);
+  resetLightboxTrackInstant();
+  renderLightboxSlideSlots();
+  renderLightboxChrome();
+  if (opts.upgrade !== false) {
+    const seq = ++state.lightboxLoadSeq;
+    const localId = lightboxItemLocalId(item, mode);
+    const mediaType = lightboxItemMediaType(item, mode, localId);
+    if (mediaType === 'video') {
+      setupLightboxVideo({ item, seq, mode, localId, mediaType }).catch(() => {});
+    } else {
+      setupLightboxImage({ item, seq, mode, localId, mediaType }).catch(() => {});
+    }
+  }
+  if (mode === 'gallery') maybePreloadGalleryForLightbox();
+}
+
 function renderLightboxCurrent() {
   if (!state.lightboxOpen) return;
   const list = currentLightboxList();
@@ -1246,23 +1611,100 @@ function renderLightboxCurrent() {
     closeLightbox();
     return;
   }
-  state.lightboxIndex = Math.max(0, Math.min(state.lightboxIndex, list.length - 1));
-  const item = list[state.lightboxIndex];
-  if (!item) {
-    closeLightbox();
-    return;
+  const idx = Math.max(0, Math.min(state.lightboxIndex, list.length - 1));
+  showLightboxIndex(idx, { upgrade: true });
+}
+
+function waitLightboxTrackTransition(track, timeoutMs = 360) {
+  return new Promise((resolve) => {
+    let finished = false;
+    let timer = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      track.removeEventListener('transitionend', onEnd);
+      if (timer) clearTimeout(timer);
+      if (state.lightboxAnimTimer === timer) state.lightboxAnimTimer = null;
+      resolve();
+    };
+    const onEnd = (ev) => {
+      if (ev.target === track && ev.propertyName === 'transform') finish();
+    };
+    track.addEventListener('transitionend', onEnd);
+    timer = setTimeout(finish, timeoutMs);
+    state.lightboxAnimTimer = timer;
+  });
+}
+
+async function performLightboxTrackSlide(direction, fromOffsetPx, onFinish) {
+  if (!state.lightboxOpen) return false;
+  const stage = $('lightboxStage');
+  const track = $('lightboxTrack');
+  if (!stage || !track) return false;
+  if (state.lightboxAnimating) return false;
+  const seq = ++state.lightboxAnimSeq;
+  state.lightboxAnimating = true;
+  resetLightboxZoom({ animate: false });
+  const width = lightboxStageWidth() || window.innerWidth || 1;
+  const base = -width;
+  const start = base + (Number(fromOffsetPx) || 0);
+  track.style.transition = 'none';
+  track.style.transform = `translate3d(${start}px, 0, 0)`;
+  void track.offsetWidth;
+  const wait = waitLightboxTrackTransition(track, 360);
+  track.style.transition = 'transform 240ms cubic-bezier(.22, 1, .36, 1)';
+  const target = direction > 0 ? -2 * width : 0;
+  track.style.transform = `translate3d(${target}px, 0, 0)`;
+  await wait;
+  track.style.transition = 'none';
+  if (seq !== state.lightboxAnimSeq || !state.lightboxOpen) {
+    return false;
   }
-  const mode = state.lightboxMode;
-  const seq = ++state.lightboxLoadSeq;
-  const localId = lightboxItemLocalId(item, mode);
-  const mediaType = lightboxItemMediaType(item, mode, localId);
-  renderLightboxChrome();
-  if (mediaType === 'video') {
-    setupLightboxVideo({ item, seq, mode, localId, mediaType }).catch(() => {});
-  } else {
-    setupLightboxImage({ item, seq, mode, localId, mediaType }).catch(() => {});
+  state.lightboxAnimating = false;
+  if (typeof onFinish === 'function') onFinish();
+  return true;
+}
+
+async function bounceLightboxTrack() {
+  if (!state.lightboxOpen || state.lightboxAnimating) return;
+  const track = $('lightboxTrack');
+  if (!track) return;
+  const seq = ++state.lightboxAnimSeq;
+  state.lightboxAnimating = true;
+  const width = lightboxStageWidth() || window.innerWidth || 1;
+  const base = -width;
+  const wait = waitLightboxTrackTransition(track, 320);
+  track.style.transition = 'transform 240ms cubic-bezier(.22, 1, .36, 1)';
+  track.style.transform = `translate3d(${base}px, 0, 0)`;
+  await wait;
+  track.style.transition = 'none';
+  if (seq !== state.lightboxAnimSeq || !state.lightboxOpen) return;
+  state.lightboxAnimating = false;
+}
+
+async function animateLightboxSlide(delta, fromOffsetPx = 0) {
+  if (!state.lightboxOpen || state.lightboxCancelBusy || state.lightboxAnimating) return false;
+  const dir = Number(delta) > 0 ? 1 : (Number(delta) < 0 ? -1 : 0);
+  if (!dir) return false;
+  let list = currentLightboxList();
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const next = state.lightboxIndex + dir;
+  if (next < 0) return false;
+  if (next >= list.length) {
+    if (state.lightboxMode === 'gallery' && state.hasMore) {
+      await loadLocalAssets(false).catch(() => {});
+      if (!state.lightboxOpen || state.lightboxMode !== 'gallery') return false;
+      list = currentLightboxList();
+      if (next >= list.length) return false;
+      renderLightboxSlideSlots();
+    } else {
+      return false;
+    }
   }
-  if (mode === 'gallery') maybePreloadGalleryForLightbox();
+  renderLightboxSlideSlots();
+  return performLightboxTrackSlide(dir, fromOffsetPx, () => {
+    showLightboxIndex(state.lightboxIndex + dir);
+  });
 }
 
 function maybePreloadGalleryForLightbox() {
@@ -1271,32 +1713,22 @@ function maybePreloadGalleryForLightbox() {
   if (state.lightboxIndex >= state.assets.length - 5) {
     loadLocalAssets(false)
       .then(() => {
-        if (state.lightboxOpen && state.lightboxMode === 'gallery') renderLightboxChrome();
+        if (state.lightboxOpen && state.lightboxMode === 'gallery') {
+          renderLightboxSlideSlots();
+          renderLightboxChrome();
+        }
       })
       .catch(() => {});
   }
 }
 
 async function navigateLightbox(delta) {
-  if (!state.lightboxOpen || state.lightboxCancelBusy) return;
-  const list = currentLightboxList();
-  let next = state.lightboxIndex + delta;
-  if (next < 0) return;
-  if (next >= list.length) {
-    if (state.lightboxMode === 'gallery' && state.hasMore) {
-      await loadLocalAssets(false).catch(() => {});
-      if (!state.lightboxOpen || state.lightboxMode !== 'gallery') return;
-      if (next >= state.assets.length) return;
-    } else {
-      return;
-    }
-  }
-  state.lightboxIndex = next;
-  renderLightboxCurrent();
+  if (!state.lightboxOpen || state.lightboxCancelBusy || state.lightboxAnimating) return;
+  await animateLightboxSlide(delta, 0);
 }
 
 async function cancelLightboxDelete() {
-  if (!state.lightboxOpen || state.lightboxMode !== 'deletes' || state.lightboxCancelBusy) return;
+  if (!state.lightboxOpen || state.lightboxMode !== 'deletes' || state.lightboxCancelBusy || state.lightboxAnimating) return;
   const item = currentLightboxItem();
   if (!item || !item.id) return;
   const curIdx = state.lightboxIndex;
@@ -1307,21 +1739,42 @@ async function cancelLightboxDelete() {
       method: 'POST',
       body: { intent_id: item.id },
     });
-    state.pendingDeletes = state.pendingDeletes.filter((it) => it.id !== item.id);
-    state.pendingDeleteKeys = new Set(state.pendingDeletes.map((it) => it.asset_key));
-    if (state.status) state.status.pending_deletes_count = state.pendingDeletes.length;
-    updateDeleteBadge(state.pendingDeletes.length);
-    renderDeletes();
-    syncGalleryPendingBadges();
-    state.lightboxCancelBusy = false;
-    if (state.pendingDeletes.length === 0) {
+    const oldList = state.pendingDeletes;
+    const newList = oldList.filter((it) => it.id !== item.id);
+    const applyNewList = () => {
+      state.pendingDeletes = newList;
+      state.pendingDeleteKeys = new Set(newList.map((it) => it.asset_key));
+      if (state.status) state.status.pending_deletes_count = newList.length;
+      updateDeleteBadge(newList.length);
+      renderDeletes();
+      syncGalleryPendingBadges();
+      state.lightboxCancelBusy = false;
+    };
+    if (newList.length === 0) {
+      applyNewList();
       closeLightbox();
       toast('已取消待删，素材已重置为未评估', 'success');
       toast('待删列表已清空', 'info');
       return;
     }
-    state.lightboxIndex = Math.min(curIdx, state.pendingDeletes.length - 1);
-    renderLightboxCurrent();
+    let dir;
+    let targetNewIdx;
+    if (curIdx + 1 < oldList.length) {
+      dir = 1;
+      targetNewIdx = curIdx;
+    } else {
+      dir = -1;
+      targetNewIdx = newList.length - 1;
+    }
+    // Old prev/next side slots are still rendered before the list mutation.
+    const moved = await performLightboxTrackSlide(dir, 0, () => {
+      applyNewList();
+      showLightboxIndex(targetNewIdx);
+    });
+    if (!moved) {
+      applyNewList();
+      if (state.lightboxOpen) showLightboxIndex(Math.min(curIdx, newList.length - 1));
+    }
     toast('已取消待删，素材已重置为未评估', 'success');
   } catch (err) {
     state.lightboxCancelBusy = false;
@@ -1333,55 +1786,262 @@ async function cancelLightboxDelete() {
 function bindLightboxGestures() {
   const stage = $('lightboxStage');
   if (!stage) return;
-  stage.addEventListener('touchstart', (e) => {
-    if (!state.lightboxOpen || e.touches.length !== 1) return;
-    const t = e.touches[0];
+  const isVideoVisible = () => {
     const video = $('lightboxVideo');
-    if (video && !video.classList.contains('hidden')) {
-      const rect = video.getBoundingClientRect();
-      if (t.clientY >= rect.bottom - 56 && t.clientY <= rect.bottom &&
-        t.clientX >= rect.left && t.clientX <= rect.right) {
+    return Boolean(video && !video.classList.contains('hidden'));
+  };
+  const isVideoControlTouch = (t) => {
+    const video = $('lightboxVideo');
+    if (!video || video.classList.contains('hidden')) return false;
+    const rect = video.getBoundingClientRect();
+    return t.clientY >= rect.bottom - 64 && t.clientY <= rect.bottom &&
+      t.clientX >= rect.left && t.clientX <= rect.right;
+  };
+  const distance = (a, b) => {
+    const dx = a.clientX - b.clientX;
+    const dy = a.clientY - b.clientY;
+    return Math.hypot(dx, dy) || 1;
+  };
+  const midpoint = (a, b) => ({
+    x: (a.clientX + b.clientX) / 2,
+    y: (a.clientY + b.clientY) / 2,
+  });
+  const hasNeighborInDirection = (dir) => {
+    const list = currentLightboxList();
+    if (!Array.isArray(list) || !list.length) return false;
+    return dir > 0 ? state.lightboxIndex < list.length - 1 : state.lightboxIndex > 0;
+  };
+  const beginPinch = (touches) => {
+    const a = touches[0];
+    const b = touches[1];
+    if (!a || !b) return;
+    const mid = midpoint(a, b);
+    const z = state.lightboxZoom || { scale: 1, tx: 0, ty: 0 };
+    state.lightboxLastTap = null;
+    state.lightboxTouch = {
+      mode: 'pinch',
+      startDistance: distance(a, b),
+      startMidX: mid.x,
+      startMidY: mid.y,
+      startScale: z.scale,
+      startTx: z.tx,
+      startTy: z.ty,
+    };
+    resetLightboxTrackInstant();
+  };
+
+  stage.addEventListener('touchstart', (e) => {
+    if (!state.lightboxOpen || state.lightboxAnimating) return;
+    if (isVideoVisible()) {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (isVideoControlTouch(t)) return;
+      state.lightboxTouch = {
+        mode: 'pending',
+        startX: t.clientX,
+        startY: t.clientY,
+        startTime: Date.now(),
+        dx: 0,
+        dy: 0,
+        appliedDx: 0,
+        moved: false,
+      };
+      return;
+    }
+    if (!isLightboxImageActive()) return;
+    if (e.touches.length >= 2) {
+      if (e.cancelable) e.preventDefault();
+      beginPinch(e.touches);
+      return;
+    }
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const z = state.lightboxZoom || { scale: 1, tx: 0, ty: 0 };
+    state.lightboxTouch = {
+      mode: 'pending',
+      startX: t.clientX,
+      startY: t.clientY,
+      startTime: Date.now(),
+      dx: 0,
+      dy: 0,
+      appliedDx: 0,
+      moved: false,
+      startScale: z.scale,
+      startTx: z.tx,
+      startTy: z.ty,
+    };
+    const track = $('lightboxTrack');
+    if (track) track.style.transition = 'none';
+  }, { passive: false });
+
+  stage.addEventListener('touchmove', (e) => {
+    if (!state.lightboxOpen || state.lightboxAnimating) return;
+    let gesture = state.lightboxTouch;
+    if (!gesture) return;
+    const videoVisible = isVideoVisible();
+    if (!videoVisible) {
+      if (e.touches.length >= 2) {
+        if (!gesture || gesture.mode !== 'pinch') {
+          beginPinch(e.touches);
+          gesture = state.lightboxTouch;
+        }
+        if (!gesture) return;
+        if (e.touches.length < 2) return;
+        const a = e.touches[0];
+        const b = e.touches[1];
+        const metrics = lightboxZoomMetrics();
+        if (!metrics) return;
+        const dist = distance(a, b);
+        const mid = midpoint(a, b);
+        const ratio = dist / (gesture.startDistance || 1);
+        const liveScale = Math.max(0.85, Math.min(6.8, gesture.startScale * ratio));
+        const f0x = gesture.startMidX - metrics.cx;
+        const f0y = gesture.startMidY - metrics.cy;
+        const f1x = mid.x - metrics.cx;
+        const f1y = mid.y - metrics.cy;
+        const k = liveScale / (gesture.startScale || 1);
+        const tx = f1x - k * (f0x - gesture.startTx);
+        const ty = f1y - k * (f0y - gesture.startTy);
+        const clamped = clampLightboxTranslation(liveScale, tx, ty, metrics);
+        state.lightboxZoom = { scale: liveScale, tx: clamped.tx, ty: clamped.ty };
+        applyLightboxZoomTransform(false);
+        if (e.cancelable) e.preventDefault();
         return;
       }
+      if (gesture.mode === 'pinch') return;
+    } else if (e.touches.length !== 1) {
+      gesture.mode = 'cancel';
+      return;
     }
-    state.lightboxTouch = { startX: t.clientX, startY: t.clientY, dx: 0, active: true, moved: false };
-    stage.style.transition = 'none';
-  }, { passive: true });
-  stage.addEventListener('touchmove', (e) => {
-    const gesture = state.lightboxTouch;
-    if (!gesture?.active || e.touches.length !== 1) return;
+    if (e.touches.length !== 1) return;
     const t = e.touches[0];
     const dx = t.clientX - gesture.startX;
     const dy = t.clientY - gesture.startY;
-    if (!gesture.moved) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      if (Math.abs(dy) > Math.abs(dx)) {
-        gesture.active = false;
+    if (gesture.mode === 'pending') {
+      if (Math.hypot(dx, dy) < 8) return;
+      const imageActive = !videoVisible && isLightboxImageActive();
+      if (imageActive && (state.lightboxZoom.scale || 1) > 1.02) {
+        gesture.mode = 'pan';
+        gesture.moved = true;
+      } else if (Math.abs(dy) > Math.abs(dx)) {
+        gesture.mode = 'cancel';
+        gesture.moved = true;
         return;
+      } else {
+        gesture.mode = 'swipe';
+        gesture.moved = true;
       }
-      gesture.moved = true;
     }
-    gesture.dx = dx;
-    stage.style.transform = `translateX(${dx}px)`;
-    if (e.cancelable) e.preventDefault();
-  }, { passive: false });
-  const finishTouch = (e) => {
-    const gesture = state.lightboxTouch;
-    if (!gesture?.active) {
-      state.lightboxTouch = null;
+    if (gesture.mode === 'pan') {
+      const metrics = lightboxZoomMetrics();
+      if (!metrics) return;
+      const z = state.lightboxZoom;
+      const clamped = clampLightboxTranslation(z.scale, gesture.startTx + dx, gesture.startTy + dy, metrics);
+      z.tx = clamped.tx;
+      z.ty = clamped.ty;
+      applyLightboxZoomTransform(false);
+      if (e.cancelable) e.preventDefault();
       return;
     }
+    if (gesture.mode === 'swipe') {
+      const dir = dx < 0 ? 1 : -1;
+      let appliedDx = dx;
+      if (Math.abs(dx) > 0 && !hasNeighborInDirection(dir)) {
+        appliedDx = dx * 0.28;
+      }
+      gesture.dx = dx;
+      gesture.appliedDx = appliedDx;
+      gesture.lastX = t.clientX;
+      gesture.lastT = Date.now();
+      const width = lightboxStageWidth() || window.innerWidth || 1;
+      const track = $('lightboxTrack');
+      if (track) {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(${-width + appliedDx}px, 0, 0)`;
+      }
+      if (e.cancelable) e.preventDefault();
+    }
+  }, { passive: false });
+
+  const finishTouch = (e) => {
+    if (!state.lightboxOpen) return;
+    const gesture = state.lightboxTouch;
+    if (!gesture) return;
+    const cancelled = e.type === 'touchcancel';
+    if (gesture.mode === 'pinch') {
+      if (e.touches && e.touches.length >= 2) return;
+      const z = state.lightboxZoom || { scale: 1, tx: 0, ty: 0 };
+      state.lightboxTouch = null;
+      state.lightboxLastTap = null;
+      if (z.scale < 1.05) {
+        resetLightboxZoom({ animate: true });
+        return;
+      }
+      if (z.scale > 6) {
+        zoomLightboxTo(6, null, null, true);
+        return;
+      }
+      const metrics = lightboxZoomMetrics();
+      if (metrics) {
+        const clamped = clampLightboxTranslation(z.scale, z.tx, z.ty, metrics);
+        state.lightboxZoom = { scale: z.scale, tx: clamped.tx, ty: clamped.ty };
+      }
+      applyLightboxZoomTransform(true);
+      return;
+    }
+    if (gesture.mode === 'pan') {
+      state.lightboxTouch = null;
+      state.lightboxLastTap = null;
+      applyLightboxZoomTransform(true);
+      return;
+    }
+    if (gesture.mode === 'swipe') {
+      const touch = e.changedTouches && e.changedTouches[0];
+      const rawDx = touch ? touch.clientX - gesture.startX : gesture.dx;
+      const appliedDx = gesture.appliedDx || 0;
+      state.lightboxTouch = null;
+      state.lightboxLastTap = null;
+      if (cancelled) {
+        bounceLightboxTrack();
+        return;
+      }
+      const elapsed = Math.max(1, Date.now() - gesture.startTime);
+      const velocity = Math.abs(rawDx) / elapsed;
+      const width = lightboxStageWidth() || window.innerWidth || 1;
+      const wantSlide = Math.abs(rawDx) >= width * 0.22 ||
+        (Math.abs(rawDx) >= 16 && velocity >= 0.45);
+      const dir = rawDx < 0 ? 1 : -1;
+      if (wantSlide) {
+        animateLightboxSlide(dir, appliedDx)
+          .then((moved) => {
+            if (!moved && state.lightboxOpen) bounceLightboxTrack();
+          })
+          .catch(() => {
+            if (state.lightboxOpen) bounceLightboxTrack();
+          });
+      } else {
+        bounceLightboxTrack();
+      }
+      return;
+    }
+    // Single tap: detect double tap within 300ms and nearby position.
     const touch = e.changedTouches && e.changedTouches[0];
-    const dx = touch ? touch.clientX - gesture.startX : gesture.dx;
     state.lightboxTouch = null;
-    stage.style.transition = 'transform 0.18s ease';
-    stage.style.transform = 'translateX(0)';
-    if (Math.abs(dx) >= 50) {
-      navigateLightbox(dx < 0 ? 1 : -1).catch(() => {});
+    if (cancelled || gesture.mode === 'cancel' || gesture.moved) return;
+    if (!touch || !isLightboxImageActive()) return;
+    const now = Date.now();
+    const last = state.lightboxLastTap;
+    if (last && now - last.time <= 300 &&
+      Math.abs(touch.clientX - last.x) <= 40 && Math.abs(touch.clientY - last.y) <= 40) {
+      state.lightboxLastTap = null;
+      if (e.cancelable) e.preventDefault();
+      toggleLightboxDoubleTap(touch.clientX, touch.clientY);
+    } else {
+      state.lightboxLastTap = { time: now, x: touch.clientX, y: touch.clientY };
     }
   };
-  stage.addEventListener('touchend', finishTouch, { passive: true });
-  stage.addEventListener('touchcancel', finishTouch, { passive: true });
+  stage.addEventListener('touchend', finishTouch, { passive: false });
+  stage.addEventListener('touchcancel', finishTouch, { passive: false });
 }
 
 // --- QR Pairing (live camera + image picker fallback) ---
@@ -1586,6 +2246,17 @@ function bindEvents() {
     }
   });
 
+  $('networkOpenSettingsBtn')?.addEventListener('click', async () => {
+    try {
+      await api('/_mobile/network/open-settings', { method: 'POST' });
+    } catch (err) {
+      toast(`打开系统设置失败：${err.message}`, 'error');
+    }
+  });
+  $('networkRecheckBtn')?.addEventListener('click', () => {
+    checkNetworkPermission(true).catch(() => {});
+  });
+
   $('grantPermBtn').addEventListener('click', async () => {
     try {
       await api('/_mobile/permission', { method: 'POST' });
@@ -1689,6 +2360,7 @@ function bindEvents() {
   $('lightboxCancelDeleteBtn')?.addEventListener('click', () => cancelLightboxDelete());
   $('lightboxPrevBtn')?.addEventListener('click', () => navigateLightbox(-1).catch(() => {}));
   $('lightboxNextBtn')?.addEventListener('click', () => navigateLightbox(1).catch(() => {}));
+  $('lightboxZoomPill')?.addEventListener('click', () => resetLightboxZoom({ animate: true }));
   bindLightboxGestures();
   document.addEventListener('keydown', (e) => {
     const modal = $('lightboxModal');
@@ -1724,6 +2396,7 @@ function bindEvents() {
         }
       })
       .catch(() => {});
+    checkNetworkPermission(false, { silent: true, refreshStatus: false }).catch(() => {});
     refreshStatus(false).catch(() => {});
     if (state.status?.configured) {
       loadPendingDeletes().catch(() => {});
@@ -1734,6 +2407,9 @@ function bindEvents() {
 async function init() {
   bindEvents();
   await refreshStatus(true);
+  // Boot-time permission check (probe=true) triggers China-iPhone wireless /
+  // local-network permission prompts on first launch.
+  await checkNetworkPermission(true, { silent: true, refreshStatus: false }).catch(() => {});
   await loadLocalAlbums(true);
   await loadLocalAssets(true);
   if (state.status?.configured) {

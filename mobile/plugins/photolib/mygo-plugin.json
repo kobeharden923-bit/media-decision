@@ -10,7 +10,10 @@
         "Photos",
         "AVFoundation",
         "UIKit",
-        "CoreGraphics"
+        "CoreGraphics",
+        "CoreTelephony",
+        "Network",
+        "WebKit"
       ],
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Decision Studio 需要访问您的照片图库，以便增量同步元数据、生成预览帧并在您确认后安全删除已过滤素材。",
@@ -33,7 +36,8 @@
         "FOREGROUND_SERVICE_DATA_SYNC",
         "WAKE_LOCK",
         "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
-        "POST_NOTIFICATIONS"
+        "POST_NOTIFICATIONS",
+        "ACCESS_NETWORK_STATE"
       ],
       "application": [
         "<service android:name=\"dev.mygo.DecisionKeepAliveService\" android:exported=\"false\" android:foregroundServiceType=\"dataSync\" />"

@@ -409,3 +409,45 @@ func TestKeepAliveErrorsPassThrough(t *testing.T) {
 		t.Fatalf("RequestIgnoreBatteryOptimizations error not passed through: %v", err)
 	}
 }
+
+func TestCheckNetworkPermissionAndOpenAppSettingsMapping(t *testing.T) {
+	mc := &mockCaller{replies: map[string]any{
+		"checkNetworkPermission": map[string]any{
+			"status":             "local_network_denied",
+			"cellularRestricted": false,
+			"localNetworkDenied": true,
+			"wifiConnected":      true,
+			"pathSatisfied":      false,
+			"detail":             "请在系统设置开启本地网络",
+		},
+		"openAppSettings": map[string]any{"ok": true},
+	}}
+	lib := NewWithCaller(mc)
+	st, err := lib.CheckNetworkPermission(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Status != "local_network_denied" || st.CellularRestricted || !st.LocalNetworkDenied ||
+		!st.WifiConnected || st.PathSatisfied || st.Detail == "" {
+		t.Fatalf("network permission mapping mismatch: %+v", st)
+	}
+	if len(mc.calls) != 1 || mc.calls[0].Method != "checkNetworkPermission" || mc.calls[0].Args["probe"] != true {
+		t.Fatalf("unexpected check args: %+v", mc.calls)
+	}
+	if err := lib.OpenAppSettings(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(mc.calls) != 2 || mc.calls[1].Method != "openAppSettings" {
+		t.Fatalf("unexpected open settings call: %+v", mc.calls)
+	}
+
+	// Errors from the native plugin are passed through.
+	boom := errors.New("network probe failed")
+	mcErr := &mockCaller{err: boom}
+	if _, err := NewWithCaller(mcErr).CheckNetworkPermission(context.Background(), false); !errors.Is(err, boom) {
+		t.Fatalf("check error not passed through: %v", err)
+	}
+	if err := NewWithCaller(mcErr).OpenAppSettings(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("open settings error not passed through: %v", err)
+	}
+}

@@ -3220,3 +3220,170 @@ func TestKeepAliveIdleTimeoutAutoPauseAndForegroundRestore(t *testing.T) {
 		t.Fatalf("foreground endpoint should clear idle_paused: %+v", fg.KeepAlive)
 	}
 }
+
+func TestNetworkPermissionStatusCheckAndSettingsEndpoints(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+	h.lib.SetDeviceInfo(NativeDeviceInfo{Name: "iPhone", Model: "iPhone 16", Platform: "ios"})
+	restricted := NetworkPermissionState{
+		Status:             "wireless_restricted",
+		CellularRestricted: true,
+		WifiConnected:      false,
+		PathSatisfied:      false,
+		Detail:             "请前往系统设置 → 无线数据",
+	}
+	h.lib.SetNetworkPermissionState(restricted)
+
+	// GET /_mobile/status lazily pulls one non-probe snapshot when uncached.
+	rec := httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/status", nil))
+	if rec.Code != 200 {
+		t.Fatalf("status code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var status StatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.NetworkPermission.Status != "wireless_restricted" || !status.NetworkPermission.CellularRestricted ||
+		status.NetworkPermission.WifiConnected || status.NetworkPermission.PathSatisfied ||
+		status.NetworkPermission.Detail == "" {
+		t.Fatalf("status network_permission mismatch: %+v", status.NetworkPermission)
+	}
+	total, probes := h.lib.NetworkPermissionCalls()
+	if total != 1 || probes != 0 {
+		t.Fatalf("lazy status pull should call probe=false once: total=%d probes=%d", total, probes)
+	}
+
+	// POST /_mobile/network/check with probe=true returns updated state.
+	okState := NetworkPermissionState{
+		Status:        "ok",
+		WifiConnected: true,
+		PathSatisfied: true,
+	}
+	h.lib.SetNetworkPermissionState(okState)
+	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/network/check", strings.NewReader(`{"probe":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("network check code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var checkResp struct {
+		NetworkPermission NetworkPermissionState `json:"network_permission"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &checkResp); err != nil {
+		t.Fatal(err)
+	}
+	if checkResp.NetworkPermission.Status != "ok" || !checkResp.NetworkPermission.WifiConnected {
+		t.Fatalf("network check response mismatch: %+v", checkResp.NetworkPermission)
+	}
+	total, probes = h.lib.NetworkPermissionCalls()
+	if total != 2 || probes != 1 {
+		t.Fatalf("probe check not forwarded: total=%d probes=%d", total, probes)
+	}
+
+	// Cached status now reflects the updated snapshot without another native call.
+	status = h.b.Status(context.Background())
+	if status.NetworkPermission.Status != "ok" {
+		t.Fatalf("cached status not updated: %+v", status.NetworkPermission)
+	}
+	if total2, probes2 := h.lib.NetworkPermissionCalls(); total2 != 2 || probes2 != 1 {
+		t.Fatalf("cached status should not call native again: total=%d probes=%d", total2, probes2)
+	}
+
+	// POST /_mobile/network/open-settings calls the native provider.
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/network/open-settings", nil))
+	if rec.Code != 200 || h.lib.OpenAppSettingsCalls() != 1 {
+		t.Fatalf("open-settings code=%d body=%s calls=%d", rec.Code, rec.Body.String(), h.lib.OpenAppSettingsCalls())
+	}
+	var openResp struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &openResp); err != nil || !openResp.OK {
+		t.Fatalf("open-settings response=%s err=%v", rec.Body.String(), err)
+	}
+
+	// Native errors surface as 500 with typed errors.
+	h.lib.SetNetworkPermissionError(errors.New("probe exploded"))
+	req = httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/network/check", strings.NewReader(`{"probe":false}`))
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, req)
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "network_check_failed") {
+		t.Fatalf("network check error code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	h.lib.SetOpenAppSettingsError(errors.New("settings denied"))
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/network/open-settings", nil))
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "open_settings_failed") {
+		t.Fatalf("open-settings error code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Method guards.
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/network/check", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET network check code=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/network/open-settings", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET open-settings code=%d", rec.Code)
+	}
+}
+
+func TestNetworkPermissionForegroundRecheckEmitsEvent(t *testing.T) {
+	h := newHarness(t, DefaultConfig(), nil, nil)
+	h.lib.SetDeviceInfo(NativeDeviceInfo{Name: "iPhone", Model: "iPhone 16", Platform: "ios"})
+	events := make(chan HubEvent, 32)
+	h.b.SetEventSink(func(ev HubEvent) {
+		select {
+		case events <- ev:
+		default:
+		}
+	})
+
+	h.lib.SetNetworkPermissionState(NetworkPermissionState{Status: "wireless_restricted", CellularRestricted: true})
+	_ = h.b.Status(context.Background())
+	h.lib.SetNetworkPermissionState(NetworkPermissionState{Status: "ok", WifiConnected: true, PathSatisfied: true})
+
+	h.b.OnAppForeground()
+	ev := waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "mobile.network" }, "mobile.network foreground recheck")
+	var st NetworkPermissionState
+	if err := json.Unmarshal([]byte(ev.Data), &st); err != nil {
+		t.Fatalf("mobile.network payload: %v", err)
+	}
+	if st.Status != "ok" || !st.WifiConnected || !st.PathSatisfied {
+		t.Fatalf("mobile.network state mismatch: %+v", st)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		status := h.b.Status(context.Background())
+		return status.NetworkPermission.Status == "ok"
+	}, "cached network permission restored")
+	total, probes := h.lib.NetworkPermissionCalls()
+	if total < 2 || probes != 0 {
+		t.Fatalf("foreground recheck should call probe=false: total=%d probes=%d", total, probes)
+	}
+}
+
+func TestNetworkPermissionProxyErrorHintOnIOSOnly(t *testing.T) {
+	permErr := rtFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp 192.168.1.5:8787: no route to host")
+	})
+	ios := newHarness(t, DefaultConfig(), nil, nil)
+	ios.lib.SetDeviceInfo(NativeDeviceInfo{Name: "iPhone", Model: "iPhone 16", Platform: "ios"})
+	ios.b.SetHTTPTransport(permErr)
+	rec := httptest.NewRecorder()
+	ios.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/health", nil))
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "请检查 iPhone 网络权限") {
+		t.Fatalf("ios permission error hint missing: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	android := newHarness(t, DefaultConfig(), nil, nil)
+	android.lib.SetDeviceInfo(NativeDeviceInfo{Name: "Pixel", Model: "Pixel 9", Platform: "android"})
+	android.b.SetHTTPTransport(permErr)
+	rec = httptest.NewRecorder()
+	android.proxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://mobile.local/health", nil))
+	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "请检查 iPhone 网络权限") {
+		t.Fatalf("android should not show ios permission hint: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

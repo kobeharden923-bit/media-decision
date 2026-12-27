@@ -128,6 +128,15 @@ func (h *runHandle) stopReason() string {
 	return h.stop
 }
 
+func (h *runHandle) sourceID() string {
+	if h == nil || h.taskRef == nil {
+		return ""
+	}
+	h.ruleMu.RLock()
+	defer h.ruleMu.RUnlock()
+	return h.taskRef.SourceID
+}
+
 type Runner struct {
 	Store                 *store.Store
 	Broker                *Broker
@@ -359,6 +368,51 @@ func (r *Runner) Cancel(ctx context.Context, taskID string) error {
 	cp := *t
 	r.publish(protocol.SSEEvent{Type: "task.status", TaskID: t.ID, SourceID: t.SourceID, Task: &cp})
 	return nil
+}
+
+// CancelBySource cancels all live screening runs for a source and waits until
+// their goroutines have stopped writing to SQLite. Remaining persisted
+// running/paused/queued tasks for the source are then marked cancelled so no
+// stale task can be resumed after the source is deleted.
+func (r *Runner) CancelBySource(sourceID string) {
+	if r == nil || strings.TrimSpace(sourceID) == "" {
+		return
+	}
+	r.mu.Lock()
+	handles := make([]*runHandle, 0)
+	for _, h := range r.runs {
+		if h != nil && h.sourceID() == sourceID {
+			handles = append(handles, h)
+		}
+	}
+	r.mu.Unlock()
+	for _, h := range handles {
+		h.requestStop(protocol.TaskStatusCancelled)
+	}
+	for _, h := range handles {
+		<-h.done
+	}
+	if r.Store == nil {
+		return
+	}
+	tasks, err := r.Store.ListTasks(context.Background(), sourceID)
+	if err != nil {
+		return
+	}
+	now := protocol.NowISO()
+	for i := range tasks {
+		t := tasks[i]
+		if t.Status != protocol.TaskStatusRunning && t.Status != protocol.TaskStatusPaused && t.Status != protocol.TaskStatusQueued {
+			continue
+		}
+		t.Status = protocol.TaskStatusCancelled
+		t.FinishedAt = &now
+		if err := r.Store.UpdateTask(context.Background(), &t); err != nil {
+			continue
+		}
+		cp := t
+		r.publish(protocol.SSEEvent{Type: "task.status", TaskID: t.ID, SourceID: t.SourceID, Task: &cp})
+	}
 }
 
 type evalOutcome struct {

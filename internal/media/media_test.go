@@ -291,3 +291,69 @@ func TestPreviewerHasThumbReadOnly(t *testing.T) {
 		t.Fatal("HasThumb should be false after 0.jpg is removed")
 	}
 }
+
+func TestPreviewerRemoveKeysValidationAndLegacyFiles(t *testing.T) {
+	root := t.TempDir()
+	previewDir := filepath.Join(root, "previews")
+	sourceDir := filepath.Join(root, "source")
+	preview := NewPreviewer(previewDir, 8)
+	if err := os.MkdirAll(filepath.Join(previewDir, "key-a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewDir, "key-a", "0.jpg"), []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(previewDir, "key-b"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewDir, "key-b", "0.jpg"), []byte("b"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewDir, "key-b_0.jpg"), []byte("legacy"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(previewDir, "other-key_0.jpg"), []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sourceDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	orig := filepath.Join(sourceDir, "orig.jpg")
+	if err := os.WriteFile(orig, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid path traversal / separator keys are ignored and source originals
+	// are never deleted.
+	removed := preview.RemoveKeys([]string{"key-a", "../source/orig.jpg", "..", "a/b", ".", "", "key-a"})
+	if removed != 1 {
+		t.Fatalf("removed=%d want 1", removed)
+	}
+	if _, err := os.Stat(filepath.Join(previewDir, "key-a")); !os.IsNotExist(err) {
+		t.Fatalf("key-a directory still exists: %v", err)
+	}
+	if _, err := os.Stat(orig); err != nil {
+		t.Fatalf("source original was touched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(previewDir, "key-b", "0.jpg")); err != nil {
+		t.Fatalf("other preview dir touched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(previewDir, "other-key_0.jpg")); err != nil {
+		t.Fatalf("other flat preview touched: %v", err)
+	}
+
+	// Remove directory + legacy flat file for key-b.
+	removed = preview.RemoveKeys([]string{"key-b"})
+	if removed != 2 {
+		t.Fatalf("removed=%d want 2 (dir + legacy flat file)", removed)
+	}
+	if _, err := os.Stat(filepath.Join(previewDir, "key-b")); !os.IsNotExist(err) {
+		t.Fatalf("key-b directory still exists: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(previewDir, "key-b_0.jpg")); !os.IsNotExist(err) {
+		t.Fatalf("key-b legacy file still exists: %v", err)
+	}
+	if _, err := os.Stat(orig); err != nil {
+		t.Fatalf("source original was touched after second removal: %v", err)
+	}
+}

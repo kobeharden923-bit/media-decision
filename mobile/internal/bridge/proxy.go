@@ -121,6 +121,38 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 		}
 		p.bridge.OnAppForeground()
 		writeJSONResp(w, http.StatusOK, p.bridge.Status(r.Context()))
+	case r.URL.Path == "/_mobile/network/check":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		var req struct {
+			Probe bool `json:"probe"`
+		}
+		if err := decodeOptionalJSON(r, &req); err != nil {
+			writeErrResp(w, http.StatusBadRequest, err.Error(), "invalid_json")
+			return
+		}
+		st, err := p.bridge.CheckNetworkPermission(r.Context(), req.Probe)
+		if err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "network_check_failed")
+			return
+		}
+		cfg := p.bridge.Config()
+		if st.Status == "ok" && strings.TrimSpace(cfg.HubURL) != "" && !p.bridge.isEventConnected() {
+			p.bridge.notifyEventLoop()
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"network_permission": st})
+	case r.URL.Path == "/_mobile/network/open-settings":
+		if r.Method != http.MethodPost {
+			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
+		if err := p.bridge.OpenAppSettings(r.Context()); err != nil {
+			writeErrResp(w, http.StatusInternalServerError, err.Error(), "open_settings_failed")
+			return
+		}
+		writeJSONResp(w, http.StatusOK, map[string]any{"ok": true})
 	case r.URL.Path == "/_mobile/keepalive/battery-opt":
 		if r.Method != http.MethodPost {
 			writeErrResp(w, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
@@ -548,7 +580,11 @@ func (p *HubProxy) proxy(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		writeErrResp(w, http.StatusBadGateway, "Hub 请求失败: "+err.Error(), "upstream_error")
+		msg := "Hub 请求失败: " + err.Error()
+		if hint := p.bridge.NetworkPermissionErrorHint(r.Context(), err); hint != "" {
+			msg += "；" + hint
+		}
+		writeErrResp(w, http.StatusBadGateway, msg, "upstream_error")
 		return
 	}
 	defer resp.Body.Close()

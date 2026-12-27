@@ -387,3 +387,81 @@ func (p *Previewer) evict() {
 		}
 	}
 }
+
+// validPreviewKey accepts only safe hex/slug keys (no path separators or dots)
+// so RemoveKeys can never escape the previews directory.
+func validPreviewKey(k string) bool {
+	if k == "" || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// RemoveKeys deletes preview cache artefacts for the given keys without ever
+// touching source original media. It removes both the current per-key
+// directory (<Dir>/<key>/) and legacy flat files (<Dir>/<key>_*.jpg). Invalid
+// or unsafe keys are ignored. Returns the number of cache entries removed.
+func (p *Previewer) RemoveKeys(keys []string) int {
+	if p == nil || strings.TrimSpace(p.Dir) == "" || len(keys) == 0 {
+		return 0
+	}
+	validKeys := make([]string, 0, len(keys))
+	keySet := make(map[string]bool, len(keys))
+	for _, raw := range keys {
+		key := strings.TrimSpace(raw)
+		if !validPreviewKey(key) || keySet[key] {
+			continue
+		}
+		keySet[key] = true
+		validKeys = append(validKeys, key)
+	}
+	if len(validKeys) == 0 {
+		return 0
+	}
+	// Scan Dir once to map any legacy flat preview frames (<key>_*.jpg) in O(N).
+	legacyByKey := map[string][]string{}
+	if entries, err := os.ReadDir(p.Dir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasSuffix(strings.ToLower(name), ".jpg") {
+				continue
+			}
+			idx := strings.LastIndexByte(name, '_')
+			if idx <= 0 {
+				continue
+			}
+			prefix := name[:idx]
+			if keySet[prefix] {
+				legacyByKey[prefix] = append(legacyByKey[prefix], name)
+			}
+		}
+	}
+	removed := 0
+	for _, key := range validKeys {
+		lock := p.keyLock(key)
+		lock.Lock()
+		dir := filepath.Join(p.Dir, key)
+		if _, err := os.Lstat(dir); err == nil {
+			if err := os.RemoveAll(dir); err == nil {
+				removed++
+			}
+		}
+		for _, name := range legacyByKey[key] {
+			if err := os.Remove(filepath.Join(p.Dir, name)); err == nil {
+				removed++
+			}
+		}
+		lock.Unlock()
+	}
+	return removed
+}
