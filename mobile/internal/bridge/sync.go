@@ -57,7 +57,7 @@ func (b *Bridge) updateStatus(fn func(*SyncStatus)) {
 	b.markActivity()
 }
 
-func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Context, SyncStatus, error) {
+func (b *Bridge) beginSync(parent context.Context) (context.Context, SyncStatus, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -77,11 +77,7 @@ func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Co
 	st := b.status
 	b.statusMu.Unlock()
 	b.markActivity()
-	if parent != nil {
-		b.SyncKeepAlive(parent)
-	} else {
-		b.SyncKeepAlive(context.Background())
-	}
+	b.SyncKeepAlive(parent)
 	return ctx, st, nil
 }
 
@@ -111,7 +107,7 @@ func (b *Bridge) finishSync(err error) {
 
 // StartSync begins a sync in the background and returns immediately.
 func (b *Bridge) StartSync(opts SyncOptions) (SyncStatus, error) {
-	ctx, st, err := b.beginSync(context.Background(), opts)
+	ctx, st, err := b.beginSync(context.Background())
 	if err != nil {
 		return st, err
 	}
@@ -124,7 +120,7 @@ func (b *Bridge) StartSync(opts SyncOptions) (SyncStatus, error) {
 
 // SyncNow runs a sync synchronously (useful for tests and command-line use).
 func (b *Bridge) SyncNow(ctx context.Context, opts SyncOptions) (SyncStatus, error) {
-	runCtx, _, err := b.beginSync(ctx, opts)
+	runCtx, _, err := b.beginSync(ctx)
 	if err != nil {
 		return b.SyncStatus(), err
 	}
@@ -473,7 +469,7 @@ func mediaTypeFromFilename(name string) string {
 	}
 }
 
-func (b *Bridge) buildMobileAsset(cfg Config, sourceID string, a NativeAsset) mp.MobileAsset {
+func (b *Bridge) buildMobileAsset(sourceID string, a NativeAsset) mp.MobileAsset {
 	filename := strings.TrimSpace(a.Filename)
 	if filename == "" {
 		filename = assetKeyOf(a)
@@ -517,7 +513,7 @@ func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, gen
 		DeviceInfo:     b.deviceInfoPayload(ctx, cfg),
 	}
 	for _, a := range assets {
-		req.Assets = append(req.Assets, b.buildMobileAsset(cfg, sourceID, a))
+		req.Assets = append(req.Assets, b.buildMobileAsset(sourceID, a))
 	}
 	var resp syncBatchResponse
 	endpoint := "/api/v1/mobile/" + url.PathEscape(sourceID) + "/sync"
