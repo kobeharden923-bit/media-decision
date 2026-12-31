@@ -148,20 +148,6 @@ type pendingFrame struct {
 	RequestedFrameCount int
 }
 
-type syncBatchResponse struct {
-	SourceID               string                          `json:"source_id"`
-	Generation             int64                           `json:"generation"`
-	Upserted               int                             `json:"upserted"`
-	Missing                int                             `json:"missing"`
-	MissingMarked          int64                           `json:"missing_marked"`
-	Total                  int                             `json:"total"`
-	MissingPreviewAssetIDs []int64                         `json:"missing_preview_asset_ids"`
-	TargetFrameCount       int                             `json:"target_frame_count"`
-	TargetMaxWidth         int                             `json:"target_max_width"`
-	Assets                 []mp.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]mp.MobileSyncedAsset `json:"asset_map"`
-}
-
 type frameUploadResponse struct {
 	OK                bool    `json:"ok"`
 	AssetID           int64   `json:"asset_id"`
@@ -505,7 +491,7 @@ func (b *Bridge) buildMobileAsset(sourceID string, a NativeAsset) mp.MobileAsset
 	return ma
 }
 
-func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, generation int64, assets []NativeAsset, complete bool) (syncBatchResponse, error) {
+func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, generation int64, assets []NativeAsset, complete bool) (mp.MobileSyncResponse, error) {
 	req := mp.MobileSyncRequest{
 		Assets:         make([]mp.MobileAsset, 0, len(assets)),
 		SeenGeneration: generation,
@@ -515,7 +501,7 @@ func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, gen
 	for _, a := range assets {
 		req.Assets = append(req.Assets, b.buildMobileAsset(sourceID, a))
 	}
-	var resp syncBatchResponse
+	var resp mp.MobileSyncResponse
 	endpoint := "/api/v1/mobile/" + url.PathEscape(sourceID) + "/sync"
 	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodPost, endpoint, req, &resp); err != nil {
 		return resp, err
