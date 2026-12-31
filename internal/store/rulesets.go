@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"media-decision/internal/protocol"
@@ -183,7 +183,7 @@ func canonicalRelaxedExcludes(in []string) []string {
 		seen[s] = true
 		out = append(out, s)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	if len(out) == 0 {
 		return nil
 	}

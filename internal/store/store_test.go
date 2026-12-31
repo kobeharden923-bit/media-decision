@@ -1044,3 +1044,10 @@ func TestDeleteSourceReturningPreviewKeysCleansAllTablesAndPreservesShared(t *te
 		t.Fatalf("second delete err=%v want ErrNotFound", err)
 	}
 }
+
+func TestNormalizeLocalRootMissingDir(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if _, err := NormalizeLocalRoot(missing); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("NormalizeLocalRoot(%q) err=%v want ErrNotFound", missing, err)
+	}
+}

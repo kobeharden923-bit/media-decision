@@ -463,7 +463,7 @@ func TestLocalSourceFullFlow(t *testing.T) {
 		t.Fatalf("trash result: %+v", tr)
 	}
 	batch1, trash1 := tr.BatchID, tr.Results[0].TrashPath
-	if _, err := os.Stat(filepath.Join(root, "extra.jpg")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "extra.jpg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("original should be moved: %v", err)
 	}
 	rec = e.do("GET", fmt.Sprintf("/api/v1/assets/%d?rule_set_id=%s", extra.ID, defaultRS.ID), nil, nil)
@@ -3074,7 +3074,7 @@ func TestDeleteSourceCancelsRunningTaskAndCleansRowsAndPreviews(t *testing.T) {
 	}
 
 	// Disk preview cleanup: exclusive removed, shared and other source untouched.
-	if _, err := os.Stat(filepath.Join(e.srv.Previewer.Dir, "exclusive-preview")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(e.srv.Previewer.Dir, "exclusive-preview")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("exclusive preview dir should be removed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(e.srv.Previewer.Dir, "shared-preview", "0.jpg")); err != nil {
@@ -3098,6 +3098,54 @@ func TestDeleteSourceCancelsRunningTaskAndCleansRowsAndPreviews(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("late write detected in %s after delete: %d rows", table, n)
 		}
+	}
+}
+
+func TestWriteQuarantineErrorWrappedNotExist(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantType string
+	}{
+		{
+			name:     "direct os.ErrNotExist",
+			err:      os.ErrNotExist,
+			wantCode: http.StatusNotFound,
+			wantType: "not_found",
+		},
+		{
+			name:     "wrapped os.ErrNotExist",
+			err:      fmt.Errorf("restore manifest lookup failed: %w", os.ErrNotExist),
+			wantCode: http.StatusNotFound,
+			wantType: "not_found",
+		},
+		{
+			name:     "non-not-exist error",
+			err:      errors.New("entry is not active"),
+			wantCode: http.StatusBadRequest,
+			wantType: "invalid_argument",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			writeQuarantineError(rec, tc.err)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			var body struct {
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if body.Error.Type != tc.wantType {
+				t.Fatalf("error type=%q want %q", body.Error.Type, tc.wantType)
+			}
+		})
 	}
 }
 

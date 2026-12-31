@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"media-decision/internal/store"
 	"media-decision/internal/vision"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -475,8 +475,8 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 			continue
 		}
 		// Preserve the original gallery batch order inside each burst group.
-		sort.SliceStable(members, func(i, j int) bool {
-			return batchIndex[members[i].ID] < batchIndex[members[j].ID]
+		slices.SortStableFunc(members, func(a, b protocol.Asset) int {
+			return cmp.Compare(batchIndex[a.ID], batchIndex[b.ID])
 		})
 		repID := g.RepresentativeID
 		foundRep := false
@@ -503,8 +503,8 @@ func burstUnitsForBatch(batch []protocol.Asset, embeddings map[int64]store.Visio
 			unit:  burstWorkUnit{members: []protocol.Asset{a}},
 		})
 	}
-	sort.SliceStable(indexedUnits, func(i, j int) bool {
-		return indexedUnits[i].index < indexedUnits[j].index
+	slices.SortStableFunc(indexedUnits, func(a, b indexedUnit) int {
+		return cmp.Compare(a.index, b.index)
 	})
 	units := make([]burstWorkUnit, 0, len(indexedUnits))
 	for _, iu := range indexedUnits {

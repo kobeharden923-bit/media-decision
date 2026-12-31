@@ -1,11 +1,12 @@
 package bridge
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -137,14 +138,12 @@ func (b *Bridge) listAlbumsViaScan(ctx context.Context) ([]LocalAlbum, error) {
 	for _, alb := range byName {
 		out = append(out, *alb)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		if out[i].LatestTakenAt != out[j].LatestTakenAt {
-			return out[i].LatestTakenAt > out[j].LatestTakenAt
-		}
-		return out[i].Name < out[j].Name
+	slices.SortFunc(out, func(a, b LocalAlbum) int {
+		return cmp.Or(
+			cmp.Compare(b.Count, a.Count),
+			cmp.Compare(b.LatestTakenAt, a.LatestTakenAt),
+			cmp.Compare(a.Name, b.Name),
+		)
 	})
 	return out, nil
 }

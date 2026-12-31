@@ -5,8 +5,9 @@
 package lanaddr
 
 import (
+	"cmp"
 	"net"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -63,11 +64,7 @@ func Priority(ipStr string) int {
 	}
 }
 
-func less(a, b Candidate) bool {
-	pa, pb := Priority(a.IP), Priority(b.IP)
-	if pa != pb {
-		return pa < pb
-	}
+func compareCandidate(a, b Candidate) int {
 	paPenalty := 0
 	if a.PointToPoint || IsVirtualInterface(a.Interface) {
 		paPenalty = 1
@@ -76,19 +73,18 @@ func less(a, b Candidate) bool {
 	if b.PointToPoint || IsVirtualInterface(b.Interface) {
 		pbPenalty = 1
 	}
-	if paPenalty != pbPenalty {
-		return paPenalty < pbPenalty
-	}
-	if a.IP != b.IP {
-		return a.IP < b.IP
-	}
-	return a.Interface < b.Interface
+	return cmp.Or(
+		cmp.Compare(Priority(a.IP), Priority(b.IP)),
+		cmp.Compare(paPenalty, pbPenalty),
+		cmp.Compare(a.IP, b.IP),
+		cmp.Compare(a.Interface, b.Interface),
+	)
 }
 
 // SortCandidates returns candidates in display priority order.
 func SortCandidates(in []Candidate) []Candidate {
 	out := append([]Candidate(nil), in...)
-	sort.SliceStable(out, func(i, j int) bool { return less(out[i], out[j]) })
+	slices.SortStableFunc(out, compareCandidate)
 	return out
 }
 

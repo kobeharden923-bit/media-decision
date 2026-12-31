@@ -307,6 +307,14 @@ func (s *Server) markAssetByOriginal(r *http.Request, sourceID string, assetID i
 	}
 }
 
+func writeQuarantineError(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, err.Error(), "not_found")
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error(), "invalid_argument")
+}
+
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	src, err := s.Store.GetSource(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -326,11 +334,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 	manEntry, merr := readManifestEntry(root, batch, trashPath)
 	restoredTo, renamed, err := s.Quarantine.Restore(root, batch, entry)
 	if err != nil {
-		if os.IsNotExist(err) {
-			writeError(w, http.StatusNotFound, err.Error(), "not_found")
-		} else {
-			writeError(w, http.StatusBadRequest, err.Error(), "invalid_argument")
-		}
+		writeQuarantineError(w, err)
 		return
 	}
 	if merr == nil {
@@ -362,11 +366,7 @@ func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	manEntry, merr := readManifestEntry(root, batch, trashPath)
 	freed, err := s.Quarantine.Purge(root, batch, entry)
 	if err != nil {
-		if os.IsNotExist(err) {
-			writeError(w, http.StatusNotFound, err.Error(), "not_found")
-		} else {
-			writeError(w, http.StatusBadRequest, err.Error(), "invalid_argument")
-		}
+		writeQuarantineError(w, err)
 		return
 	}
 	if merr == nil {

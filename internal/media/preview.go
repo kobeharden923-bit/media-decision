@@ -11,7 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -371,7 +371,7 @@ func (p *Previewer) evict() {
 	if total <= lim {
 		return
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	slices.SortFunc(all, func(a, b x) int { return a.t.Compare(b.t) })
 	for i := range all {
 		if total <= lim {
 			break
