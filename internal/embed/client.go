@@ -1,20 +1,17 @@
 package embed
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 
+	"media-decision/internal/jsonline"
 	"media-decision/internal/vision"
 )
 
@@ -55,17 +52,6 @@ type Embedder interface {
 	Close() error
 }
 
-func isExecutableFile(path string) bool {
-	if path == "" {
-		return false
-	}
-	st, err := os.Stat(path)
-	if err != nil || st.IsDir() {
-		return false
-	}
-	return st.Mode().Perm()&0o111 != 0
-}
-
 func isRegularFile(path string) bool {
 	if path == "" {
 		return false
@@ -93,13 +79,13 @@ func homePath(parts ...string) string {
 // ResolvePythonPath resolves the local SigLIP 2 Python interpreter.
 func ResolvePythonPath() string {
 	if v := strings.TrimSpace(os.Getenv("DECISION_SIGLIP2_PYTHON")); v != "" {
-		if isExecutableFile(v) {
+		if jsonline.IsExecutableFile(v) {
 			return v
 		}
 		return ""
 	}
 	cand := homePath("CindyProjects", "siglip2-embed", ".venv", "bin", "python")
-	if isExecutableFile(cand) {
+	if jsonline.IsExecutableFile(cand) {
 		return cand
 	}
 	return ""
@@ -148,10 +134,6 @@ func ResolveWorkerScript() string {
 	return ""
 }
 
-type logicalEmbedError struct{ msg string }
-
-func (e *logicalEmbedError) Error() string { return e.msg }
-
 type workerResponse struct {
 	ID         string  `json:"id"`
 	OK         bool    `json:"ok"`
@@ -172,18 +154,6 @@ type workerResponse struct {
 	LatencyMs int      `json:"latency_ms"`
 }
 
-type embedProc struct {
-	python   string
-	worker   string
-	modelDir string
-	modelID  string
-	mu       sync.Mutex // serializes requests per process
-	stateMu  sync.Mutex
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	stdout   *bufio.Reader
-}
-
 func envWithOverrides(extra map[string]string) []string {
 	out := make([]string, 0, len(os.Environ())+len(extra))
 	for _, kv := range os.Environ() {
@@ -202,113 +172,6 @@ func envWithOverrides(extra map[string]string) []string {
 	return out
 }
 
-func (p *embedProc) ensure() error {
-	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
-	if p.cmd != nil && p.stdin != nil && p.stdout != nil {
-		return nil
-	}
-	if p.python == "" || p.worker == "" {
-		return errors.New("siglip2 worker unavailable")
-	}
-	args := []string{p.worker, "--model-dir", p.modelDir}
-	if p.modelID != "" {
-		args = append(args, "--model-id", p.modelID)
-	}
-	cmd := exec.Command(p.python, args...)
-	cmd.Env = envWithOverrides(map[string]string{
-		"HF_HUB_OFFLINE":         "1",
-		"TRANSFORMERS_OFFLINE":   "1",
-		"TOKENIZERS_PARALLELISM": "false",
-	})
-	cmd.Stderr = io.Discard
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		stdin.Close()
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		stdin.Close()
-		return err
-	}
-	p.cmd = cmd
-	p.stdin = stdin
-	p.stdout = bufio.NewReaderSize(stdoutPipe, 256*1024)
-	return nil
-}
-
-func (p *embedProc) kill() {
-	p.stateMu.Lock()
-	cmd := p.cmd
-	stdin := p.stdin
-	p.cmd = nil
-	p.stdin = nil
-	p.stdout = nil
-	p.stateMu.Unlock()
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	}
-}
-
-func (p *embedProc) doOnce(ctx context.Context, rawReq []byte, reqID string) (workerResponse, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := p.ensure(); err != nil {
-		return workerResponse{}, err
-	}
-	p.stateMu.Lock()
-	stdin := p.stdin
-	stdout := p.stdout
-	p.stateMu.Unlock()
-	if stdin == nil || stdout == nil {
-		return workerResponse{}, errors.New("siglip2 worker stream unavailable")
-	}
-	if _, err := stdin.Write(append(rawReq, '\n')); err != nil {
-		return workerResponse{}, err
-	}
-	type lineResult struct {
-		line string
-		err  error
-	}
-	ch := make(chan lineResult, 1)
-	go func() {
-		line, err := stdout.ReadString('\n')
-		ch <- lineResult{line: line, err: err}
-	}()
-	select {
-	case <-ctx.Done():
-		p.kill()
-		return workerResponse{}, ctx.Err()
-	case lr := <-ch:
-		if lr.err != nil {
-			return workerResponse{}, lr.err
-		}
-		var resp workerResponse
-		if err := json.Unmarshal([]byte(lr.line), &resp); err != nil {
-			return workerResponse{}, err
-		}
-		if resp.ID != "" && resp.ID != reqID {
-			return workerResponse{}, fmt.Errorf("siglip2 worker response id mismatch: %q != %q", resp.ID, reqID)
-		}
-		if !resp.OK {
-			msg := resp.Error
-			if msg == "" {
-				msg = "siglip2 worker request failed"
-			}
-			return workerResponse{}, &logicalEmbedError{msg: msg}
-		}
-		return resp, nil
-	}
-}
-
 // SubprocessEmbedder manages one persistent local SigLIP 2 Python worker.
 type SubprocessEmbedder struct {
 	python   string
@@ -316,16 +179,10 @@ type SubprocessEmbedder struct {
 	worker   string
 	modelID  string
 
-	stateMu  sync.Mutex
-	proc     *embedProc
-	closed   bool
-	closedCh chan struct{}
-	info     ModelInfo
-	hasInfo  bool
-
-	reqMu sync.Mutex
-	wg    sync.WaitGroup
-	seq   atomic.Uint64
+	stateMu sync.Mutex
+	client  *jsonline.Client
+	info    ModelInfo
+	hasInfo bool
 }
 
 // NewSubprocessEmbedder creates an embedder. Any empty path is auto-resolved
@@ -333,7 +190,7 @@ type SubprocessEmbedder struct {
 func NewSubprocessEmbedder(pythonPath, modelDir, workerPath string) *SubprocessEmbedder {
 	if strings.TrimSpace(pythonPath) == "" {
 		pythonPath = ResolvePythonPath()
-	} else if isExecutableFile(pythonPath) {
+	} else if jsonline.IsExecutableFile(pythonPath) {
 		if abs, err := filepath.Abs(pythonPath); err == nil {
 			pythonPath = abs
 		}
@@ -356,9 +213,30 @@ func NewSubprocessEmbedder(pythonPath, modelDir, workerPath string) *SubprocessE
 	if modelID == "" {
 		modelID = DefaultModelID
 	}
+	client := jsonline.NewClient(jsonline.Config{
+		BuildCmd: func() (*exec.Cmd, error) {
+			if pythonPath == "" || workerPath == "" {
+				return nil, errors.New("siglip2 worker unavailable")
+			}
+			args := []string{workerPath, "--model-dir", modelDir}
+			if modelID != "" {
+				args = append(args, "--model-id", modelID)
+			}
+			cmd := exec.Command(pythonPath, args...)
+			cmd.Env = envWithOverrides(map[string]string{
+				"HF_HUB_OFFLINE":         "1",
+				"TRANSFORMERS_OFFLINE":   "1",
+				"TOKENIZERS_PARALLELISM": "false",
+			})
+			return cmd, nil
+		},
+		PoolSize:   1,
+		BufferSize: 256 * 1024,
+		Label:      "siglip2 worker",
+	})
 	return &SubprocessEmbedder{
 		python: pythonPath, modelDir: modelDir, worker: workerPath, modelID: modelID,
-		closedCh: make(chan struct{}),
+		client: client,
 	}
 }
 
@@ -369,20 +247,17 @@ func NewDefaultSubprocessEmbedder() *SubprocessEmbedder {
 
 // NewDisabledEmbedder returns an always-unavailable embedder.
 func NewDisabledEmbedder() Embedder {
-	return &SubprocessEmbedder{modelID: DefaultModelID, closed: true, closedCh: make(chan struct{})}
+	return &SubprocessEmbedder{modelID: DefaultModelID}
 }
 
 func (a *SubprocessEmbedder) Available() bool {
 	if a == nil || a.python == "" || a.worker == "" || a.modelDir == "" {
 		return false
 	}
-	a.stateMu.Lock()
-	closed := a.closed
-	a.stateMu.Unlock()
-	if closed {
+	if a.client == nil || a.client.IsClosed() {
 		return false
 	}
-	return isExecutableFile(a.python) && isRegularFile(a.worker) && existsDir(a.modelDir)
+	return jsonline.IsExecutableFile(a.python) && isRegularFile(a.worker) && existsDir(a.modelDir)
 }
 
 func (a *SubprocessEmbedder) ModelID() string {
@@ -397,86 +272,11 @@ func (a *SubprocessEmbedder) ModelID() string {
 	return DefaultModelID
 }
 
-func (a *SubprocessEmbedder) isClosed() bool {
-	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
-	return a.closed
-}
-
-func (a *SubprocessEmbedder) ensureProc() (*embedProc, error) {
-	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
-	if a.closed {
-		return nil, errors.New("siglip2 embedder closed")
-	}
-	if a.proc == nil {
-		a.proc = &embedProc{python: a.python, worker: a.worker, modelDir: a.modelDir, modelID: a.modelID}
-	}
-	return a.proc, nil
-}
-
-func (a *SubprocessEmbedder) killProc() {
-	a.stateMu.Lock()
-	proc := a.proc
-	a.proc = nil
-	a.stateMu.Unlock()
-	if proc != nil {
-		proc.kill()
-	}
-}
-
 func (a *SubprocessEmbedder) request(ctx context.Context, payload map[string]any, out any) error {
 	if !a.Available() {
 		return errors.New("siglip2 embedder unavailable")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	a.reqMu.Lock()
-	defer a.reqMu.Unlock()
-	a.wg.Add(1)
-	defer a.wg.Done()
-	reqID := fmt.Sprintf("%d", a.seq.Add(1))
-	payload["id"] = reqID
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	var lastErr error
-	for range 2 {
-		proc, err := a.ensureProc()
-		if err != nil {
-			return err
-		}
-		resp, err := proc.doOnce(ctx, raw, reqID)
-		if err == nil {
-			if out != nil {
-				rawResp, mErr := json.Marshal(resp)
-				if mErr != nil {
-					return mErr
-				}
-				if uErr := json.Unmarshal(rawResp, out); uErr != nil {
-					return uErr
-				}
-			}
-			return nil
-		}
-		lastErr = err
-		if _, ok := errors.AsType[*logicalEmbedError](err); ok {
-			return err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if a.isClosed() {
-			return errors.New("siglip2 embedder closed")
-		}
-		a.killProc()
-	}
-	if lastErr == nil {
-		lastErr = errors.New("siglip2 request failed")
-	}
-	return lastErr
+	return a.client.Do(ctx, payload, out)
 }
 
 func (a *SubprocessEmbedder) ping(ctx context.Context) (ModelInfo, error) {
@@ -625,37 +425,8 @@ func (a *SubprocessEmbedder) EmbedTexts(ctx context.Context, texts []string) ([]
 }
 
 func (a *SubprocessEmbedder) Close() error {
-	if a == nil {
+	if a == nil || a.client == nil {
 		return nil
 	}
-	a.stateMu.Lock()
-	if a.closed {
-		ch := a.closedCh
-		a.stateMu.Unlock()
-		if ch != nil {
-			select {
-			case <-ch:
-			default:
-				close(ch)
-			}
-		}
-		a.wg.Wait()
-		return nil
-	}
-	a.closed = true
-	if a.closedCh != nil {
-		select {
-		case <-a.closedCh:
-		default:
-			close(a.closedCh)
-		}
-	}
-	proc := a.proc
-	a.proc = nil
-	a.stateMu.Unlock()
-	if proc != nil {
-		proc.kill()
-	}
-	a.wg.Wait()
-	return nil
+	return a.client.Close()
 }
