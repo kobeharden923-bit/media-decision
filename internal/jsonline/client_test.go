@@ -374,7 +374,7 @@ func TestClientConcurrentPoolAccess(t *testing.T) {
 	pids := make([]int, 2)
 	errs := make([]error, 2)
 	start := time.Now()
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -429,14 +429,12 @@ func TestClientCloseIdempotentAndInterruptsInFlight(t *testing.T) {
 
 	// Call Close concurrently to verify idempotency and wg synchronization.
 	var closeWG sync.WaitGroup
-	for i := 0; i < 3; i++ {
-		closeWG.Add(1)
-		go func() {
-			defer closeWG.Done()
+	for range 3 {
+		closeWG.Go(func() {
 			if err := c.Close(); err != nil {
 				t.Errorf("Close returned error: %v", err)
 			}
-		}()
+		})
 	}
 	closeWG.Wait()
 

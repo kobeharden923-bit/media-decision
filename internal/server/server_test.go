@@ -626,7 +626,7 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	}
 	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", syncReq, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
+	var syncRes protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &syncRes)
 	if syncRes.Upserted != 2 || len(syncRes.MissingPreviewAssetIDs) != 2 || len(syncRes.AssetMap) != 2 {
 		t.Fatalf("sync response: %+v", syncRes)
@@ -1024,7 +1024,7 @@ func TestMobileSyncAggregatesProgressAndEmitsSingleSynced(t *testing.T) {
 			}},
 		}, nil)
 		mustStatus(t, rec, 200)
-		var resp mobileSyncResponse
+		var resp protocol.MobileSyncResponse
 		decodeJSONBody(t, rec, &resp)
 		if resp.Upserted != 1 || len(resp.MissingPreviewAssetIDs) != 1 {
 			t.Fatalf("sync response: %+v", resp)
@@ -1095,7 +1095,7 @@ func TestMobileSyncQuickDelayWhenNoMissingFrames(t *testing.T) {
 		}},
 	}, nil)
 	mustStatus(t, rec, 200)
-	var resp mobileSyncResponse
+	var resp protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &resp)
 	if len(resp.MissingPreviewAssetIDs) != 0 {
 		t.Fatalf("expected no missing previews, got %+v", resp)
@@ -1343,7 +1343,7 @@ func setupMobileAsset(t *testing.T, e *testEnv, name, key string, mediaType stri
 		}},
 	}, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
+	var syncRes protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &syncRes)
 	assetID := syncRes.AssetMap[key].ID
 	if assetID == 0 {
@@ -1670,6 +1670,16 @@ func TestOnlySingleBuiltinTemplateAndBuiltinsAreReadOnly(t *testing.T) {
 		"keep_threshold": 90,
 	}, nil)
 	mustStatus(t, rec, 409)
+	var conflictErr struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	decodeJSONBody(t, rec, &conflictErr)
+	if conflictErr.Error.Type != "conflict" || conflictErr.Error.Message != "内置模板不可修改，请修改当前筛选规则或另存为新模板" {
+		t.Fatalf("unexpected builtin update conflict body: %+v", conflictErr)
+	}
 	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
 	mustStatus(t, rec, 200)
 	var afterUpdate protocol.RuleSet
@@ -1682,12 +1692,28 @@ func TestOnlySingleBuiltinTemplateAndBuiltinsAreReadOnly(t *testing.T) {
 	// Builtin template cannot be rerouted.
 	rec = e.do("POST", "/api/v1/rulesets/"+builtin.ID+"/reroute", map[string]any{"keep_threshold": 90}, nil)
 	mustStatus(t, rec, 409)
+	conflictErr = struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}{}
+	decodeJSONBody(t, rec, &conflictErr)
+	if conflictErr.Error.Type != "conflict" || conflictErr.Error.Message != "内置模板不可修改，请修改当前筛选规则或另存为新模板" {
+		t.Fatalf("unexpected builtin reroute conflict body: %+v", conflictErr)
+	}
 	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
 	afterUpdate = protocol.RuleSet{}
 	decodeJSONBody(t, rec, &afterUpdate)
 	if afterUpdate.KeepThreshold != 75 || afterUpdate.Signature != builtin.Signature {
 		t.Fatalf("builtin template mutated after rejected reroute: %+v", afterUpdate)
 	}
+
+	// Missing rulesets return 404 on update and reroute.
+	rec = e.do("PUT", "/api/v1/rulesets/nonexistent-ruleset", map[string]any{"keep_threshold": 80}, nil)
+	mustStatus(t, rec, 404)
+	rec = e.do("POST", "/api/v1/rulesets/nonexistent-ruleset/reroute", map[string]any{"keep_threshold": 80}, nil)
+	mustStatus(t, rec, 404)
 
 	// Builtin template and active workspace rule cannot be deleted.
 	rec = e.do("DELETE", "/api/v1/rulesets/"+builtin.ID, nil, nil)
@@ -2190,14 +2216,14 @@ func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing
 	const oldSig = "old-cancel-sig"
 	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
 		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: rs.ID, RuleSignature: rs.Signature,
-		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusKept, MatchScore: intPtr(91),
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusKept, MatchScore: new(91),
 		Scores: map[string]float64{"matches_brief": 91}, ReasonTag: "HIGH MATCH",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
 		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: "old-template", RuleSignature: oldSig,
-		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusReview, MatchScore: intPtr(55),
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusReview, MatchScore: new(55),
 		Scores: map[string]float64{"matches_brief": 55},
 	}); err != nil {
 		t.Fatal(err)
@@ -2298,8 +2324,6 @@ func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing
 	rec = e.do("POST", "/api/v1/mobile/local-cancel/delete-intents/1/cancel", nil, nil)
 	mustStatus(t, rec, 400)
 }
-
-func intPtr(v int) *int { return &v }
 
 func seedCalibrationSyntheticSource(t *testing.T, e *testEnv, sourceID string, rs *protocol.RuleSet) []int64 {
 	t.Helper()
@@ -2444,7 +2468,10 @@ func TestActiveRuleCalibrationLifecycle(t *testing.T) {
 		sigs := map[string]bool{}
 		for _, ev := range rerouted {
 			data := eventDataObject(t, ev)
-			if s, ok := data["signature"].(string); ok {
+			s, _ := data["signature"].(string)
+			rsSig, _ := data["rule_signature"].(string)
+			rsID, _ := data["rule_set_id"].(string)
+			if s != "" && rsSig == s && rsID == store.ActiveRuleSetID {
 				sigs[s] = true
 			}
 		}
@@ -2642,15 +2669,23 @@ func TestActiveRuleRerouteEndpointRoutingModeClearCalibrationAndInvalidMode(t *t
 	}
 	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
 		for _, ev := range eventsOfType(evs, "ruleset.rerouted", "") {
-			if eventDataObject(t, ev)["signature"] == res.RuleSet.Signature {
+			data := eventDataObject(t, ev)
+			if data["rule_set_id"] == store.ActiveRuleSetID &&
+				data["rule_signature"] == res.RuleSet.Signature &&
+				data["signature"] == res.RuleSet.Signature {
 				return true
 			}
 		}
 		return false
 	})
-	// Invalid routing mode rejected without mutating active rule.
+	rerouteCountBeforeInvalid := len(eventsOfType(col.snapshot(), "ruleset.rerouted", ""))
+	// Invalid routing mode rejected without mutating active rule or publishing SSE.
 	rec = e.do("POST", "/api/v1/active-rule/reroute", map[string]any{"routing_mode": "bogus"}, nil)
 	mustStatus(t, rec, 400)
+	time.Sleep(20 * time.Millisecond)
+	if got := len(eventsOfType(col.snapshot(), "ruleset.rerouted", "")); got != rerouteCountBeforeInvalid {
+		t.Fatalf("invalid reroute emitted unexpected ruleset.rerouted event: got=%d want=%d", got, rerouteCountBeforeInvalid)
+	}
 	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
 	mustStatus(t, rec, 200)
 	var still protocol.RuleSet
@@ -3063,5 +3098,45 @@ func TestDeleteSourceCancelsRunningTaskAndCleansRowsAndPreviews(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("late write detected in %s after delete: %d rows", table, n)
 		}
+	}
+}
+
+func TestMobileSyncEmptyBatchWireFormat(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "empty-sync-phone", "kind": protocol.SourceKindMobile}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 55,
+		Assets:         []protocol.MobileAsset{},
+		Complete:       true,
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw response: %v", err)
+	}
+	for field, want := range map[string]string{
+		"assets":                    "[]",
+		"asset_map":                 "{}",
+		"missing_preview_asset_ids": "[]",
+		"missing_marked":            "0",
+	} {
+		got, ok := raw[field]
+		if !ok {
+			t.Fatalf("missing field %q in mobile sync response: %s", field, rec.Body.String())
+		}
+		if strings.TrimSpace(string(got)) != want {
+			t.Fatalf("field %q = %s, want %s", field, string(got), want)
+		}
+	}
+
+	var resp protocol.MobileSyncResponse
+	decodeJSONBody(t, rec, &resp)
+	if resp.SourceID != src.ID || resp.Generation != 55 || resp.Upserted != 0 || resp.MissingMarked != 0 {
+		t.Fatalf("unexpected decoded response: %+v", resp)
 	}
 }

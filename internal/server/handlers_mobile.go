@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
@@ -131,22 +132,6 @@ func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-type mobileSyncedAsset = protocol.MobileSyncedAsset
-
-type mobileSyncResponse struct {
-	SourceID               string                                `json:"source_id"`
-	Generation             int64                                 `json:"generation"`
-	Upserted               int                                   `json:"upserted"`
-	Missing                int                                   `json:"missing"`
-	MissingMarked          int64                                 `json:"missing_marked"`
-	Total                  int                                   `json:"total"`
-	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
-	TargetFrameCount       int                                   `json:"target_frame_count,omitempty"`
-	TargetMaxWidth         int                                   `json:"target_max_width,omitempty"`
-	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
-}
-
 func deviceIDFromInfo(info map[string]any) string {
 	if info == nil {
 		return ""
@@ -184,7 +169,7 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	if gen <= 0 {
 		gen = time.Now().UnixNano()
 	}
-	resp := mobileSyncResponse{
+	resp := protocol.MobileSyncResponse{
 		SourceID: sourceID, Generation: gen,
 		MissingPreviewAssetIDs: []int64{},
 		Assets:                 []protocol.MobileSyncedAsset{},
@@ -278,12 +263,8 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.DeviceInfo != nil {
 			merged := make(map[string]any, len(src.DeviceInfo)+len(req.DeviceInfo))
-			for k, v := range src.DeviceInfo {
-				merged[k] = v
-			}
-			for k, v := range req.DeviceInfo {
-				merged[k] = v
-			}
+			maps.Copy(merged, src.DeviceInfo)
+			maps.Copy(merged, req.DeviceInfo)
 			if incomingDevID != "" {
 				merged["device_id"] = incomingDevID
 			} else if existingDevID != "" {
@@ -312,10 +293,7 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
 	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
 		resp.TargetFrameCount = cfg.FrameCount
-		targetWidth := cfg.MaxWidth
-		if targetWidth < 512 {
-			targetWidth = 512
-		}
+		targetWidth := max(cfg.MaxWidth, 512)
 		resp.TargetMaxWidth = targetWidth
 	}
 	writeJSON(w, http.StatusOK, resp)

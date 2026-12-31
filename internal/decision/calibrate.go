@@ -406,7 +406,7 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 		total := 0.0
 		for _, s := range samples {
 			z := th[0]
-			for j := 0; j < n; j++ {
+			for j := range n {
 				z += th[j+1] * s.x[j]
 			}
 			var l float64
@@ -417,12 +417,12 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 			}
 			total += s.weight * (l - s.y*z)
 		}
-		for j := 0; j < n; j++ {
+		for j := range n {
 			total += 0.5 * lambda * th[j+1] * th[j+1]
 		}
 		return total
 	}
-	for iter := 0; iter < maxIter; iter++ {
+	for range maxIter {
 		grad := make([]float64, n+1)
 		hess := make([][]float64, n+1)
 		for i := range hess {
@@ -430,7 +430,7 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 		}
 		for _, s := range samples {
 			z := theta[0]
-			for j := 0; j < n; j++ {
+			for j := range n {
 				z += theta[j+1] * s.x[j]
 			}
 			p := sigmoid(z)
@@ -441,19 +441,19 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 			}
 			grad[0] += diff
 			hess[0][0] += h
-			for j := 0; j < n; j++ {
+			for j := range n {
 				xj := s.x[j]
 				grad[j+1] += diff * xj
 				hess[0][j+1] += h * xj
 				hess[j+1][0] += h * xj
 				hess[j+1][j+1] += h * xj * xj
-				for k := 0; k < j; k++ {
+				for k := range j {
 					hess[j+1][k+1] += h * xj * s.x[k]
 					hess[k+1][j+1] += h * xj * s.x[k]
 				}
 			}
 		}
-		for j := 0; j < n; j++ {
+		for j := range n {
 			grad[j+1] += lambda * theta[j+1]
 			hess[j+1][j+1] += lambda
 		}
@@ -467,7 +467,7 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 		baseLoss := loss(theta)
 		alpha := 1.0
 		accepted := false
-		for trial := 0; trial < 16; trial++ {
+		for range 16 {
 			cand := make([]float64, n+1)
 			bad := false
 			for i := range theta {
@@ -509,12 +509,12 @@ func fitLogisticCalibration(samples []calibrationTrainingSample, prior []float64
 func solveLinearSystem(a [][]float64, b []float64) ([]float64, bool) {
 	n := len(b)
 	m := make([][]float64, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		m[i] = make([]float64, n+1)
 		copy(m[i], a[i])
 		m[i][n] = b[i]
 	}
-	for col := 0; col < n; col++ {
+	for col := range n {
 		pivot := col
 		maxAbs := math.Abs(m[col][col])
 		for row := col + 1; row < n; row++ {
@@ -533,7 +533,7 @@ func solveLinearSystem(a [][]float64, b []float64) ([]float64, bool) {
 		for j := col; j <= n; j++ {
 			m[col][j] /= p
 		}
-		for row := 0; row < n; row++ {
+		for row := range n {
 			if row == col {
 				continue
 			}
@@ -547,7 +547,7 @@ func solveLinearSystem(a [][]float64, b []float64) ([]float64, bool) {
 		}
 	}
 	x := make([]float64, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		x[i] = m[i][n]
 	}
 	return x, true

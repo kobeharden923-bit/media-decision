@@ -31,7 +31,7 @@ func TestAssetsAndDecisions(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = s.UpsertDecision(ctx, &protocol.Decision{AssetID: id, SourceID: "s", RuleSetID: "r", RuleSignature: rs.Signature, AssetFingerprint: "1", Status: "kept", MatchScore: intp(80), Scores: map[string]float64{"matches_brief": 80}}); e != nil {
+	if e = s.UpsertDecision(ctx, &protocol.Decision{AssetID: id, SourceID: "s", RuleSetID: "r", RuleSignature: rs.Signature, AssetFingerprint: "1", Status: "kept", MatchScore: new(80), Scores: map[string]float64{"matches_brief": 80}}); e != nil {
 		t.Fatal(e)
 	}
 	p, e := s.ListAssets(ctx, protocol.AssetQuery{SourceID: "s", RuleSignature: rs.Signature})
@@ -42,7 +42,6 @@ func TestAssetsAndDecisions(t *testing.T) {
 		t.Fatal(e)
 	}
 }
-func intp(x int) *int { return &x }
 
 func TestRerouteByRuleSetOnlyMigratesOldSignatureAndHandlesUniqueConflict(t *testing.T) {
 	s, e := Open(":memory:")
@@ -74,7 +73,7 @@ func TestRerouteByRuleSetOnlyMigratesOldSignatureAndHandlesUniqueConflict(t *tes
 		t.Helper()
 		if e := s.UpsertDecision(ctx, &protocol.Decision{
 			AssetID: assetID, SourceID: "s", RuleSetID: ruleSetID, RuleSignature: sig,
-			AssetFingerprint: "fp", Status: status, MatchScore: intp(score), Scores: scores,
+			AssetFingerprint: "fp", Status: status, MatchScore: new(score), Scores: scores,
 		}); e != nil {
 			t.Fatal(e)
 		}
@@ -165,7 +164,7 @@ func TestBatchOverrideDecisions(t *testing.T) {
 		t.Helper()
 		if err := s.UpsertDecision(ctx, &protocol.Decision{
 			AssetID: assetID, SourceID: sourceID, RuleSetID: "__workspace__", RuleSignature: sig,
-			AssetFingerprint: "fp", Status: status, MatchScore: intp(score), Scores: scores,
+			AssetFingerprint: "fp", Status: status, MatchScore: new(score), Scores: scores,
 			RawResponse: json.RawMessage(raw),
 		}); err != nil {
 			t.Fatal(err)
@@ -326,7 +325,7 @@ func TestCancelDeleteIntentAndResetDecision(t *testing.T) {
 	const oldSig = "historical-rule-sig"
 	mkDecision := func(assetID int64, sig, status string, score int) {
 		t.Helper()
-		sc := intp(score)
+		sc := new(score)
 		if err := s.UpsertDecision(ctx, &protocol.Decision{
 			AssetID: assetID, SourceID: "mob-reset", RuleSetID: "active-rule", RuleSignature: sig,
 			AssetFingerprint: "fp", Status: status, MatchScore: sc,

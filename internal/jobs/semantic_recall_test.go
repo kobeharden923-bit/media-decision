@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"media-decision/internal/decision"
 	"media-decision/internal/embed"
 	"media-decision/internal/protocol"
@@ -82,9 +83,7 @@ func (e *semanticOrderEngine) snapshot() (order []int64, calls map[int64]int) {
 	defer e.mu.Unlock()
 	order = append([]int64(nil), e.order...)
 	calls = map[int64]int{}
-	for k, v := range e.calls {
-		calls[k] = v
-	}
+	maps.Copy(calls, e.calls)
 	return order, calls
 }
 
@@ -310,7 +309,7 @@ func TestRunnerSemanticRecallTaskScopeOverrideDisablesCoarseRecall(t *testing.T)
 		t.Fatalf("disabled semantic recall should evaluate all 10 via d1: order=%v calls=%v", order, calls)
 	}
 	// Default gallery order is taken_at DESC, id DESC => seeded ids reversed.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		want := ids[9-i]
 		if order[i] != want {
 			t.Fatalf("disabled semantic recall d1 order=%v want gallery order %v", order, []int64{ids[9], ids[8], ids[7], ids[6], ids[5], ids[4], ids[3], ids[2], ids[1], ids[0]})

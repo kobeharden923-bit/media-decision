@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"media-decision/internal/protocol"
 )
 
@@ -146,9 +147,7 @@ func (s *Store) SyncActiveTaskRouting(ctx context.Context, oldSig string, next p
 				cal := *next.Routing.Calibration
 				if next.Routing.Calibration.Weights != nil {
 					cal.Weights = make(map[string]float64, len(next.Routing.Calibration.Weights))
-					for k, v := range next.Routing.Calibration.Weights {
-						cal.Weights[k] = v
-					}
+					maps.Copy(cal.Weights, next.Routing.Calibration.Weights)
 				}
 				if next.Routing.Calibration.RelaxedExcludes != nil {
 					cal.RelaxedExcludes = append([]string(nil), next.Routing.Calibration.RelaxedExcludes...)

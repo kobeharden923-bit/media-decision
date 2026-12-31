@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
@@ -68,18 +69,6 @@ func (c *client) doExpect(ctx context.Context, method, path string, body any, wa
 		return data, fmt.Errorf("%s %s -> HTTP %d: %s", method, path, code, strings.TrimSpace(string(data)))
 	}
 	return data, nil
-}
-
-type syncResponse struct {
-	SourceID               string                                `json:"source_id"`
-	Generation             int64                                 `json:"generation"`
-	Upserted               int                                   `json:"upserted"`
-	Missing                int                                   `json:"missing"`
-	MissingMarked          int64                                 `json:"missing_marked"`
-	Total                  int                                   `json:"total"`
-	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
-	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
 }
 
 func main() {
@@ -173,14 +162,12 @@ func main() {
 		if err != nil {
 			return err
 		}
-		var resp syncResponse
+		var resp protocol.MobileSyncResponse
 		if err := json.Unmarshal(respBody, &resp); err != nil {
 			return err
 		}
 		missingPreview = append(missingPreview, resp.MissingPreviewAssetIDs...)
-		for k, v := range resp.AssetMap {
-			assetMap[k] = v
-		}
+		maps.Copy(assetMap, resp.AssetMap)
 		for _, a := range resp.Assets {
 			if _, ok := assetMap[a.AssetKey]; !ok {
 				assetMap[a.AssetKey] = a
@@ -198,10 +185,7 @@ func main() {
 		}
 	} else {
 		for i := 0; i < len(inputs); i += batchSize {
-			end := i + batchSize
-			if end > len(inputs) {
-				end = len(inputs)
-			}
+			end := min(i+batchSize, len(inputs))
 			if err := doSync(inputs[i:end], end == len(inputs)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)

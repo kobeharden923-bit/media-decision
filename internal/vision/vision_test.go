@@ -106,8 +106,8 @@ func TestClusterBurstAssetsDeterministicAndSharpestRepresentative(t *testing.T) 
 func writeSyntheticPNG(t *testing.T, path string, w, h int) {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			// High-contrast checkerboard with a color gradient produces
 			// non-trivial brightness and sharpness without any external assets.
 			c := color.RGBA{R: uint8((x * 4) % 256), G: uint8((y * 4) % 256), B: 180, A: 255}
@@ -195,13 +195,11 @@ func TestSubprocessAnalyzerSyntheticFramesAndPing(t *testing.T) {
 	// Two concurrent requests exercise the 2-process pool.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 2 {
+		wg.Go(func() {
 			_, err := analyzer.Analyze(context.Background(), []string{frame})
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

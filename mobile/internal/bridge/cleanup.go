@@ -124,10 +124,7 @@ func (b *Bridge) ExecutePendingDeletes(ctx context.Context) (DeleteExecutionResu
 	outcomes := map[string]TrashOutcome{}
 	batchErrs := map[string]string{}
 	for i := 0; i < len(intents); i += trashBatchSize {
-		end := i + trashBatchSize
-		if end > len(intents) {
-			end = len(intents)
-		}
+		end := min(i+trashBatchSize, len(intents))
 		batch := intents[i:end]
 		localIDs := make([]string, 0, len(batch))
 		for _, it := range batch {

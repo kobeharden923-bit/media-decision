@@ -158,8 +158,8 @@ func envWithOverrides(extra map[string]string) []string {
 	out := make([]string, 0, len(os.Environ())+len(extra))
 	for _, kv := range os.Environ() {
 		key := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			key = kv[:i]
+		if before, _, ok := strings.Cut(kv, "="); ok {
+			key = before
 		}
 		if _, replace := extra[key]; replace {
 			continue

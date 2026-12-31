@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/protocol"
 	"net/http"
 	"regexp"
@@ -18,12 +19,11 @@ func ParseJSONLoose(s string) (any, error) {
 		return nil, fmt.Errorf("empty JSON content")
 	}
 	// Strip Markdown code fences if present.
-	if strings.HasPrefix(s, "```") {
-		if i := strings.IndexByte(s, '\n'); i >= 0 {
-			s = s[i+1:]
+	if after, ok := strings.CutPrefix(s, "```"); ok {
+		if _, after0, ok := strings.Cut(after, "\n"); ok {
+			s = after0
 		} else {
-			s = strings.TrimPrefix(s, "```json")
-			s = strings.TrimPrefix(s, "```")
+			s = strings.TrimPrefix(after, "json")
 		}
 		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
 		s = strings.TrimSpace(s)
@@ -204,11 +204,9 @@ func RequestGenerateRulePlan(ctx context.Context, cl *http.Client, endpoint, mod
 	}
 	var lastBody []byte
 	var lastErr error
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		b := map[string]any{}
-		for k, v := range base {
-			b[k] = v
-		}
+		maps.Copy(b, base)
 		if i == 0 {
 			b["response_format"] = map[string]string{"type": "json_object"}
 		}

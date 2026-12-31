@@ -171,13 +171,7 @@ func (b *Bridge) keepAliveStatus(ctx context.Context) KeepAliveStatus {
 			if last.IsZero() {
 				last = now
 			}
-			rem := total - int(now.Sub(last).Seconds())
-			if rem < 0 {
-				rem = 0
-			}
-			if rem > total {
-				rem = total
-			}
+			rem := min(max(total-int(now.Sub(last).Seconds()), 0), total)
 			st.IdleRemainingSec = rem
 		}
 	}

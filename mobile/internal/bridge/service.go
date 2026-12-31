@@ -506,10 +506,6 @@ func (b *Bridge) hubJSONWithConfig(ctx context.Context, cfg Config, method, path
 	return b.hubRequestBytes(ctx, cfg, method, path, body, contentType, out)
 }
 
-func (b *Bridge) hubJSON(ctx context.Context, method, path string, reqBody any, out any) error {
-	return b.hubJSONWithConfig(ctx, b.cfgStore.Get(), method, path, reqBody, out)
-}
-
 // --- preview record persistence ---
 
 func (b *Bridge) previewRecord(sourceID, assetKey string) (previewRecord, bool) {

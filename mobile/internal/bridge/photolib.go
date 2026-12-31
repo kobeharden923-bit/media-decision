@@ -30,11 +30,6 @@ const (
 	TrashStatusConfirmedDeleted = "confirmed_deleted"
 	TrashStatusCancelled        = "cancelled"
 	TrashStatusFailed           = "failed"
-
-	// Short aliases kept for readability in callers/tests.
-	TrashConfirmedDeleted = TrashStatusConfirmedDeleted
-	TrashCancelled        = TrashStatusCancelled
-	TrashFailed           = TrashStatusFailed
 )
 
 // ScanRequest is a paginated metadata scan request.
@@ -282,21 +277,12 @@ func (m *MockPhotoLibrary) ScanAssets(ctx context.Context, req ScanRequest) (Sca
 		}
 		filtered = append(filtered, a)
 	}
-	offset := req.Offset
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(filtered) {
-		offset = len(filtered)
-	}
+	offset := min(max(req.Offset, 0), len(filtered))
 	limit := req.Limit
 	if limit <= 0 {
 		limit = len(filtered) - offset
 	}
-	end := offset + limit
-	if end > len(filtered) {
-		end = len(filtered)
-	}
+	end := min(offset+limit, len(filtered))
 	items := append([]NativeAsset(nil), filtered[offset:end]...)
 	return ScanPage{Items: items, HasMore: end < len(filtered)}, nil
 }
@@ -457,35 +443,16 @@ func (m *MockPhotoLibrary) SetDeviceInfo(info NativeDeviceInfo) {
 	m.deviceInfo = info
 }
 
-func (m *MockPhotoLibrary) SetDeviceInfoError(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.deviceInfoErr = err
-}
-
 func (m *MockPhotoLibrary) DeviceInfoCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.deviceInfoCalls
 }
 
-func (m *MockPhotoLibrary) SetPermission(p PermissionStatus) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.permission = p
-}
-
 func (m *MockPhotoLibrary) AddAsset(a NativeAsset) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.assets = append(m.assets, a)
-}
-
-func (m *MockPhotoLibrary) SetAssets(assets []NativeAsset) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.assets = append([]NativeAsset(nil), assets...)
-	m.trashed = map[string]bool{}
 }
 
 func (m *MockPhotoLibrary) RemoveAsset(localID string) {
@@ -519,26 +486,10 @@ func (m *MockPhotoLibrary) SetFrames(localID string, frames [][]byte, duration f
 	m.customDur[localID] = duration
 }
 
-func (m *MockPhotoLibrary) SetFramesError(localID string, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err == nil {
-		delete(m.frameErrors, localID)
-		return
-	}
-	m.frameErrors[localID] = err
-}
-
 func (m *MockPhotoLibrary) SetTrashOutcome(localID, status, errMsg string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.trashOutcomes[localID] = TrashOutcome{LocalID: localID, Status: status, Error: errMsg}
-}
-
-func (m *MockPhotoLibrary) SetTrashError(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.trashErr = err
 }
 
 func (m *MockPhotoLibrary) GetFramesCalls() int {
@@ -557,12 +508,6 @@ func (m *MockPhotoLibrary) FramesRequests() []FramesRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]FramesRequest(nil), m.framesReqs...)
-}
-
-func (m *MockPhotoLibrary) ScanCalls() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.scanCall
 }
 
 func (m *MockPhotoLibrary) ScanRequests() []ScanRequest {
@@ -704,9 +649,6 @@ func (m *MockPhotoLibrary) SetMediaData(localID string, data []byte, mimeType st
 	}
 }
 
-// NowUnix is a small helper shared by callers generating timestamps.
-func NowUnix() int64 { return time.Now().Unix() }
-
 // --- KeepAliveProvider mock methods ---
 
 func (m *MockPhotoLibrary) SetKeepAlive(ctx context.Context, opts KeepAliveOptions) (KeepAliveState, error) {
@@ -781,25 +723,6 @@ func (m *MockPhotoLibrary) ResetKeepAliveCalls() {
 	m.mu.Unlock()
 }
 
-func (m *MockPhotoLibrary) SetKeepAliveError(err error) {
-	m.mu.Lock()
-	m.keepAliveErr = err
-	m.mu.Unlock()
-}
-
-func (m *MockPhotoLibrary) SetBatteryOptimizationIgnored(v bool) {
-	m.mu.Lock()
-	m.batteryOptIgnored = v
-	m.keepAliveState.BatteryOptimizationIgnored = v
-	m.mu.Unlock()
-}
-
-func (m *MockPhotoLibrary) SetBatteryOptError(err error) {
-	m.mu.Lock()
-	m.batteryOptErr = err
-	m.mu.Unlock()
-}
-
 func (m *MockPhotoLibrary) BatteryOptCalls() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -860,14 +783,6 @@ func (m *MockPhotoLibrary) NetworkPermissionCalls() (total int, probes int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.networkPermissionCalls, m.networkProbeCalls
-}
-
-func (m *MockPhotoLibrary) ResetNetworkPermissionCalls() {
-	m.mu.Lock()
-	m.networkPermissionCalls = 0
-	m.networkProbeCalls = 0
-	m.openSettingsCalls = 0
-	m.mu.Unlock()
 }
 
 func (m *MockPhotoLibrary) OpenAppSettingsCalls() int {

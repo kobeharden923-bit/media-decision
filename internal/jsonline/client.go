@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"sync"
@@ -215,7 +216,7 @@ type Client struct {
 	closed   bool
 	closedCh chan struct{}
 	wg       sync.WaitGroup
-	seq      uint64
+	seq      atomic.Uint64
 }
 
 // NewClient constructs a Client without spawning any subprocesses. Processes
@@ -316,11 +317,9 @@ func (c *Client) Do(ctx context.Context, payload map[string]any, out any) error 
 		}
 	}()
 
-	reqID := fmt.Sprintf("%d", atomic.AddUint64(&c.seq, 1))
+	reqID := fmt.Sprintf("%d", c.seq.Add(1))
 	req := make(map[string]any, len(payload)+1)
-	for k, v := range payload {
-		req[k] = v
-	}
+	maps.Copy(req, payload)
 	req["id"] = reqID
 	raw, err := json.Marshal(req)
 	if err != nil {
@@ -329,14 +328,13 @@ func (c *Client) Do(ctx context.Context, payload map[string]any, out any) error 
 	reqLine := append(raw, '\n')
 
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		err := proc.doOnce(ctx, reqLine, reqID, out)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-		var logical *LogicalError
-		if errors.As(err, &logical) {
+		if _, ok := errors.AsType[*LogicalError](err); ok {
 			return err
 		}
 		if ctx.Err() != nil {

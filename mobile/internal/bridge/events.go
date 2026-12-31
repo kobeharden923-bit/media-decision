@@ -204,9 +204,9 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 		}
 		field := line
 		value := ""
-		if i := strings.IndexByte(line, ':'); i >= 0 {
-			field = line[:i]
-			value = line[i+1:]
+		if before, after, ok := strings.Cut(line, ":"); ok {
+			field = before
+			value = after
 			if strings.HasPrefix(value, " ") {
 				value = value[1:]
 			}
@@ -259,14 +259,6 @@ var loopbackStreamClient = &http.Client{
 		IdleConnTimeout:       60 * time.Second,
 		ResponseHeaderTimeout: 0,
 	},
-}
-
-func (b *Bridge) invalidateMediaServer(ep MediaStreamEndpoint) {
-	b.mediaEndpointMu.Lock()
-	if b.mediaEndpoint != nil && *b.mediaEndpoint == ep {
-		b.mediaEndpoint = nil
-	}
-	b.mediaEndpointMu.Unlock()
 }
 
 func (b *Bridge) ensureMediaServer(ctx context.Context) (MediaStreamEndpoint, error) {

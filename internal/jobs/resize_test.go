@@ -24,8 +24,8 @@ import (
 func resizeTestImageBytes(t *testing.T, format string, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			r := uint8(0)
 			g := uint8(0)
 			b := uint8(0)
@@ -187,7 +187,7 @@ func TestResizeFrameDataURLAndCache(t *testing.T) {
 	if bigEntries != 0 {
 		t.Fatalf("oversized entry should be skipped, got %d entries", bigEntries)
 	}
-	for i := 0; i < scaledFrameCacheMaxEntries+8; i++ {
+	for i := range scaledFrameCacheMaxEntries + 8 {
 		single.put(fmt.Sprintf("k-%03d", i), "v")
 	}
 	single.mu.Lock()

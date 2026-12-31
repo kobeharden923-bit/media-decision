@@ -57,7 +57,7 @@ func (b *Bridge) updateStatus(fn func(*SyncStatus)) {
 	b.markActivity()
 }
 
-func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Context, SyncStatus, error) {
+func (b *Bridge) beginSync(parent context.Context) (context.Context, SyncStatus, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -77,11 +77,7 @@ func (b *Bridge) beginSync(parent context.Context, opts SyncOptions) (context.Co
 	st := b.status
 	b.statusMu.Unlock()
 	b.markActivity()
-	if parent != nil {
-		b.SyncKeepAlive(parent)
-	} else {
-		b.SyncKeepAlive(context.Background())
-	}
+	b.SyncKeepAlive(parent)
 	return ctx, st, nil
 }
 
@@ -111,7 +107,7 @@ func (b *Bridge) finishSync(err error) {
 
 // StartSync begins a sync in the background and returns immediately.
 func (b *Bridge) StartSync(opts SyncOptions) (SyncStatus, error) {
-	ctx, st, err := b.beginSync(context.Background(), opts)
+	ctx, st, err := b.beginSync(context.Background())
 	if err != nil {
 		return st, err
 	}
@@ -124,7 +120,7 @@ func (b *Bridge) StartSync(opts SyncOptions) (SyncStatus, error) {
 
 // SyncNow runs a sync synchronously (useful for tests and command-line use).
 func (b *Bridge) SyncNow(ctx context.Context, opts SyncOptions) (SyncStatus, error) {
-	runCtx, _, err := b.beginSync(ctx, opts)
+	runCtx, _, err := b.beginSync(ctx)
 	if err != nil {
 		return b.SyncStatus(), err
 	}
@@ -150,20 +146,6 @@ type pendingFrame struct {
 	Count               int
 	MaxWidth            int
 	RequestedFrameCount int
-}
-
-type syncBatchResponse struct {
-	SourceID               string                          `json:"source_id"`
-	Generation             int64                           `json:"generation"`
-	Upserted               int                             `json:"upserted"`
-	Missing                int                             `json:"missing"`
-	MissingMarked          int64                           `json:"missing_marked"`
-	Total                  int                             `json:"total"`
-	MissingPreviewAssetIDs []int64                         `json:"missing_preview_asset_ids"`
-	TargetFrameCount       int                             `json:"target_frame_count"`
-	TargetMaxWidth         int                             `json:"target_max_width"`
-	Assets                 []mp.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]mp.MobileSyncedAsset `json:"asset_map"`
 }
 
 type frameUploadResponse struct {
@@ -473,7 +455,7 @@ func mediaTypeFromFilename(name string) string {
 	}
 }
 
-func (b *Bridge) buildMobileAsset(cfg Config, sourceID string, a NativeAsset) mp.MobileAsset {
+func (b *Bridge) buildMobileAsset(sourceID string, a NativeAsset) mp.MobileAsset {
 	filename := strings.TrimSpace(a.Filename)
 	if filename == "" {
 		filename = assetKeyOf(a)
@@ -509,7 +491,7 @@ func (b *Bridge) buildMobileAsset(cfg Config, sourceID string, a NativeAsset) mp
 	return ma
 }
 
-func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, generation int64, assets []NativeAsset, complete bool) (syncBatchResponse, error) {
+func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, generation int64, assets []NativeAsset, complete bool) (mp.MobileSyncResponse, error) {
 	req := mp.MobileSyncRequest{
 		Assets:         make([]mp.MobileAsset, 0, len(assets)),
 		SeenGeneration: generation,
@@ -517,9 +499,9 @@ func (b *Bridge) syncBatch(ctx context.Context, cfg Config, sourceID string, gen
 		DeviceInfo:     b.deviceInfoPayload(ctx, cfg),
 	}
 	for _, a := range assets {
-		req.Assets = append(req.Assets, b.buildMobileAsset(cfg, sourceID, a))
+		req.Assets = append(req.Assets, b.buildMobileAsset(sourceID, a))
 	}
-	var resp syncBatchResponse
+	var resp mp.MobileSyncResponse
 	endpoint := "/api/v1/mobile/" + url.PathEscape(sourceID) + "/sync"
 	if err := b.hubJSONWithConfig(ctx, cfg, http.MethodPost, endpoint, req, &resp); err != nil {
 		return resp, err
@@ -535,21 +517,16 @@ func (b *Bridge) uploadMissingFrames(ctx context.Context, cfg Config, sourceID s
 
 	jobsCh := make(chan pendingFrame)
 	var wg sync.WaitGroup
-	workers := 3
-	if len(missing) < workers {
-		workers = len(missing)
-	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	workers := min(len(missing), 3)
+	for range workers {
+		wg.Go(func() {
 			for item := range jobsCh {
 				if ctx.Err() != nil {
 					return
 				}
 				b.processFrameItem(ctx, cfg, sourceID, item)
 			}
-		}()
+		})
 	}
 loop:
 	for _, item := range missing {
