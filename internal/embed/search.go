@@ -1,9 +1,10 @@
 package embed
 
 import (
+	"cmp"
 	"math"
 	"media-decision/internal/vision"
-	"sort"
+	"slices"
 )
 
 // VectorItem is one candidate embedding vector for semantic text ranking.
@@ -76,11 +77,11 @@ func RankByText(queryVec []float32, items []VectorItem, scale, bias float64, lim
 		}
 		out = append(out, SemanticMatch{AssetID: it.AssetID, Similarity: sim, Score: score})
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Similarity != out[j].Similarity {
-			return out[i].Similarity > out[j].Similarity
-		}
-		return out[i].AssetID < out[j].AssetID
+	slices.SortStableFunc(out, func(a, b SemanticMatch) int {
+		return cmp.Or(
+			cmp.Compare(b.Similarity, a.Similarity),
+			cmp.Compare(a.AssetID, b.AssetID),
+		)
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -130,11 +131,11 @@ func PartitionCoarseRecall(queryVec []float32, pendingIDs []int64, vecByAsset ma
 			unindexed = append(unindexed, id)
 		}
 	}
-	sort.SliceStable(indexed, func(i, j int) bool {
-		if indexed[i].sim != indexed[j].sim {
-			return indexed[i].sim > indexed[j].sim
-		}
-		return indexed[i].id < indexed[j].id
+	slices.SortStableFunc(indexed, func(a, b scored) int {
+		return cmp.Or(
+			cmp.Compare(b.sim, a.sim),
+			cmp.Compare(a.id, b.id),
+		)
 	})
 	keepN := int(math.Ceil(float64(len(indexed)) * float64(recallPercent) / 100.0))
 	if recallPercent > 0 && len(indexed) > 0 && keepN < 1 {

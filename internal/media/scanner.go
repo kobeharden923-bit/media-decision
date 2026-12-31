@@ -2,13 +2,14 @@
 package media
 
 import (
+	"cmp"
 	"context"
 	"io/fs"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -83,7 +84,9 @@ func Scan(ctx context.Context, root string, exclude []string) ([]protocol.AssetI
 		out = append(out, protocol.AssetInput{AssetKey: rel, AbsPath: path, RelPath: rel, Filename: st.Name(), Folder: protocol.FolderOf(rel), MediaType: typ, Size: st.Size(), Mtime: float64(st.ModTime().UnixNano()) / 1e9, TakenAt: st.ModTime().Unix(), Fingerprint: protocol.Fingerprint(st.Size(), float64(st.ModTime().UnixNano())/1e9)})
 		return nil
 	})
-	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].RelPath) < strings.ToLower(out[j].RelPath) })
+	slices.SortFunc(out, func(a, b protocol.AssetInput) int {
+		return cmp.Compare(strings.ToLower(a.RelPath), strings.ToLower(b.RelPath))
+	})
 	return out, err
 }
 

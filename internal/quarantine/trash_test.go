@@ -2,6 +2,7 @@ package quarantine
 
 import (
 	"encoding/json"
+	"errors"
 	"media-decision/internal/protocol"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ func TestDryRunDoesNotCreateDirs(t *testing.T) {
 	if err != nil || !res.OK || len(res.Results) != 1 || !res.Results[0].OK || !res.Results[0].DryRun {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, m.TrashName)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, m.TrashName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("trash root should not exist after dry run: %v", err)
 	}
 	if _, err := os.Stat(p); err != nil {
@@ -56,7 +57,7 @@ func TestOriginalPathEscapeRejected(t *testing.T) {
 	if _, _, err := m.Restore(root, "b1", protocol.TrashEntry{TrashPath: trashPath, OriginalPath: filepath.Join(root, "ok.jpg")}); err == nil {
 		t.Fatal("expected escape original path to be rejected")
 	}
-	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+	if _, err := os.Stat(outside); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("outside path must not be created: %v", err)
 	}
 	if _, err := os.Stat(trashPath); err != nil {
@@ -164,7 +165,7 @@ func TestRestoreConflictAndNestedCleanup(t *testing.T) {
 	if _, _, err := m.Restore(root, "b2", protocol.TrashEntry{TrashPath: res2.Results[0].TrashPath}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(batchDir, "deep")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(batchDir, "deep")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty nested trash dirs should be removed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(batchDir, "manifest.json")); err != nil {

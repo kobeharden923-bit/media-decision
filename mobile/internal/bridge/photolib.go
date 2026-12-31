@@ -2,13 +2,14 @@ package bridge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -335,14 +336,12 @@ func (m *MockPhotoLibrary) ListAlbums(ctx context.Context) ([]NativeAlbum, error
 	for _, alb := range byName {
 		out = append(out, *alb)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		if out[i].LatestTakenAt != out[j].LatestTakenAt {
-			return out[i].LatestTakenAt > out[j].LatestTakenAt
-		}
-		return out[i].Name < out[j].Name
+	slices.SortFunc(out, func(a, b NativeAlbum) int {
+		return cmp.Or(
+			cmp.Compare(b.Count, a.Count),
+			cmp.Compare(b.LatestTakenAt, a.LatestTakenAt),
+			cmp.Compare(a.Name, b.Name),
+		)
 	})
 	return out, nil
 }

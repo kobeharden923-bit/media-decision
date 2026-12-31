@@ -1,9 +1,10 @@
 package vision
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
-	"sort"
+	"slices"
 )
 
 // BurstCandidate is one asset considered for time+embedding burst clustering.
@@ -115,11 +116,11 @@ func ClusterBurstAssets(items []BurstCandidate, maxGapSec int64, minSim float64)
 		return []BurstGroup{}
 	}
 	sorted := append([]BurstCandidate(nil), items...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].TakenAt != sorted[j].TakenAt {
-			return sorted[i].TakenAt < sorted[j].TakenAt
-		}
-		return sorted[i].AssetID < sorted[j].AssetID
+	slices.SortStableFunc(sorted, func(a, b BurstCandidate) int {
+		return cmp.Or(
+			cmp.Compare(a.TakenAt, b.TakenAt),
+			cmp.Compare(a.AssetID, b.AssetID),
+		)
 	})
 	groups := make([]BurstGroup, 0)
 	var current []BurstCandidate
@@ -206,11 +207,11 @@ func RankSimilarAssets(seedVecs [][]float32, candidates []EmbeddingCandidate, ex
 			out = append(out, SimilarMatch{AssetID: cand.AssetID, Similarity: best})
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Similarity != out[j].Similarity {
-			return out[i].Similarity > out[j].Similarity
-		}
-		return out[i].AssetID < out[j].AssetID
+	slices.SortStableFunc(out, func(a, b SimilarMatch) int {
+		return cmp.Or(
+			cmp.Compare(b.Similarity, a.Similarity),
+			cmp.Compare(a.AssetID, b.AssetID),
+		)
 	})
 	if len(out) > limit {
 		out = out[:limit]

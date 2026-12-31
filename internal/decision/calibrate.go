@@ -1,10 +1,11 @@
 package decision
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"media-decision/internal/protocol"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -55,11 +56,11 @@ func emptyCalibrationPreview(manualKept, manualFiltered int) CalibrationPreview 
 // entirely synthetic-pure: it only reads the supplied decisions and rule.
 func CalibrateFromDecisions(rs protocol.RuleSet, decisions []protocol.Decision) CalibrationPreview {
 	sorted := append([]protocol.Decision(nil), decisions...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].AssetID != sorted[j].AssetID {
-			return sorted[i].AssetID < sorted[j].AssetID
-		}
-		return sorted[i].ID < sorted[j].ID
+	slices.SortStableFunc(sorted, func(a, b protocol.Decision) int {
+		return cmp.Or(
+			cmp.Compare(a.AssetID, b.AssetID),
+			cmp.Compare(a.ID, b.ID),
+		)
 	})
 
 	evaluated := make([]protocol.Decision, 0, len(sorted))
@@ -108,7 +109,7 @@ func CalibrateFromDecisions(rs protocol.RuleSet, decisions []protocol.Decision) 
 			relaxed = append(relaxed, c.Name)
 		}
 	}
-	sort.Strings(relaxed)
+	slices.Sort(relaxed)
 	relaxedSet := make(map[string]bool, len(relaxed))
 	for _, name := range relaxed {
 		relaxedSet[name] = true
@@ -127,7 +128,7 @@ func CalibrateFromDecisions(rs protocol.RuleSet, decisions []protocol.Decision) 
 	for name := range featureSet {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	if len(names) == 0 {
 		return preview
 	}
@@ -288,14 +289,12 @@ func CalibrateFromDecisions(rs protocol.RuleSet, decisions []protocol.Decision) 
 		})
 	}
 	changedTotal := len(allChanges)
-	sort.SliceStable(allChanges, func(i, j int) bool {
-		if allChanges[i].priority != allChanges[j].priority {
-			return allChanges[i].priority < allChanges[j].priority
-		}
-		if allChanges[i].key != allChanges[j].key {
-			return allChanges[i].key < allChanges[j].key
-		}
-		return allChanges[i].change.AssetID < allChanges[j].change.AssetID
+	slices.SortStableFunc(allChanges, func(a, b pendingSample) int {
+		return cmp.Or(
+			cmp.Compare(a.priority, b.priority),
+			cmp.Compare(a.key, b.key),
+			cmp.Compare(a.change.AssetID, b.change.AssetID),
+		)
 	})
 	sampleChanges := make([]CalibrationSampleChange, 0, minInt(12, len(allChanges)))
 	for _, it := range allChanges {
@@ -353,7 +352,7 @@ func buildCalibrationSummary(rs protocol.RuleSet, cal *protocol.CalibrationModel
 	for name := range cal.Weights {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	bestUpName, bestDownName := "", ""
 	bestUp, bestDown := 0.0, 0.0
 	for _, name := range names {

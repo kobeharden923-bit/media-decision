@@ -263,7 +263,7 @@ func NormalizeLocalRoot(raw string) (string, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("%w: 目录不存在: %s", ErrNotFound, abs)
 		}
 		return "", err

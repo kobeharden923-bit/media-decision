@@ -8,7 +8,7 @@ import (
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"os"
-	"sort"
+	"slices"
 )
 
 func hashPart(path string, full bool) (string, error) {
@@ -104,7 +104,7 @@ func FindDuplicates(ctx context.Context, st *store.Store, source string) ([]prot
 	for size := range bySize {
 		sizes = append(sizes, size)
 	}
-	sort.Slice(sizes, func(i, j int) bool { return sizes[i] < sizes[j] })
+	slices.Sort(sizes)
 
 	out := []protocol.DuplicateGroup{}
 	for _, size := range sizes {
@@ -133,7 +133,7 @@ func FindDuplicates(ctx context.Context, st *store.Store, source string) ([]prot
 		for q := range qhGroups {
 			quickKeys = append(quickKeys, q)
 		}
-		sort.Strings(quickKeys)
+		slices.Sort(quickKeys)
 		for _, q := range quickKeys {
 			qs := qhGroups[q]
 			if len(qs) < 2 {
@@ -160,7 +160,7 @@ func FindDuplicates(ctx context.Context, st *store.Store, source string) ([]prot
 			for h := range fullGroups {
 				hashes = append(hashes, h)
 			}
-			sort.Strings(hashes)
+			slices.Sort(hashes)
 			for _, h := range hashes {
 				dupes := fullGroups[h]
 				if len(dupes) > 1 {

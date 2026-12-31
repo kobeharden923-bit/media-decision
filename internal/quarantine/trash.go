@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"media-decision/internal/protocol"
 	"os"
 	"path/filepath"
@@ -165,7 +166,7 @@ func (m Manager) List(root string) ([]protocol.TrashListItem, error) {
 	root, _ = filepath.Abs(root)
 	base := filepath.Join(root, m.TrashName)
 	ents, e := os.ReadDir(base)
-	if os.IsNotExist(e) {
+	if errors.Is(e, os.ErrNotExist) {
 		return []protocol.TrashListItem{}, nil
 	}
 	if e != nil {
@@ -191,8 +192,8 @@ func (m Manager) List(root string) ([]protocol.TrashListItem, error) {
 }
 func cleanEmptyDirs(dir string) {
 	var dirs []string
-	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
-		if err == nil && info != nil && info.IsDir() && p != dir {
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d != nil && d.IsDir() && p != dir {
 			dirs = append(dirs, p)
 		}
 		return nil
@@ -280,7 +281,7 @@ func (m Manager) Purge(root, batch string, e protocol.TrashEntry) (int64, error)
 		if err = os.Remove(entry.TrashPath); err != nil {
 			return 0, err
 		}
-	} else if !os.IsNotExist(e) {
+	} else if !errors.Is(e, os.ErrNotExist) {
 		return 0, e
 	}
 	entry.Status = "purged"

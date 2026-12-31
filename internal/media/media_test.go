@@ -3,6 +3,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"errors"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"os"
@@ -140,7 +141,7 @@ func TestPreviewLREvict(t *testing.T) {
 	mk("mid", 2*time.Hour)
 	mk("new", time.Hour)
 	p.evict()
-	if _, e := os.Stat(filepath.Join(dir, "old")); !os.IsNotExist(e) {
+	if _, e := os.Stat(filepath.Join(dir, "old")); !errors.Is(e, os.ErrNotExist) {
 		t.Fatalf("oldest entry should be evicted: %v", e)
 	}
 	for _, k := range []string{"mid", "new"} {
@@ -235,7 +236,7 @@ func TestPreviewerEvictThrottleAndThresholdLRU(t *testing.T) {
 	if err := p.SaveUploadedFrames("k3", [][]byte{bytes.Repeat([]byte{'c'}, 300*1024)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale dir should be evicted after threshold crossed: %v", err)
 	}
 	for _, k := range []string{"k1", "k2", "k3"} {
@@ -329,7 +330,7 @@ func TestPreviewerRemoveKeysValidationAndLegacyFiles(t *testing.T) {
 	if removed != 1 {
 		t.Fatalf("removed=%d want 1", removed)
 	}
-	if _, err := os.Stat(filepath.Join(previewDir, "key-a")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(previewDir, "key-a")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("key-a directory still exists: %v", err)
 	}
 	if _, err := os.Stat(orig); err != nil {
@@ -347,10 +348,10 @@ func TestPreviewerRemoveKeysValidationAndLegacyFiles(t *testing.T) {
 	if removed != 2 {
 		t.Fatalf("removed=%d want 2 (dir + legacy flat file)", removed)
 	}
-	if _, err := os.Stat(filepath.Join(previewDir, "key-b")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(previewDir, "key-b")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("key-b directory still exists: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(previewDir, "key-b_0.jpg")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(previewDir, "key-b_0.jpg")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("key-b legacy file still exists: %v", err)
 	}
 	if _, err := os.Stat(orig); err != nil {
