@@ -103,14 +103,6 @@ func (h *runHandle) syncRouting(oldSig string, next protocol.RuleSet) {
 	}
 }
 
-func (h *runHandle) drainOldSignatures() []string {
-	h.ruleMu.Lock()
-	defer h.ruleMu.Unlock()
-	out := append([]string(nil), h.oldSigs...)
-	h.oldSigs = nil
-	return out
-}
-
 func (h *runHandle) requestStop(reason string) bool {
 	h.mu.Lock()
 	if h.stop != "" {

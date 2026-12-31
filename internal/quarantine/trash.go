@@ -291,37 +291,3 @@ func (m Manager) Purge(root, batch string, e protocol.TrashEntry) (int64, error)
 	cleanEmptyDirs(dir)
 	return freed, nil
 }
-
-// Resolve is a compatibility wrapper around Restore/Purge returning the
-// restored target path (or the original path on purge).
-func (m Manager) Resolve(root, batch string, e protocol.TrashEntry, purge bool) (string, error) {
-	if purge {
-		if _, err := m.Purge(root, batch, e); err != nil {
-			return "", err
-		}
-		dir, man, i, err := m.findActiveIncludingResolved(root, batch, e.TrashPath)
-		if err == nil && i >= 0 {
-			_ = dir
-			return man.Entries[i].OriginalPath, nil
-		}
-		return e.OriginalPath, nil
-	}
-	dest, _, err := m.Restore(root, batch, e)
-	return dest, err
-}
-
-func (m Manager) findActiveIncludingResolved(root, batch, trashPath string) (string, protocol.TrashManifest, int, error) {
-	root, _ = filepath.Abs(root)
-	dir := filepath.Join(root, m.TrashName, batch)
-	man, err := manifest(dir)
-	if err != nil {
-		return dir, man, -1, err
-	}
-	tp, _ := filepath.Abs(trashPath)
-	for i := range man.Entries {
-		if man.Entries[i].TrashPath == tp {
-			return dir, man, i, nil
-		}
-	}
-	return dir, man, -1, os.ErrNotExist
-}

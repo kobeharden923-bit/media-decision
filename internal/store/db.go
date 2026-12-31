@@ -123,13 +123,6 @@ func (s *Store) WriteDB() *sql.DB { return s.writeDB }
 // ReadDB exposes the reader pool for tests.
 func (s *Store) ReadDB() *sql.DB { return s.readDB }
 
-// closeRows is a tiny helper to always close rows.
-func closeRows(rows *sql.Rows) {
-	if rows != nil {
-		_ = rows.Close()
-	}
-}
-
 // isUniqueConstraint reports whether err is a SQLite unique constraint error.
 func isUniqueConstraint(err error) bool {
 	if err == nil {

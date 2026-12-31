@@ -292,10 +292,6 @@ func (s *Server) publish(e protocol.SSEEvent) {
 	s.Broker.Publish(e)
 }
 
-func (s *Server) getDefaultRuleSet(r *http.Request) (*protocol.RuleSet, error) {
-	return s.Store.GetActiveRule(r.Context())
-}
-
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
