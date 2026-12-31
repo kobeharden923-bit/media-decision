@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"media-decision/internal/decision"
 	"media-decision/internal/embed"
@@ -56,9 +57,7 @@ func cloneRuleSet(rs protocol.RuleSet) protocol.RuleSet {
 			cal := *rs.Routing.Calibration
 			if rs.Routing.Calibration.Weights != nil {
 				cal.Weights = make(map[string]float64, len(rs.Routing.Calibration.Weights))
-				for k, v := range rs.Routing.Calibration.Weights {
-					cal.Weights[k] = v
-				}
+				maps.Copy(cal.Weights, rs.Routing.Calibration.Weights)
 			}
 			if rs.Routing.Calibration.RelaxedExcludes != nil {
 				cal.RelaxedExcludes = append([]string(nil), rs.Routing.Calibration.RelaxedExcludes...)
@@ -80,10 +79,8 @@ func (h *runHandle) recordOldSigLocked(sig string) {
 	if sig == "" {
 		return
 	}
-	for _, existing := range h.oldSigs {
-		if existing == sig {
-			return
-		}
+	if slices.Contains(h.oldSigs, sig) {
+		return
 	}
 	h.oldSigs = append(h.oldSigs, sig)
 }
@@ -102,14 +99,6 @@ func (h *runHandle) syncRouting(oldSig string, next protocol.RuleSet) {
 		snap := cloneRuleSet(next)
 		h.taskRef.Scope.RuleSnapshot = &snap
 	}
-}
-
-func (h *runHandle) drainOldSignatures() []string {
-	h.ruleMu.Lock()
-	defer h.ruleMu.Unlock()
-	out := append([]string(nil), h.oldSigs...)
-	h.oldSigs = nil
-	return out
 }
 
 func (h *runHandle) requestStop(reason string) bool {
@@ -532,9 +521,7 @@ func (r *Runner) propagateBurstSkip(ctx context.Context, h *runHandle, task *pro
 		score = *rep.MatchScore
 	}
 	scores := make(map[string]float64, len(rep.Scores))
-	for k, v := range rep.Scores {
-		scores[k] = v
-	}
+	maps.Copy(scores, rep.Scores)
 	d := &protocol.Decision{
 		AssetID: asset.ID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
 		RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
@@ -576,10 +563,7 @@ func (r *Runner) processBurstUnit(ctx context.Context, h *runHandle, task *proto
 		return
 	}
 	rule := h.currentRule()
-	threshold := rule.RejectThreshold - 10
-	if threshold < 0 {
-		threshold = 0
-	}
+	threshold := max(rule.RejectThreshold-10, 0)
 	highConfidenceReject := o.decision != nil && !o.isError &&
 		o.decision.Status == protocol.StatusFiltered && o.decision.MatchScore != nil &&
 		*o.decision.MatchScore <= threshold
@@ -762,10 +746,7 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 					if ctx.Err() != nil {
 						break
 					}
-					end := start + 100
-					if end > len(skippedInOrder) {
-						end = len(skippedInOrder)
-					}
+					end := min(start+100, len(skippedInOrder))
 					chunk := skippedInOrder[start:end]
 					skippedIDs := make([]int64, 0, len(chunk))
 					for _, sk := range chunk {
@@ -791,17 +772,8 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 						// round to 1 decimal for scores.semantic_prob
 						roundedProb := math.Round(probPct*10) / 10
 						saveRS := h.currentRule()
-						rejectCap := saveRS.RejectThreshold - 1
-						if rejectCap < 0 {
-							rejectCap = 0
-						}
-						score := int(math.Round(probPct))
-						if score > rejectCap {
-							score = rejectCap
-						}
-						if score < 0 {
-							score = 0
-						}
+						rejectCap := max(saveRS.RejectThreshold-1, 0)
+						score := max(min(int(math.Round(probPct)), rejectCap), 0)
 						d := &protocol.Decision{
 							AssetID: sk.AssetID, SourceID: task.SourceID, RuleSetID: saveRS.ID,
 							RuleSignature: saveRS.Signature, AssetFingerprint: asset.Fingerprint,
@@ -824,26 +796,21 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 	}
 
 	processUnits := func(units []burstWorkUnit, batchLen int) {
-		wc := concurrency
-		if wc > len(units) {
-			wc = len(units)
-		}
+		wc := min(concurrency, len(units))
 		if wc <= 0 {
 			return
 		}
 		ch := make(chan burstWorkUnit)
 		var wg sync.WaitGroup
-		for i := 0; i < wc; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range wc {
+			wg.Go(func() {
 				for unit := range ch {
 					if ctx.Err() != nil {
 						continue
 					}
 					r.processBurstUnit(ctx, h, task, source, engine, cfg, unit, width, frameCount, record)
 				}
-			}()
+			})
 		}
 	feed:
 		for _, unit := range units {
@@ -863,10 +830,7 @@ func (r *Runner) run(ctx context.Context, h *runHandle, task *protocol.Screening
 			if ctx.Err() != nil {
 				break
 			}
-			end := start + 100
-			if end > len(evalIDs) {
-				end = len(evalIDs)
-			}
+			end := min(start+100, len(evalIDs))
 			chunkIDs := evalIDs[start:end]
 			assetsMap, err := r.Store.GetAssetsByIDs(ctx, chunkIDs)
 			if err != nil {
@@ -971,11 +935,8 @@ func downsampleFrames(frames []string, n int) []string {
 		return []string{frames[len(frames)/2]}
 	}
 	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		idx := int(math.Round(float64(i) * float64(len(frames)-1) / float64(n-1)))
-		if idx < 0 {
-			idx = 0
-		}
+	for i := range n {
+		idx := max(int(math.Round(float64(i)*float64(len(frames)-1)/float64(n-1))), 0)
 		if idx >= len(frames) {
 			idx = len(frames) - 1
 		}
@@ -1024,10 +985,7 @@ func (r *Runner) prepareFrames(ctx context.Context, source *protocol.Source, ass
 		return "", nil, 0, 0, errors.New("previewer unavailable")
 	}
 	if source.Kind == protocol.SourceKindLocal {
-		diskWidth := width
-		if diskWidth < 512 {
-			diskWidth = 512
-		}
+		diskWidth := max(width, 512)
 		key, fs, dur, err := r.Previewer.Frames(ctx, asset.AbsPath, diskWidth, frameCount)
 		if err != nil {
 			return key, nil, 0, dur, err
@@ -1154,26 +1112,15 @@ func (r *Runner) EvaluateDryRun(ctx context.Context, source *protocol.Source, rs
 	}
 	width, frameCount := resolveDryRunFrames(cfg)
 	engine := r.factory()(cfg)
-	concurrency := cfg.Concurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
-	if concurrency > 2 {
-		concurrency = 2
-	}
-	if concurrency > len(assets) {
-		concurrency = len(assets)
-	}
+	concurrency := min(min(max(cfg.Concurrency, 1), 2), len(assets))
 	workCh := make(chan int)
 	var wg sync.WaitGroup
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range concurrency {
+		wg.Go(func() {
 			for idx := range workCh {
 				results[idx] = r.dryRunOne(ctx, source, rs, engine, assets[idx], width, frameCount)
 			}
-		}()
+		})
 	}
 feed:
 	for i := range assets {

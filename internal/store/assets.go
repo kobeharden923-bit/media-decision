@@ -443,15 +443,6 @@ func (s *Store) ListPendingAssetIDsForTask(ctx context.Context, source, sig stri
 	return out, rows.Err()
 }
 
-// CountPendingAssetsForTask counts assets matching the task scope that would be
-// returned by ListPendingAssetsForTask (without pagination).
-func (s *Store) CountPendingAssetsForTask(ctx context.Context, source, sig string, scope protocol.TaskScope) (int, error) {
-	from, where, args := pendingAssetsFrom(source, sig, scope)
-	var n int
-	e := s.readDB.QueryRowContext(ctx, `SELECT COUNT(*)`+from+` WHERE `+where, args...).Scan(&n)
-	return n, e
-}
-
 // GetAssetsByIDs batch-loads asset metadata for the given ids.
 func (s *Store) GetAssetsByIDs(ctx context.Context, ids []int64) (map[int64]protocol.Asset, error) {
 	out := map[int64]protocol.Asset{}

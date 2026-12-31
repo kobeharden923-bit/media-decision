@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"sync"
@@ -83,9 +84,7 @@ func (e *dryRunEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protoc
 	e.active--
 	err := e.errFor[a.ID]
 	scores := map[string]float64{}
-	for k, v := range e.scores[a.ID] {
-		scores[k] = v
-	}
+	maps.Copy(scores, e.scores[a.ID])
 	e.mu.Unlock()
 	if err != nil {
 		return nil, nil, 0, 0, err

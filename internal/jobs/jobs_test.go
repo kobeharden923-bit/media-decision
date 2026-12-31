@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
@@ -47,7 +48,7 @@ type mockEngine struct {
 	blockAfter int64
 	blocked    atomic.Bool
 	release    chan struct{}
-	totalCalls int64
+	totalCalls atomic.Int64
 }
 
 func newMockEngine() *mockEngine {
@@ -55,7 +56,7 @@ func newMockEngine() *mockEngine {
 }
 
 func (m *mockEngine) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.RuleSet, frames []string) (map[string]float64, json.RawMessage, int, int, error) {
-	call := atomic.AddInt64(&m.totalCalls, 1)
+	call := m.totalCalls.Add(1)
 	if m.blocked.Load() && call >= m.blockAfter {
 		select {
 		case <-ctx.Done():
@@ -412,7 +413,7 @@ func TestRunnerPauseResumeNoRecompute(t *testing.T) {
 			t.Fatal("timed out waiting for second evaluation to block")
 		}
 		cur, _ := st.GetTask(ctx, tk.ID)
-		if cur != nil && cur.DoneCount >= 1 && atomic.LoadInt64(&eng.totalCalls) >= 2 {
+		if cur != nil && cur.DoneCount >= 1 && eng.totalCalls.Load() >= 2 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -449,13 +450,9 @@ func TestRunnerPauseResumeNoRecompute(t *testing.T) {
 	}
 	eng.mu.Lock()
 	calls := map[int64]int{}
-	for k, v := range eng.calls {
-		calls[k] = v
-	}
+	maps.Copy(calls, eng.calls)
 	completed := map[int64]int{}
-	for k, v := range eng.completed {
-		completed[k] = v
-	}
+	maps.Copy(completed, eng.completed)
 	eng.mu.Unlock()
 	if calls[firstID] != 1 || completed[firstID] != 1 {
 		t.Fatalf("completed asset re-evaluated: calls=%v completed=%v", calls, completed)
@@ -501,7 +498,7 @@ func TestRunnerCancelMarksCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for atomic.LoadInt64(&eng.totalCalls) < 1 {
+	for eng.totalCalls.Load() < 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("engine never started")
 		}
@@ -990,11 +987,11 @@ func TestRunnerSyncActiveRoutingWhilePaused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cur.DoneCount >= 2 && atomic.LoadInt64(&eng.totalCalls) >= 3 {
+		if cur.DoneCount >= 2 && eng.totalCalls.Load() >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for partial run: %+v calls=%d", cur, atomic.LoadInt64(&eng.totalCalls))
+			t.Fatalf("timed out waiting for partial run: %+v calls=%d", cur, eng.totalCalls.Load())
 		}
 		time.Sleep(3 * time.Millisecond)
 	}

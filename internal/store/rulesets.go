@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -65,9 +66,7 @@ func ComputeRuleSetSignature(rs protocol.RuleSet) string {
 			sc := &sigCalibration{Bias: cal.Bias}
 			if len(cal.Weights) > 0 {
 				sc.Weights = make(map[string]float64, len(cal.Weights))
-				for k, v := range cal.Weights {
-					sc.Weights[k] = v
-				}
+				maps.Copy(sc.Weights, cal.Weights)
 			}
 			if len(cal.RelaxedExcludes) > 0 {
 				sc.RelaxedExcludes = canonicalRelaxedExcludes(cal.RelaxedExcludes)
@@ -220,9 +219,7 @@ func cloneRoutingConfig(in *protocol.RoutingConfig) *protocol.RoutingConfig {
 		cal := *in.Calibration
 		if in.Calibration.Weights != nil {
 			cal.Weights = make(map[string]float64, len(in.Calibration.Weights))
-			for k, v := range in.Calibration.Weights {
-				cal.Weights[k] = v
-			}
+			maps.Copy(cal.Weights, in.Calibration.Weights)
 		}
 		if in.Calibration.RelaxedExcludes != nil {
 			cal.RelaxedExcludes = append([]string(nil), in.Calibration.RelaxedExcludes...)

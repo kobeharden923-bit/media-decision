@@ -71,7 +71,7 @@ func DecodeFloat32s(b []byte) []float32 {
 		return []float32{}
 	}
 	out := make([]float32, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
 	}
 	return normalizeFloat32s(out)

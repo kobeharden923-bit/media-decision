@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/protocol"
 	"net/http"
 	"strings"
@@ -74,9 +75,7 @@ func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.Rule
 	base := map[string]any{"model": o.Model, "temperature": 0, "max_tokens": 120, "messages": []any{map[string]any{"role": "user", "content": content}}}
 	with := func(format bool) []byte {
 		b := map[string]any{}
-		for k, v := range base {
-			b[k] = v
-		}
+		maps.Copy(b, base)
 		if format {
 			b["response_format"] = map[string]string{"type": "json_object"}
 		}
@@ -91,7 +90,7 @@ func (o OpenAI) Evaluate(ctx context.Context, a protocol.Asset, rs protocol.Rule
 	var raw []byte
 	var resp *http.Response
 	var e error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		b := with(attempt == 0)
 		var req *http.Request
 		req, e = http.NewRequestWithContext(ctx, "POST", ResolveEndpoint(o.Endpoint, protocol.ProtocolOpenAIVision), bytes.NewReader(b))

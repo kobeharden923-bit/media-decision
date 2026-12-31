@@ -87,10 +87,7 @@ func isHEIFMagic(header []byte) bool {
 	if string(header[4:8]) != "ftyp" {
 		return false
 	}
-	limit := len(header)
-	if limit > 32 {
-		limit = 32
-	}
+	limit := min(len(header), 32)
 	tail := header[8:limit]
 	for _, brand := range heifBrands {
 		if bytes.Contains(tail, brand) {
@@ -188,32 +185,6 @@ func (s *Server) transcodeImageFile(ctx context.Context, srcPath string) ([]byte
 	defer os.RemoveAll(dir)
 	outPath := filepath.Join(dir, "output.jpg")
 	if err := s.runImageTranscode(ctx, srcPath, outPath); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(outPath)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("transcode produced empty output")
-	}
-	return data, nil
-}
-
-// transcodeImageBytes writes raw image bytes to a temporary input file,
-// converts it to JPEG via the configured transcoder, and returns JPEG bytes.
-func (s *Server) transcodeImageBytes(ctx context.Context, raw []byte, srcName string) ([]byte, error) {
-	dir, err := os.MkdirTemp("", "md-transcode-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	inPath := filepath.Join(dir, "input"+safeTranscodeInputExt(srcName))
-	if err := os.WriteFile(inPath, raw, 0600); err != nil {
-		return nil, err
-	}
-	outPath := filepath.Join(dir, "output.jpg")
-	if err := s.runImageTranscode(ctx, inPath, outPath); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(outPath)

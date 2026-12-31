@@ -130,8 +130,8 @@ func upscaleWithQuietZone(img image.Image) image.Image {
 	const quiet = 24
 	dst := image.NewRGBA(image.Rect(0, 0, w*2+quiet*2, h*2+quiet*2))
 	draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			c := color.RGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.RGBA)
 			dx := quiet + x*2
 			dy := quiet + y*2

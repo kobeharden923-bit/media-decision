@@ -157,7 +157,7 @@ func probeDuration(ctx context.Context, path string) float64 {
 }
 func readURLs(d string, n int) ([]string, error) {
 	o := make([]string, 0, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		b, e := os.ReadFile(filepath.Join(d, strconv.Itoa(i)+".jpg"))
 		if e != nil {
 			return nil, e
@@ -292,13 +292,7 @@ func (p *Previewer) maxBytes() int64 {
 
 func (p *Previewer) evictByteThreshold() int64 {
 	lim := p.maxBytes()
-	threshold := previewEvictMaxBytes
-	if lim/4 < threshold {
-		threshold = lim / 4
-	}
-	if threshold < previewEvictMinBytes {
-		threshold = previewEvictMinBytes
-	}
+	threshold := max(min(lim/4, previewEvictMaxBytes), previewEvictMinBytes)
 	return threshold
 }
 
