@@ -45,17 +45,25 @@ func (s *Server) handleGetRuleSet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rs)
 }
 
-func (s *Server) handleUpdateRuleSet(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rs, err := s.Store.GetRuleSet(r.Context(), id)
+func (s *Server) loadMutableRuleSet(w http.ResponseWriter, r *http.Request) (*protocol.RuleSet, bool) {
+	rs, err := s.Store.GetRuleSet(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeStoreError(w, err)
-		return
+		return nil, false
 	}
 	if rs.IsBuiltin {
 		writeError(w, http.StatusConflict, "内置模板不可修改，请修改当前筛选规则或另存为新模板", "conflict")
+		return nil, false
+	}
+	return rs, true
+}
+
+func (s *Server) handleUpdateRuleSet(w http.ResponseWriter, r *http.Request) {
+	rs, ok := s.loadMutableRuleSet(w, r)
+	if !ok {
 		return
 	}
+	id := rs.ID
 	if err := decodeJSON(r, rs); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), "invalid_json")
 		return
@@ -130,14 +138,8 @@ func (s *Server) handleGenerateRuleSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRerouteRuleSet(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	rs, err := s.Store.GetRuleSet(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	if rs.IsBuiltin {
-		writeError(w, http.StatusConflict, "内置模板不可修改，请修改当前筛选规则或另存为新模板", "conflict")
+	rs, ok := s.loadMutableRuleSet(w, r)
+	if !ok {
 		return
 	}
 	oldSig := rs.Signature
@@ -290,6 +292,26 @@ type activeRerouteRequest struct {
 	ClearCalibration bool    `json:"clear_calibration"`
 }
 
+func (s *Server) saveAndRerouteActiveRule(w http.ResponseWriter, r *http.Request, oldSig string, rs *protocol.RuleSet) bool {
+	if err := s.Store.SaveActiveRule(r.Context(), rs); err != nil {
+		writeStoreError(w, err)
+		return false
+	}
+	if err := s.syncRunnerActiveRouting(r.Context(), oldSig, rs); err != nil {
+		writeStoreError(w, err)
+		return false
+	}
+	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
+		writeStoreError(w, err)
+		return false
+	}
+	data, _ := json.Marshal(map[string]any{
+		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
+	})
+	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
+	return true
+}
+
 func (s *Server) handleRerouteActiveRule(w http.ResponseWriter, r *http.Request) {
 	rs, err := s.Store.GetActiveRule(r.Context())
 	if err != nil {
@@ -320,22 +342,9 @@ func (s *Server) handleRerouteActiveRule(w http.ResponseWriter, r *http.Request)
 	if req.ClearCalibration {
 		clearActiveRuleCalibration(rs)
 	}
-	if err := s.Store.SaveActiveRule(r.Context(), rs); err != nil {
-		writeStoreError(w, err)
+	if !s.saveAndRerouteActiveRule(w, r, oldSig, rs) {
 		return
 	}
-	if err := s.syncRunnerActiveRouting(r.Context(), oldSig, rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	data, _ := json.Marshal(map[string]any{
-		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
-	})
-	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "rule_set": rs, "rule_set_id": rs.ID, "signature": rs.Signature,
 	})
@@ -423,22 +432,9 @@ func (s *Server) handleCalibrationApply(w http.ResponseWriter, r *http.Request) 
 	}
 	rs.Routing.Calibration = preview.ProposedCalibration
 	rs.Routing.Calibration.UpdatedAt = protocol.NowISO()
-	if err := s.Store.SaveActiveRule(r.Context(), rs); err != nil {
-		writeStoreError(w, err)
+	if !s.saveAndRerouteActiveRule(w, r, oldSig, rs) {
 		return
 	}
-	if err := s.syncRunnerActiveRouting(r.Context(), oldSig, rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	data, _ := json.Marshal(map[string]any{
-		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
-	})
-	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"rule_set":      rs,
@@ -455,22 +451,9 @@ func (s *Server) handleCalibrationReset(w http.ResponseWriter, r *http.Request) 
 	}
 	oldSig := rs.Signature
 	clearActiveRuleCalibration(rs)
-	if err := s.Store.SaveActiveRule(r.Context(), rs); err != nil {
-		writeStoreError(w, err)
+	if !s.saveAndRerouteActiveRule(w, r, oldSig, rs) {
 		return
 	}
-	if err := s.syncRunnerActiveRouting(r.Context(), oldSig, rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	if err := s.Store.RerouteByRuleSet(r.Context(), oldSig, *rs); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	data, _ := json.Marshal(map[string]any{
-		"rule_set_id": rs.ID, "rule_signature": rs.Signature, "signature": rs.Signature,
-	})
-	s.publish(protocol.SSEEvent{Type: "ruleset.rerouted", Data: data})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rule_set": rs})
 }
 
