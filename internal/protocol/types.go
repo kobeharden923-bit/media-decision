@@ -582,15 +582,17 @@ type MobileSyncedAsset struct {
 
 // MobileSyncResponse is the response of mobile sync.
 type MobileSyncResponse struct {
-	SourceID               string              `json:"source_id"`
-	Generation             int64               `json:"generation"`
-	Upserted               int                 `json:"upserted"`
-	Missing                int                 `json:"missing"`
-	Total                  int                 `json:"total"`
-	MissingPreviewAssetIDs []int64             `json:"missing_preview_asset_ids"`
-	TargetFrameCount       int                 `json:"target_frame_count,omitempty"`
-	TargetMaxWidth         int                 `json:"target_max_width,omitempty"`
-	Assets                 []MobileSyncedAsset `json:"assets,omitempty"`
+	SourceID               string                       `json:"source_id"`
+	Generation             int64                        `json:"generation"`
+	Upserted               int                          `json:"upserted"`
+	Missing                int                          `json:"missing"`
+	MissingMarked          int64                        `json:"missing_marked"`
+	Total                  int                          `json:"total"`
+	MissingPreviewAssetIDs []int64                      `json:"missing_preview_asset_ids"`
+	TargetFrameCount       int                          `json:"target_frame_count,omitempty"`
+	TargetMaxWidth         int                          `json:"target_max_width,omitempty"`
+	Assets                 []MobileSyncedAsset          `json:"assets"`
+	AssetMap               map[string]MobileSyncedAsset `json:"asset_map"`
 }
 
 // FrameUploadJSON is the JSON variant of the mobile frame upload.

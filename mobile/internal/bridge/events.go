@@ -261,14 +261,6 @@ var loopbackStreamClient = &http.Client{
 	},
 }
 
-func (b *Bridge) invalidateMediaServer(ep MediaStreamEndpoint) {
-	b.mediaEndpointMu.Lock()
-	if b.mediaEndpoint != nil && *b.mediaEndpoint == ep {
-		b.mediaEndpoint = nil
-	}
-	b.mediaEndpointMu.Unlock()
-}
-
 func (b *Bridge) ensureMediaServer(ctx context.Context) (MediaStreamEndpoint, error) {
 	b.mediaEndpointMu.Lock()
 	defer b.mediaEndpointMu.Unlock()
