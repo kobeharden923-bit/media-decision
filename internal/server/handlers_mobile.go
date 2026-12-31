@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
@@ -262,12 +263,8 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.DeviceInfo != nil {
 			merged := make(map[string]any, len(src.DeviceInfo)+len(req.DeviceInfo))
-			for k, v := range src.DeviceInfo {
-				merged[k] = v
-			}
-			for k, v := range req.DeviceInfo {
-				merged[k] = v
-			}
+			maps.Copy(merged, src.DeviceInfo)
+			maps.Copy(merged, req.DeviceInfo)
 			if incomingDevID != "" {
 				merged["device_id"] = incomingDevID
 			} else if existingDevID != "" {
@@ -296,10 +293,7 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	_ = s.Store.ReadDB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM assets WHERE source_id=? AND state='active'`, sourceID).Scan(&resp.Total)
 	if cfg, err := s.Store.GetSettings(r.Context()); err == nil {
 		resp.TargetFrameCount = cfg.FrameCount
-		targetWidth := cfg.MaxWidth
-		if targetWidth < 512 {
-			targetWidth = 512
-		}
+		targetWidth := max(cfg.MaxWidth, 512)
 		resp.TargetMaxWidth = targetWidth
 	}
 	writeJSON(w, http.StatusOK, resp)

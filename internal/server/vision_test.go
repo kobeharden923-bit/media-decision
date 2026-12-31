@@ -337,8 +337,8 @@ func TestScanEnqueuesVisionIndexing(t *testing.T) {
 	e := newEnv(t, defaultRT(t))
 	dir := t.TempDir()
 	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	for y := 0; y < 16; y++ {
-		for x := 0; x < 16; x++ {
+	for y := range 16 {
+		for x := range 16 {
 			img.SetRGBA(x, y, color.RGBA{R: uint8(x * 10), G: uint8(y * 10), B: 120, A: 255})
 		}
 	}

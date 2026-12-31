@@ -447,8 +447,7 @@ func (p *HubProxy) serveMobile(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := p.bridge.CancelPendingDelete(r.Context(), intentID)
 		if err != nil {
-			var he *hubHTTPError
-			if errors.As(err, &he) {
+			if he, ok := errors.AsType[*hubHTTPError](err); ok {
 				switch he.Status {
 				case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusBadGateway:
 					typ := he.Type
@@ -658,7 +657,7 @@ func copyResponseHeaders(dst, src http.Header) {
 
 func headerListed(key string, list []string) bool {
 	for _, v := range list {
-		for _, part := range strings.Split(v, ",") {
+		for part := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), key) {
 				return true
 			}

@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -144,9 +145,9 @@ func (t *handlerTransport) recorded() []recordedRequest {
 func (t *handlerTransport) lastRequestFor(method, path string) (recordedRequest, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for i := len(t.requests) - 1; i >= 0; i-- {
-		if t.requests[i].Method == method && t.requests[i].Path == path {
-			return t.requests[i], true
+	for _, v := range slices.Backward(t.requests) {
+		if v.Method == method && v.Path == path {
+			return v, true
 		}
 	}
 	return recordedRequest{}, false
@@ -451,15 +452,13 @@ func TestConfigPersistenceAndAtomicUpdate(t *testing.T) {
 		t.Fatalf("failed update mutated config: %+v", reopened.Get())
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < 12; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 12 {
+		wg.Go(func() {
 			_ = reopened.Update(func(c *Config) error {
 				c.DefaultSinceDays = 7
 				return nil
 			})
-		}()
+		})
 	}
 	wg.Wait()
 	entries, err := os.ReadDir(dir)
@@ -494,7 +493,7 @@ func TestTestHubAndSourceCreateReuse(t *testing.T) {
 	}
 
 	// First sync creates the mobile source and persists SourceID.
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
@@ -522,7 +521,7 @@ func TestTestHubAndSourceCreateReuse(t *testing.T) {
 	}
 
 	// Second sync reuses the same source.
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
 	sources = listSources()
@@ -530,8 +529,6 @@ func TestTestHubAndSourceCreateReuse(t *testing.T) {
 		t.Fatalf("source was recreated instead of reused: %+v", sources)
 	}
 }
-
-func intPtr(v int) *int { return &v }
 
 func parseSyncRequests(ht *handlerTransport) []struct {
 	Complete       bool             `json:"complete"`
@@ -566,7 +563,7 @@ func TestIncrementalSyncNeverSendsCompleteAndFullSyncMarksMissing(t *testing.T) 
 	ctx := context.Background()
 
 	// Full sync: two assets in one batch, complete=true.
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("full sync: %v", err)
 	}
@@ -582,7 +579,7 @@ func TestIncrementalSyncNeverSendsCompleteAndFullSyncMarksMissing(t *testing.T) 
 	recentAsset2 := NativeAsset{LocalID: "recent-2", Filename: "recent2.jpg", AlbumName: "Camera", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 120}
 	h.lib.AddAsset(recentAsset2)
 	before := len(parseSyncRequests(h.ht))
-	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(7)})
+	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: new(7)})
 	if err != nil {
 		t.Fatalf("incremental sync: %v", err)
 	}
@@ -625,7 +622,7 @@ func TestIncrementalSyncNeverSendsCompleteAndFullSyncMarksMissing(t *testing.T) 
 
 	// Full sync after deleting recent-2 from the phone marks it missing.
 	h.lib.RemoveAsset("recent-2")
-	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("full resync: %v", err)
 	}
@@ -659,7 +656,7 @@ func TestSecondSyncSkipsAlreadyUploadedFrames(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
@@ -698,7 +695,7 @@ func TestSecondSyncSkipsAlreadyUploadedFrames(t *testing.T) {
 
 	// Second sync: server must see preview fields from local state and no
 	// GetFrames calls should happen.
-	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
@@ -742,7 +739,7 @@ func TestEndToEndMobileToD1ToTrashAck(t *testing.T) {
 	now := time.Now().Unix()
 	const assetCount = 205
 	assets := make([]NativeAsset, 0, assetCount)
-	for i := 0; i < assetCount; i++ {
+	for i := range assetCount {
 		id := fmt.Sprintf("asset-%03d", i)
 		assets = append(assets, NativeAsset{
 			LocalID:   id,
@@ -759,7 +756,7 @@ func TestEndToEndMobileToD1ToTrashAck(t *testing.T) {
 	ctx := context.Background()
 
 	// 1) Sync metadata in two batches + upload 512px frames.
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -1047,7 +1044,7 @@ func TestHubProxyRoutesAuthSSEAndStatic(t *testing.T) {
 	}
 
 	// Create a mobile source for SSE/delete tests via sync.
-	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync for source: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -1190,7 +1187,7 @@ func TestCancelSync(t *testing.T) {
 	}
 	b := NewBridge(store, blocking)
 	b.SetHTTPTransport(ht)
-	if _, err := b.StartSync(SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := b.StartSync(SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("StartSync: %v", err)
 	}
 	select {
@@ -1226,7 +1223,7 @@ func TestSyncReuploadsWhenHubLostPreviews(t *testing.T) {
 	h := newHarness(t, DefaultConfig(), []NativeAsset{img}, nil)
 	ctx := context.Background()
 
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil || st.Phase != "done" {
 		t.Fatalf("first sync: status=%+v err=%v", st, err)
 	}
@@ -1246,7 +1243,7 @@ func TestSyncReuploadsWhenHubLostPreviews(t *testing.T) {
 	// Hub must now report the asset in missing_preview_asset_ids, and the
 	// phone must re-fetch and re-upload frames even though local preview
 	// state still knows about the earlier upload.
-	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err = h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil || st.Phase != "done" {
 		t.Fatalf("second sync: status=%+v err=%v", st, err)
 	}
@@ -1275,7 +1272,7 @@ func TestHubURLChangeClearsSourceAndPreviewState(t *testing.T) {
 	img := NativeAsset{LocalID: "img-url", Filename: "url.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 111, TakenAt: now - 20}
 	h := newHarness(t, DefaultConfig(), []NativeAsset{img}, nil)
 	ctx := context.Background()
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	if h.b.Config().SourceID == "" {
@@ -1323,7 +1320,7 @@ func TestAlbumSelectedSync(t *testing.T) {
 		t.Fatalf("selected albums mismatch: %+v", cfg.SelectedAlbums)
 	}
 
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("album-filtered sync: %v", err)
 	}
@@ -1355,7 +1352,7 @@ func TestAlbumSelectedSync(t *testing.T) {
 	if _, err := h.b.UpdateConfig(ConfigPatch{SelectedAlbums: &onlyCam}); err != nil {
 		t.Fatalf("UpdateConfig Camera only: %v", err)
 	}
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("narrowed full sync: %v", err)
 	}
 	rec = callHub(t, h.env.Handler, http.MethodGet, "/api/v1/assets?source_id="+srcID+"&state=active&page_size=50", nil, "secret-token")
@@ -1398,7 +1395,7 @@ func TestLocalGalleryAlbumsAssetsAndThumbCache(t *testing.T) {
 	// Sync only Camera so cam-1 and cam-2 report Synced=true locally.
 	camOnly := []string{"Camera"}
 	_, _ = h.b.UpdateConfig(ConfigPatch{SelectedAlbums: &camOnly})
-	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	h.lib.ResetCounters()
@@ -1418,7 +1415,7 @@ func TestLocalGalleryAlbumsAssetsAndThumbCache(t *testing.T) {
 	}
 
 	// Local thumb fetches once and hits LRU cache on second request.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		req = httptest.NewRequest(http.MethodGet, "http://mobile.local/_mobile/local/thumb?id=cam-1&type=image&w=256", nil)
 		rec = httptest.NewRecorder()
 		h.proxy.ServeHTTP(rec, req)
@@ -1486,8 +1483,8 @@ func TestPairingPayloadAndQRRoundTrip(t *testing.T) {
 
 	// Blank PNG frame with no QR returns ok=false, found=false, HTTP 200.
 	blank := image.NewRGBA(image.Rect(0, 0, 120, 120))
-	for y := 0; y < 120; y++ {
-		for x := 0; x < 120; x++ {
+	for y := range 120 {
+		for x := range 120 {
 			blank.Set(x, y, color.White)
 		}
 	}
@@ -1615,7 +1612,7 @@ func TestHubEventLoopSSEAndReconnect(t *testing.T) {
 	h.b.StartEventLoop(ctx)
 	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "connected")
 
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -1750,8 +1747,7 @@ func TestMobileStreamingEndToEnd(t *testing.T) {
 	h.lib.SetMediaData("image:201", imageBytes, "image/jpeg")
 	h.lib.SetMediaData("video:202", videoBytes, "video/mp4")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	events := make(chan HubEvent, 256)
 	h.b.SetEventSink(func(ev HubEvent) {
 		select {
@@ -1767,7 +1763,7 @@ func TestMobileStreamingEndToEnd(t *testing.T) {
 	if n := countEventRequests(h.ht); n != 1 {
 		t.Fatalf("initial event requests=%d want 1", n)
 	}
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -1871,8 +1867,7 @@ func TestMobileStreamingBrowserCancelNoLeak(t *testing.T) {
 	}
 	h.lib.SetMediaData("video:301", videoBytes, "video/mp4")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	events := make(chan HubEvent, 256)
 	h.b.SetEventSink(func(ev HubEvent) {
 		select {
@@ -1882,7 +1877,7 @@ func TestMobileStreamingBrowserCancelNoLeak(t *testing.T) {
 	})
 	h.b.StartEventLoop(ctx)
 	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "initial connected")
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -1966,7 +1961,7 @@ func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
 		t.Fatalf("put settings: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 	ctx := context.Background()
-	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)})
 	if err != nil || st.Phase != "done" {
 		t.Fatalf("first sync: %+v err=%v", st, err)
 	}
@@ -1997,7 +1992,7 @@ func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
 	}
 
 	// Second sync with same target 4: RequestedFrameCount=4 prevents endless re-fetch.
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("second sync: %v", err)
 	}
 	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 1 {
@@ -2009,13 +2004,13 @@ func TestSyncAdoptsTargetFrameCountWithoutLoop(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("put settings 5: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("third sync: %v", err)
 	}
 	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 2 {
 		t.Fatalf("target change should refetch once: calls=%d", calls)
 	}
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("fourth sync: %v", err)
 	}
 	if calls := h.lib.GetFramesCallsFor("video:777"); calls != 2 {
@@ -2114,10 +2109,10 @@ func TestTwoSameDefaultNamePhonesIndependentSourcesAndOnline(t *testing.T) {
 		t.Fatalf("two fresh stores generated the same device_id: %q", a.b.Config().DeviceID)
 	}
 	ctx := context.Background()
-	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("phone A sync: %v", err)
 	}
-	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("phone B sync: %v", err)
 	}
 	aID := a.b.Config().SourceID
@@ -2220,7 +2215,7 @@ func TestOldSourceConflictSplitsPhoneSources(t *testing.T) {
 		LocalID: "split-b-1", Filename: "b-old.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 200, TakenAt: now - 20,
 	}}, nil)
 	ctx := context.Background()
-	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := a.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("phone A sync old source: %v", err)
 	}
 	if a.b.Config().SourceID != oldSrc.ID {
@@ -2232,7 +2227,7 @@ func TestOldSourceConflictSplitsPhoneSources(t *testing.T) {
 		t.Fatalf("old source was not bound to phone A: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := b.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("phone B sync should split to an independent source: %v", err)
 	}
 	bID := b.b.Config().SourceID
@@ -2311,7 +2306,7 @@ func TestSyncRetriesOnServerSourceDeviceMismatch409(t *testing.T) {
 	h := newHarnessWithHub(t, env, ht, cfg, []NativeAsset{{
 		LocalID: "retry-1", Filename: "retry.jpg", AlbumName: "DCIM", MediaType: mp.MediaTypeImage, Size: 300, TakenAt: now - 5,
 	}}, rt)
-	st, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)})
+	st, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)})
 	if err != nil {
 		t.Fatalf("sync after 409 mismatch retry: %v", err)
 	}
@@ -2375,7 +2370,7 @@ func TestNativeDeviceInfoDefaultNameAndCustomNamePreserved(t *testing.T) {
 	if st2.DeviceName != "OPPO PGBM10" || libDefault.DeviceInfoCalls() != 1 {
 		t.Fatalf("DeviceInfo should be cached: status=%+v calls=%d", st2, libDefault.DeviceInfoCalls())
 	}
-	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("default-name sync: %v", err)
 	}
 	if libDefault.DeviceInfoCalls() != 1 {
@@ -2411,7 +2406,7 @@ func TestNativeDeviceInfoDefaultNameAndCustomNamePreserved(t *testing.T) {
 	if got := h2.b.Status(context.Background()); got.DeviceName != "oppn" {
 		t.Fatalf("custom device_name overwritten in Status: %+v", got)
 	}
-	if _, err := h2.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h2.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("custom-name sync: %v", err)
 	}
 	if got := h2.b.Config().DeviceName; got != "oppn" {
@@ -2436,7 +2431,7 @@ func TestNativeDeviceInfoDefaultNameAndCustomNamePreserved(t *testing.T) {
 	})
 	libDirect.SetDeviceInfo(info)
 	h3 := newHarnessWithLib(t, env, ht, DefaultConfig(), libDirect, nil)
-	if _, err := h3.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h3.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("direct default-name sync: %v", err)
 	}
 	if got := h3.b.Config().DeviceName; got != "OPPO PGBM10" {
@@ -2589,7 +2584,7 @@ func TestCancelDeleteIntentEndToEndViaProxy(t *testing.T) {
 	}
 	h := newHarness(t, DefaultConfig(), assets, nil)
 	ctx := context.Background()
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -2711,7 +2706,7 @@ func TestCancelDeleteIntentProxyMapsHubUnavailableTo502(t *testing.T) {
 			return base.RoundTrip(req)
 		})
 	})
-	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(context.Background(), SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "http://mobile.local/_mobile/deletes/cancel", strings.NewReader(`{"intent_id":123}`))
@@ -2827,8 +2822,7 @@ func TestMobileStreamingRecoversDeadLoopbackEndpoint(t *testing.T) {
 	recoverBytes := []byte("RECOVERABLE-IMAGE-" + strings.Repeat("r", 200))
 	h.lib.SetMediaData("image:401", recoverBytes, "image/jpeg")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	events := make(chan HubEvent, 256)
 	h.b.SetEventSink(func(ev HubEvent) {
 		select {
@@ -2838,7 +2832,7 @@ func TestMobileStreamingRecoversDeadLoopbackEndpoint(t *testing.T) {
 	})
 	h.b.StartEventLoop(ctx)
 	waitHubEvent(t, events, 3*time.Second, func(ev HubEvent) bool { return ev.Event == "connected" }, "initial connected")
-	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: intPtr(0)}); err != nil {
+	if _, err := h.b.SyncNow(ctx, SyncOptions{SinceDays: new(0)}); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	srcID := h.b.Config().SourceID
@@ -3138,7 +3132,7 @@ func TestKeepAliveIdleTimeoutAutoPauseAndForegroundRestore(t *testing.T) {
 	enabled := true
 	if _, err := h.b.UpdateConfig(ConfigPatch{
 		KeepAliveEnabled:     &enabled,
-		KeepAliveIdleMinutes: intPtr(5),
+		KeepAliveIdleMinutes: new(5),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -3154,8 +3148,7 @@ func TestKeepAliveIdleTimeoutAutoPauseAndForegroundRestore(t *testing.T) {
 		default:
 		}
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	h.b.StartEventLoop(ctx)
 	waitFor(t, 3*time.Second, func() bool { return countEventRequests(h.ht) >= 1 }, "event loop connected")
 	h.lib.ResetKeepAliveCalls()

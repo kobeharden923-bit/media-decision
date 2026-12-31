@@ -312,10 +312,7 @@ func (i *Indexer) processSource(ctx context.Context, sourceID string) {
 			if ctx.Err() != nil {
 				return
 			}
-			end := start + indexEmbedBatchSize
-			if end > len(fresh) {
-				end = len(fresh)
-			}
+			end := min(start+indexEmbedBatchSize, len(fresh))
 			chunk := fresh[start:end]
 			items := make([]ImageItem, 0, len(chunk))
 			validAssets := make([]protocol.Asset, 0, len(chunk))

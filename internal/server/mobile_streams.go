@@ -142,7 +142,7 @@ func (s *Server) cancelMobileStream(streamID, sourceID string) {
 }
 
 func etagMatches(header, etag string) bool {
-	for _, part := range strings.Split(header, ",") {
+	for part := range strings.SplitSeq(header, ",") {
 		v := strings.TrimSpace(part)
 		if v == "" {
 			continue

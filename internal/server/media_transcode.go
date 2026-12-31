@@ -87,10 +87,7 @@ func isHEIFMagic(header []byte) bool {
 	if string(header[4:8]) != "ftyp" {
 		return false
 	}
-	limit := len(header)
-	if limit > 32 {
-		limit = 32
-	}
+	limit := min(len(header), 32)
 	tail := header[8:limit]
 	for _, brand := range heifBrands {
 		if bytes.Contains(tail, brand) {

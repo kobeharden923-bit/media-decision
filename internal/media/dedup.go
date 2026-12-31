@@ -8,6 +8,7 @@ import (
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
 	"os"
+	"slices"
 	"sort"
 )
 
@@ -104,7 +105,7 @@ func FindDuplicates(ctx context.Context, st *store.Store, source string) ([]prot
 	for size := range bySize {
 		sizes = append(sizes, size)
 	}
-	sort.Slice(sizes, func(i, j int) bool { return sizes[i] < sizes[j] })
+	slices.Sort(sizes)
 
 	out := []protocol.DuplicateGroup{}
 	for _, size := range sizes {
