@@ -521,8 +521,8 @@ func TestIndexerRequeuesWhileRunningAndDisabledNoOps(t *testing.T) {
 func writeSyntheticRedSquare(t *testing.T, path string) {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 256, 256))
-	for y := 0; y < 256; y++ {
-		for x := 0; x < 256; x++ {
+	for y := range 256 {
+		for x := range 256 {
 			c := color.RGBA{R: 250, G: 250, B: 250, A: 255}
 			if x >= 64 && x <= 192 && y >= 64 && y <= 192 {
 				c = color.RGBA{R: 220, G: 25, B: 25, A: 255}
@@ -543,8 +543,8 @@ func writeSyntheticRedSquare(t *testing.T, path string) {
 func writeSyntheticBlueCircleJPEG(t *testing.T, path string) {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 256, 256))
-	for y := 0; y < 256; y++ {
-		for x := 0; x < 256; x++ {
+	for y := range 256 {
+		for x := range 256 {
 			c := color.RGBA{R: 250, G: 250, B: 250, A: 255}
 			dx, dy := x-128, y-128
 			if dx*dx+dy*dy <= 80*80 {
@@ -566,8 +566,8 @@ func writeSyntheticBlueCircleJPEG(t *testing.T, path string) {
 func writeSyntheticGreenSolid(t *testing.T, path string) {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 256, 256))
-	for y := 0; y < 256; y++ {
-		for x := 0; x < 256; x++ {
+	for y := range 256 {
+		for x := range 256 {
 			img.SetRGBA(x, y, color.RGBA{R: 55, G: 175, B: 85, A: 255})
 		}
 	}

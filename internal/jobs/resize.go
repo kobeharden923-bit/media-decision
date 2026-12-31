@@ -29,15 +29,15 @@ func resizeFrameDataURL(raw string, maxEdge int) (string, bool) {
 	if maxEdge <= 0 {
 		return raw, false
 	}
-	comma := strings.IndexByte(raw, ',')
-	if comma < 0 {
+	before, after, ok := strings.Cut(raw, ",")
+	if !ok {
 		return raw, false
 	}
-	header := raw[:comma]
+	header := before
 	if !strings.HasPrefix(header, "data:image/") || !strings.HasSuffix(header, ";base64") {
 		return raw, false
 	}
-	imgBytes, err := base64.StdEncoding.DecodeString(raw[comma+1:])
+	imgBytes, err := base64.StdEncoding.DecodeString(after)
 	if err != nil {
 		return raw, false
 	}
@@ -91,10 +91,7 @@ func resizeFrameDataURL(raw string, maxEdge int) (string, bool) {
 			sy1 = srcH
 		}
 		if sy1 <= sy0 {
-			sy1 = sy0 + 1
-			if sy1 > srcH {
-				sy1 = srcH
-			}
+			sy1 = min(sy0+1, srcH)
 		}
 		for dx := 0; dx < dstW; dx++ {
 			srcX0 := float64(dx) * scaleX
@@ -108,10 +105,7 @@ func resizeFrameDataURL(raw string, maxEdge int) (string, bool) {
 				sx1 = srcW
 			}
 			if sx1 <= sx0 {
-				sx1 = sx0 + 1
-				if sx1 > srcW {
-					sx1 = srcW
-				}
+				sx1 = min(sx0+1, srcW)
 			}
 			var sr, sg, sb, sa, sw float64
 			for sy := sy0; sy < sy1; sy++ {

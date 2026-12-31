@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"media-decision/internal/media"
 	"media-decision/internal/protocol"
 	"net/http"
@@ -178,9 +179,7 @@ func main() {
 			return err
 		}
 		missingPreview = append(missingPreview, resp.MissingPreviewAssetIDs...)
-		for k, v := range resp.AssetMap {
-			assetMap[k] = v
-		}
+		maps.Copy(assetMap, resp.AssetMap)
 		for _, a := range resp.Assets {
 			if _, ok := assetMap[a.AssetKey]; !ok {
 				assetMap[a.AssetKey] = a
@@ -198,10 +197,7 @@ func main() {
 		}
 	} else {
 		for i := 0; i < len(inputs); i += batchSize {
-			end := i + batchSize
-			if end > len(inputs) {
-				end = len(inputs)
-			}
+			end := min(i+batchSize, len(inputs))
 			if err := doSync(inputs[i:end], end == len(inputs)); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)

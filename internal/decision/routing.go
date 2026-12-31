@@ -206,13 +206,7 @@ func relaxedExcludeSet(rs protocol.RuleSet) map[string]bool {
 
 func ApplyRoutingRule(rs protocol.RuleSet, scores map[string]float64) (string, int, string) {
 	scoreRaw := computeRoutingScore(rs, scores)
-	score := int(math.Round(scoreRaw))
-	if score < 0 {
-		score = 0
-	}
-	if score > 100 {
-		score = 100
-	}
+	score := min(max(int(math.Round(scoreRaw)), 0), 100)
 	top, tag := excludeVeto(rs, scores, relaxedExcludeSet(rs))
 	if score >= rs.KeepThreshold && top < float64(rs.ExcludeThreshold-5) {
 		return protocol.StatusKept, score, "HIGH MATCH"

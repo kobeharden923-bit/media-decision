@@ -188,8 +188,8 @@ func envWithOverrides(extra map[string]string) []string {
 	out := make([]string, 0, len(os.Environ())+len(extra))
 	for _, kv := range os.Environ() {
 		key := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			key = kv[:i]
+		if before, _, ok := strings.Cut(kv, "="); ok {
+			key = before
 		}
 		if _, replace := extra[key]; replace {
 			continue
@@ -325,7 +325,7 @@ type SubprocessEmbedder struct {
 
 	reqMu sync.Mutex
 	wg    sync.WaitGroup
-	seq   uint64
+	seq   atomic.Uint64
 }
 
 // NewSubprocessEmbedder creates an embedder. Any empty path is auto-resolved
@@ -436,14 +436,14 @@ func (a *SubprocessEmbedder) request(ctx context.Context, payload map[string]any
 	defer a.reqMu.Unlock()
 	a.wg.Add(1)
 	defer a.wg.Done()
-	reqID := fmt.Sprintf("%d", atomic.AddUint64(&a.seq, 1))
+	reqID := fmt.Sprintf("%d", a.seq.Add(1))
 	payload["id"] = reqID
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		proc, err := a.ensureProc()
 		if err != nil {
 			return err
@@ -462,8 +462,7 @@ func (a *SubprocessEmbedder) request(ctx context.Context, payload map[string]any
 			return nil
 		}
 		lastErr = err
-		var logical *logicalEmbedError
-		if errors.As(err, &logical) {
+		if _, ok := errors.AsType[*logicalEmbedError](err); ok {
 			return err
 		}
 		if ctx.Err() != nil {

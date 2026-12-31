@@ -431,16 +431,16 @@ func TestCalibrateFromDecisionsTwoSidedAndDeterministic(t *testing.T) {
 	var decisions []protocol.Decision
 	id := int64(1)
 	// Both-sided manual corrections: kept samples have slightly noisy matches_brief.
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 50, "has_cat": 96, "blurry_or_dark": 10}, true, protocol.StatusKept, rs))
 		id++
 	}
 	// Manually filtered samples lack cats.
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 85, "has_cat": 8, "blurry_or_dark": 10}, true, protocol.StatusFiltered, rs))
 		id++
 	}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 50, "has_cat": 78, "blurry_or_dark": 10}, false, "", rs))
 		id++
 		if i%2 == 0 {
@@ -497,28 +497,28 @@ func TestCalibrateFromDecisionsOneSidedKeepOnlyRescuesTargets(t *testing.T) {
 	var decisions []protocol.Decision
 	id := int64(100)
 	// 4 manual keep-only corrections on noisy matches_brief + high people + over-strict exclude.
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{
 			"matches_brief": 45, "has_people": 95, "blurry_or_dark": 72,
 		}, true, protocol.StatusKept, rs))
 		id++
 	}
 	// Rescue targets: old rule filtered due exclude or review due noisy matches_brief.
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{
 			"matches_brief": 45, "has_people": 94 - float64(i%4), "blurry_or_dark": 72 - float64(i%5),
 		}, false, "", rs))
 		id++
 	}
 	// Kept anchors (high people, crisp).
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{
 			"matches_brief": 82, "has_people": 90, "blurry_or_dark": 20,
 		}, false, "", rs))
 		id++
 	}
 	// Filtered anchors with no people.
-	for i := 0; i < 29; i++ {
+	for i := range 29 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{
 			"matches_brief": 40 + float64(i%10), "has_people": 10 + float64(i%15), "blurry_or_dark": 20,
 		}, false, "", rs))
@@ -601,7 +601,7 @@ func TestCalibrateFromDecisionsGuardrailAndMinSamples(t *testing.T) {
 	}
 	// Contradictory manual labels on identical scores cannot pass the guardrail.
 	var bad []protocol.Decision
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		bad = append(bad, synthDecision(int64(10+i), map[string]float64{"matches_brief": 50, "has_people": 50}, true, protocol.StatusKept, rs))
 		bad = append(bad, synthDecision(int64(20+i), map[string]float64{"matches_brief": 50, "has_people": 50}, true, protocol.StatusFiltered, rs))
 	}
@@ -632,15 +632,15 @@ func TestCalibrateFromDecisionsNoRenagWithUnchangedManualOverrides(t *testing.T)
 	}
 	var decisions []protocol.Decision
 	id := int64(1)
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 50, "has_cat": 96, "blurry_or_dark": 10}, true, protocol.StatusKept, rs))
 		id++
 	}
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 85, "has_cat": 8, "blurry_or_dark": 10}, true, protocol.StatusFiltered, rs))
 		id++
 	}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		decisions = append(decisions, synthDecision(id, map[string]float64{"matches_brief": 50, "has_cat": 78, "blurry_or_dark": 10}, false, "", rs))
 		id++
 		if i%2 == 0 {
@@ -665,3 +665,64 @@ func TestCalibrateFromDecisionsNoRenagWithUnchangedManualOverrides(t *testing.T)
 		t.Fatalf("manual counts should still be reported: %+v", again)
 	}
 }
+
+func TestParseJSONLoose(t *testing.T) {
+	t.Run("single-line json fence object", func(t *testing.T) {
+		got, err := ParseJSONLoose("```json{\"matches_brief\":80}```")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok || m["matches_brief"] != float64(80) {
+			t.Fatalf("got=%#v", got)
+		}
+	})
+	t.Run("single-line json fence scalar", func(t *testing.T) {
+		got, err := ParseJSONLoose("```json\"ok\"```")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "ok" {
+			t.Fatalf("got=%#v, want \"ok\"", got)
+		}
+	})
+	t.Run("single-line plain fence", func(t *testing.T) {
+		got, err := ParseJSONLoose("```[1,2]```")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		xs, ok := got.([]any)
+		if !ok || len(xs) != 2 {
+			t.Fatalf("got=%#v", got)
+		}
+	})
+	t.Run("multi-line json fence", func(t *testing.T) {
+		got, err := ParseJSONLoose("```json\n{\"ok\":true}\n```")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok || m["ok"] != true {
+			t.Fatalf("got=%#v", got)
+		}
+	})
+	t.Run("embedded object", func(t *testing.T) {
+		got, err := ParseJSONLoose("Here is the result: {\"a\": 1} thanks")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		m, ok := got.(map[string]any)
+		if !ok || m["a"] != float64(1) {
+			t.Fatalf("got=%#v", got)
+		}
+	})
+	t.Run("empty and invalid", func(t *testing.T) {
+		if _, err := ParseJSONLoose("   "); err == nil {
+			t.Fatal("expected error for empty input")
+		}
+		if _, err := ParseJSONLoose("```json```"); err == nil {
+			t.Fatal("expected error for empty fenced input")
+		}
+	})
+}
+

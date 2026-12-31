@@ -2190,14 +2190,14 @@ func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing
 	const oldSig = "old-cancel-sig"
 	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
 		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: rs.ID, RuleSignature: rs.Signature,
-		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusKept, MatchScore: intPtr(91),
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusKept, MatchScore: new(91),
 		Scores: map[string]float64{"matches_brief": 91}, ReasonTag: "HIGH MATCH",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.st.UpsertDecision(ctx, &protocol.Decision{
 		AssetID: assetID, SourceID: "mob-cancel", RuleSetID: "old-template", RuleSignature: oldSig,
-		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusReview, MatchScore: intPtr(55),
+		AssetFingerprint: "fp-IMG_1001.JPG", Status: protocol.StatusReview, MatchScore: new(55),
 		Scores: map[string]float64{"matches_brief": 55},
 	}); err != nil {
 		t.Fatal(err)
@@ -2298,8 +2298,6 @@ func TestMobileCancelDeleteIntentResetsCurrentDecisionAndPublishesSSE(t *testing
 	rec = e.do("POST", "/api/v1/mobile/local-cancel/delete-intents/1/cancel", nil, nil)
 	mustStatus(t, rec, 400)
 }
-
-func intPtr(v int) *int { return &v }
 
 func seedCalibrationSyntheticSource(t *testing.T, e *testEnv, sourceID string, rs *protocol.RuleSet) []int64 {
 	t.Helper()

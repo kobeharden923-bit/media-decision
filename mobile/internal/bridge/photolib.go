@@ -282,21 +282,12 @@ func (m *MockPhotoLibrary) ScanAssets(ctx context.Context, req ScanRequest) (Sca
 		}
 		filtered = append(filtered, a)
 	}
-	offset := req.Offset
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(filtered) {
-		offset = len(filtered)
-	}
+	offset := min(max(req.Offset, 0), len(filtered))
 	limit := req.Limit
 	if limit <= 0 {
 		limit = len(filtered) - offset
 	}
-	end := offset + limit
-	if end > len(filtered) {
-		end = len(filtered)
-	}
+	end := min(offset+limit, len(filtered))
 	items := append([]NativeAsset(nil), filtered[offset:end]...)
 	return ScanPage{Items: items, HasMore: end < len(filtered)}, nil
 }

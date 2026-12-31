@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"media-decision/internal/decision"
 	"media-decision/internal/protocol"
 	"media-decision/internal/store"
@@ -55,13 +56,9 @@ func (e *burstScoreEngine) snapshot() (total int, calls map[int64]int, frames ma
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	calls = map[int64]int{}
-	for k, v := range e.calls {
-		calls[k] = v
-	}
+	maps.Copy(calls, e.calls)
 	frames = map[int64]int{}
-	for k, v := range e.frameCounts {
-		frames[k] = v
-	}
+	maps.Copy(frames, e.frameCounts)
 	return e.total, calls, frames
 }
 

@@ -535,21 +535,16 @@ func (b *Bridge) uploadMissingFrames(ctx context.Context, cfg Config, sourceID s
 
 	jobsCh := make(chan pendingFrame)
 	var wg sync.WaitGroup
-	workers := 3
-	if len(missing) < workers {
-		workers = len(missing)
-	}
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	workers := min(len(missing), 3)
+	for range workers {
+		wg.Go(func() {
 			for item := range jobsCh {
 				if ctx.Err() != nil {
 					return
 				}
 				b.processFrameItem(ctx, cfg, sourceID, item)
 			}
-		}()
+		})
 	}
 loop:
 	for _, item := range missing {

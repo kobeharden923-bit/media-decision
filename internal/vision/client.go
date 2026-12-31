@@ -225,7 +225,7 @@ type SubprocessAnalyzer struct {
 	closed   bool
 	closedCh chan struct{}
 	wg       sync.WaitGroup
-	seq      uint64
+	seq      atomic.Uint64
 }
 
 // NewSubprocessAnalyzer creates an analyzer for binary. Pass "" to resolve the
@@ -253,7 +253,7 @@ func (a *SubprocessAnalyzer) ensurePoolLocked() error {
 	}
 	if a.pool == nil {
 		a.pool = make(chan *helperProc, 2)
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			p := &helperProc{binary: a.binary}
 			a.procs = append(a.procs, p)
 			a.pool <- p
@@ -295,21 +295,20 @@ func (a *SubprocessAnalyzer) Analyze(ctx context.Context, framePaths []string) (
 		}
 	}()
 
-	reqID := fmt.Sprintf("%d", atomic.AddUint64(&a.seq, 1))
+	reqID := fmt.Sprintf("%d", a.seq.Add(1))
 	payload := map[string]any{"op": "analyze", "id": reqID, "paths": framePaths}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return AnalyzeResult{}, err
 	}
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		res, err := proc.doOnce(ctx, raw, reqID)
 		if err == nil {
 			return res, nil
 		}
 		lastErr = err
-		var logical *logicalHelperError
-		if errors.As(err, &logical) {
+		if _, ok := errors.AsType[*logicalHelperError](err); ok {
 			return AnalyzeResult{}, err
 		}
 		if ctx.Err() != nil {

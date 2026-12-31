@@ -204,9 +204,9 @@ func (b *Bridge) streamHubEvents(ctx context.Context, cfg Config) error {
 		}
 		field := line
 		value := ""
-		if i := strings.IndexByte(line, ':'); i >= 0 {
-			field = line[:i]
-			value = line[i+1:]
+		if before, after, ok := strings.Cut(line, ":"); ok {
+			field = before
+			value = after
 			if strings.HasPrefix(value, " ") {
 				value = value[1:]
 			}

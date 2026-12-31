@@ -359,7 +359,7 @@ func TestKeepAliveProviderMapping(t *testing.T) {
 		"requestIgnoreBatteryOptimizations": map[string]any{"ok": true},
 	}}
 	lib := NewWithCaller(mc)
-	if _, ok := interface{}(lib).(bridge.KeepAliveProvider); !ok {
+	if _, ok := any(lib).(bridge.KeepAliveProvider); !ok {
 		t.Fatal("photolib.Library must implement bridge.KeepAliveProvider")
 	}
 	opts := bridge.KeepAliveOptions{Enabled: true, KeepAwake: true, Title: "T", Subtitle: "S"}
