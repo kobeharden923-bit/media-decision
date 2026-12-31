@@ -131,22 +131,6 @@ func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-type mobileSyncedAsset = protocol.MobileSyncedAsset
-
-type mobileSyncResponse struct {
-	SourceID               string                                `json:"source_id"`
-	Generation             int64                                 `json:"generation"`
-	Upserted               int                                   `json:"upserted"`
-	Missing                int                                   `json:"missing"`
-	MissingMarked          int64                                 `json:"missing_marked"`
-	Total                  int                                   `json:"total"`
-	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
-	TargetFrameCount       int                                   `json:"target_frame_count,omitempty"`
-	TargetMaxWidth         int                                   `json:"target_max_width,omitempty"`
-	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
-}
-
 func deviceIDFromInfo(info map[string]any) string {
 	if info == nil {
 		return ""
@@ -184,7 +168,7 @@ func (s *Server) handleMobileSync(w http.ResponseWriter, r *http.Request) {
 	if gen <= 0 {
 		gen = time.Now().UnixNano()
 	}
-	resp := mobileSyncResponse{
+	resp := protocol.MobileSyncResponse{
 		SourceID: sourceID, Generation: gen,
 		MissingPreviewAssetIDs: []int64{},
 		Assets:                 []protocol.MobileSyncedAsset{},

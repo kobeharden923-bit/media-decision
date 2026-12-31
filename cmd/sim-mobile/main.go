@@ -70,18 +70,6 @@ func (c *client) doExpect(ctx context.Context, method, path string, body any, wa
 	return data, nil
 }
 
-type syncResponse struct {
-	SourceID               string                                `json:"source_id"`
-	Generation             int64                                 `json:"generation"`
-	Upserted               int                                   `json:"upserted"`
-	Missing                int                                   `json:"missing"`
-	MissingMarked          int64                                 `json:"missing_marked"`
-	Total                  int                                   `json:"total"`
-	MissingPreviewAssetIDs []int64                               `json:"missing_preview_asset_ids"`
-	Assets                 []protocol.MobileSyncedAsset          `json:"assets"`
-	AssetMap               map[string]protocol.MobileSyncedAsset `json:"asset_map"`
-}
-
 func main() {
 	hub := flag.String("hub", "http://127.0.0.1:8787", "hub URL")
 	token := flag.String("token", "", "auth token")
@@ -173,7 +161,7 @@ func main() {
 		if err != nil {
 			return err
 		}
-		var resp syncResponse
+		var resp protocol.MobileSyncResponse
 		if err := json.Unmarshal(respBody, &resp); err != nil {
 			return err
 		}

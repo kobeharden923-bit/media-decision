@@ -102,7 +102,7 @@ func TestMobileStreamMediaTranscodesHEICByExtHeaderAndMagicAndPassesThroughJPEGP
 		},
 	}, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
+	var syncRes protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &syncRes)
 	heicID := syncRes.AssetMap["PHOTO.HEIC"].ID
 	sniffID := syncRes.AssetMap["SNIFF.BIN"].ID

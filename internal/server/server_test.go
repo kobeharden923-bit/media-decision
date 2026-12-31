@@ -626,7 +626,7 @@ func TestMobileSourceFullFlow(t *testing.T) {
 	}
 	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", syncReq, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
+	var syncRes protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &syncRes)
 	if syncRes.Upserted != 2 || len(syncRes.MissingPreviewAssetIDs) != 2 || len(syncRes.AssetMap) != 2 {
 		t.Fatalf("sync response: %+v", syncRes)
@@ -1024,7 +1024,7 @@ func TestMobileSyncAggregatesProgressAndEmitsSingleSynced(t *testing.T) {
 			}},
 		}, nil)
 		mustStatus(t, rec, 200)
-		var resp mobileSyncResponse
+		var resp protocol.MobileSyncResponse
 		decodeJSONBody(t, rec, &resp)
 		if resp.Upserted != 1 || len(resp.MissingPreviewAssetIDs) != 1 {
 			t.Fatalf("sync response: %+v", resp)
@@ -1095,7 +1095,7 @@ func TestMobileSyncQuickDelayWhenNoMissingFrames(t *testing.T) {
 		}},
 	}, nil)
 	mustStatus(t, rec, 200)
-	var resp mobileSyncResponse
+	var resp protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &resp)
 	if len(resp.MissingPreviewAssetIDs) != 0 {
 		t.Fatalf("expected no missing previews, got %+v", resp)
@@ -1343,7 +1343,7 @@ func setupMobileAsset(t *testing.T, e *testEnv, name, key string, mediaType stri
 		}},
 	}, nil)
 	mustStatus(t, rec, 200)
-	var syncRes mobileSyncResponse
+	var syncRes protocol.MobileSyncResponse
 	decodeJSONBody(t, rec, &syncRes)
 	assetID := syncRes.AssetMap[key].ID
 	if assetID == 0 {
@@ -3063,5 +3063,45 @@ func TestDeleteSourceCancelsRunningTaskAndCleansRowsAndPreviews(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("late write detected in %s after delete: %d rows", table, n)
 		}
+	}
+}
+
+func TestMobileSyncEmptyBatchWireFormat(t *testing.T) {
+	e := newEnv(t, defaultRT(t))
+	rec := e.do("POST", "/api/v1/sources", map[string]any{"name": "empty-sync-phone", "kind": protocol.SourceKindMobile}, nil)
+	mustStatus(t, rec, 201)
+	var src protocol.Source
+	decodeJSONBody(t, rec, &src)
+
+	rec = e.do("POST", "/api/v1/mobile/"+src.ID+"/sync", protocol.MobileSyncRequest{
+		SeenGeneration: 55,
+		Assets:         []protocol.MobileAsset{},
+		Complete:       true,
+	}, nil)
+	mustStatus(t, rec, 200)
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw response: %v", err)
+	}
+	for field, want := range map[string]string{
+		"assets":                    "[]",
+		"asset_map":                 "{}",
+		"missing_preview_asset_ids": "[]",
+		"missing_marked":            "0",
+	} {
+		got, ok := raw[field]
+		if !ok {
+			t.Fatalf("missing field %q in mobile sync response: %s", field, rec.Body.String())
+		}
+		if strings.TrimSpace(string(got)) != want {
+			t.Fatalf("field %q = %s, want %s", field, string(got), want)
+		}
+	}
+
+	var resp protocol.MobileSyncResponse
+	decodeJSONBody(t, rec, &resp)
+	if resp.SourceID != src.ID || resp.Generation != 55 || resp.Upserted != 0 || resp.MissingMarked != 0 {
+		t.Fatalf("unexpected decoded response: %+v", resp)
 	}
 }
