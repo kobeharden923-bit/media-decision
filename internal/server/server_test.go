@@ -1670,6 +1670,16 @@ func TestOnlySingleBuiltinTemplateAndBuiltinsAreReadOnly(t *testing.T) {
 		"keep_threshold": 90,
 	}, nil)
 	mustStatus(t, rec, 409)
+	var conflictErr struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}
+	decodeJSONBody(t, rec, &conflictErr)
+	if conflictErr.Error.Type != "conflict" || conflictErr.Error.Message != "内置模板不可修改，请修改当前筛选规则或另存为新模板" {
+		t.Fatalf("unexpected builtin update conflict body: %+v", conflictErr)
+	}
 	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
 	mustStatus(t, rec, 200)
 	var afterUpdate protocol.RuleSet
@@ -1682,12 +1692,28 @@ func TestOnlySingleBuiltinTemplateAndBuiltinsAreReadOnly(t *testing.T) {
 	// Builtin template cannot be rerouted.
 	rec = e.do("POST", "/api/v1/rulesets/"+builtin.ID+"/reroute", map[string]any{"keep_threshold": 90}, nil)
 	mustStatus(t, rec, 409)
+	conflictErr = struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
+	}{}
+	decodeJSONBody(t, rec, &conflictErr)
+	if conflictErr.Error.Type != "conflict" || conflictErr.Error.Message != "内置模板不可修改，请修改当前筛选规则或另存为新模板" {
+		t.Fatalf("unexpected builtin reroute conflict body: %+v", conflictErr)
+	}
 	rec = e.do("GET", "/api/v1/rulesets/"+builtin.ID, nil, nil)
 	afterUpdate = protocol.RuleSet{}
 	decodeJSONBody(t, rec, &afterUpdate)
 	if afterUpdate.KeepThreshold != 75 || afterUpdate.Signature != builtin.Signature {
 		t.Fatalf("builtin template mutated after rejected reroute: %+v", afterUpdate)
 	}
+
+	// Missing rulesets return 404 on update and reroute.
+	rec = e.do("PUT", "/api/v1/rulesets/nonexistent-ruleset", map[string]any{"keep_threshold": 80}, nil)
+	mustStatus(t, rec, 404)
+	rec = e.do("POST", "/api/v1/rulesets/nonexistent-ruleset/reroute", map[string]any{"keep_threshold": 80}, nil)
+	mustStatus(t, rec, 404)
 
 	// Builtin template and active workspace rule cannot be deleted.
 	rec = e.do("DELETE", "/api/v1/rulesets/"+builtin.ID, nil, nil)
@@ -2444,7 +2470,10 @@ func TestActiveRuleCalibrationLifecycle(t *testing.T) {
 		sigs := map[string]bool{}
 		for _, ev := range rerouted {
 			data := eventDataObject(t, ev)
-			if s, ok := data["signature"].(string); ok {
+			s, _ := data["signature"].(string)
+			rsSig, _ := data["rule_signature"].(string)
+			rsID, _ := data["rule_set_id"].(string)
+			if s != "" && rsSig == s && rsID == store.ActiveRuleSetID {
 				sigs[s] = true
 			}
 		}
@@ -2642,15 +2671,23 @@ func TestActiveRuleRerouteEndpointRoutingModeClearCalibrationAndInvalidMode(t *t
 	}
 	waitForEvents(t, col, 2*time.Second, func(evs []protocol.SSEEvent) bool {
 		for _, ev := range eventsOfType(evs, "ruleset.rerouted", "") {
-			if eventDataObject(t, ev)["signature"] == res.RuleSet.Signature {
+			data := eventDataObject(t, ev)
+			if data["rule_set_id"] == store.ActiveRuleSetID &&
+				data["rule_signature"] == res.RuleSet.Signature &&
+				data["signature"] == res.RuleSet.Signature {
 				return true
 			}
 		}
 		return false
 	})
-	// Invalid routing mode rejected without mutating active rule.
+	rerouteCountBeforeInvalid := len(eventsOfType(col.snapshot(), "ruleset.rerouted", ""))
+	// Invalid routing mode rejected without mutating active rule or publishing SSE.
 	rec = e.do("POST", "/api/v1/active-rule/reroute", map[string]any{"routing_mode": "bogus"}, nil)
 	mustStatus(t, rec, 400)
+	time.Sleep(20 * time.Millisecond)
+	if got := len(eventsOfType(col.snapshot(), "ruleset.rerouted", "")); got != rerouteCountBeforeInvalid {
+		t.Fatalf("invalid reroute emitted unexpected ruleset.rerouted event: got=%d want=%d", got, rerouteCountBeforeInvalid)
+	}
 	rec = e.do("GET", "/api/v1/active-rule", nil, nil)
 	mustStatus(t, rec, 200)
 	var still protocol.RuleSet
