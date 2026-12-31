@@ -2,11 +2,7 @@
 // the web frontend, and the mobile (simulator/app) clients.
 package protocol
 
-import (
-	"encoding/json"
-	"fmt"
-	"math"
-)
+import "encoding/json"
 
 // Source kinds.
 const (
@@ -37,7 +33,6 @@ const (
 	StatusFiltered = "filtered"
 	StatusPending  = "pending"
 	StatusError    = "error"
-	StatusScanning = "scanning"
 )
 
 // Check types.
@@ -593,11 +588,6 @@ type MobileSyncResponse struct {
 	Assets                 []MobileSyncedAsset `json:"assets,omitempty"`
 }
 
-// FrameUploadJSON is the JSON variant of the mobile frame upload.
-type FrameUploadJSON struct {
-	Frames []string `json:"frames"`
-}
-
 // ErrorEnvelope matches serve.py's error response shape.
 type ErrorEnvelope struct {
 	Error ErrorBody `json:"error"`
@@ -608,14 +598,3 @@ type ErrorBody struct {
 	Message string `json:"message"`
 	Type    string `json:"type"`
 }
-
-// Numeric helpers shared by protocol consumers.
-
-// Round1 rounds to one decimal place.
-func Round1(v float64) float64 { return math.Round(v*10) / 10 }
-
-// Round2 rounds to two decimal places.
-func Round2(v float64) float64 { return math.Round(v*100) / 100 }
-
-// FormatScore returns a compact string form (debugging).
-func FormatScore(v float64) string { return fmt.Sprintf("%g", v) }

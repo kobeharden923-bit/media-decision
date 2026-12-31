@@ -131,8 +131,6 @@ func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-type mobileSyncedAsset = protocol.MobileSyncedAsset
-
 type mobileSyncResponse struct {
 	SourceID               string                                `json:"source_id"`
 	Generation             int64                                 `json:"generation"`

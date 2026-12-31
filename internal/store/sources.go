@@ -154,14 +154,6 @@ func (s *Store) UpdateSource(ctx context.Context, src *protocol.Source) error {
 	return nil
 }
 
-// DeleteSource removes a source and all source-scoped rows. It keeps the
-// historical signature; callers that need the exclusive preview keys for
-// disk-cache cleanup should use DeleteSourceReturningPreviewKeys.
-func (s *Store) DeleteSource(ctx context.Context, id string) error {
-	_, err := s.DeleteSourceReturningPreviewKeys(ctx, id)
-	return err
-}
-
 // DeleteSourceReturningPreviewKeys removes a source together with its assets,
 // decisions, delete intents, screening tasks, Vision features and embeddings
 // in one write transaction. It returns preview keys that were referenced only

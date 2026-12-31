@@ -200,32 +200,6 @@ func (s *Server) transcodeImageFile(ctx context.Context, srcPath string) ([]byte
 	return data, nil
 }
 
-// transcodeImageBytes writes raw image bytes to a temporary input file,
-// converts it to JPEG via the configured transcoder, and returns JPEG bytes.
-func (s *Server) transcodeImageBytes(ctx context.Context, raw []byte, srcName string) ([]byte, error) {
-	dir, err := os.MkdirTemp("", "md-transcode-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(dir)
-	inPath := filepath.Join(dir, "input"+safeTranscodeInputExt(srcName))
-	if err := os.WriteFile(inPath, raw, 0600); err != nil {
-		return nil, err
-	}
-	outPath := filepath.Join(dir, "output.jpg")
-	if err := s.runImageTranscode(ctx, inPath, outPath); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(outPath)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("transcode produced empty output")
-	}
-	return data, nil
-}
-
 // writeTranscodedJPEGResponse writes a complete transcoded JPEG response with
 // accurate Content-Length, ETag and cache headers (used by mobile streams).
 func writeTranscodedJPEGResponse(w http.ResponseWriter, r *http.Request, asset *protocol.Asset, data []byte) {
